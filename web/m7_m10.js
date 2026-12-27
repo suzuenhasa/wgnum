@@ -46,10 +46,10 @@ function uploadBuf(typedArr, usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COP
   return buf;
 }
 
-async function readBuf(gpuBuf, byteLength, TypedArrayCtor) {
+async function readBuf(gpuBuf, byteLength, TypedArrayCtor, offset = 0) {
   const stg = device.createBuffer({ size: byteLength, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
   const enc = device.createCommandEncoder();
-  enc.copyBufferToBuffer(gpuBuf, 0, stg, 0, byteLength);
+  enc.copyBufferToBuffer(gpuBuf, offset, stg, 0, byteLength);
   device.queue.submit([enc.finish()]);
   await stg.mapAsync(GPUMapMode.READ);
   const out = new TypedArrayCtor(stg.getMappedRange().slice(0));
@@ -319,7 +319,81 @@ export async function runMilestone7() {
 // ============================================================================
 // MILESTONE 8: wgTENSOR (NVIDIA cuTENSOR 2.0 Parity!)
 // ============================================================================
+// Both M8 contractions are already in GEMM order, with B transposed for QK.
+// Keep the direct and public API outputs separate. All CPU comparisons are
+// outside the timing brackets and use the original FP32 inputs.
+async function benchmarkContraction({ expr, shapeA, shapeB, a, b, batch, M, N, K, transB, repsPerRun, cudaKey, size }) {
+  const A = uploadBuf(a), B = uploadBuf(b);
+  const output = () => device.createBuffer({
+    size: batch * M * N * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+  });
+  const direct = output(), einsum = output();
+  try {
+    const timing = { runs: 12, repsPerRun };
+    const t = await timeGpuOp(enc => wg.tensor.encodeBatchedSgemm(enc, {
+      batch, M, N, K, transB, A, B, C: direct,
+    }), timing);
+    const te = await timeGpuOp(enc => wg.tensor.encodeEinsum(enc, {
+      expr, shapeA, shapeB, A, B, C: einsum,
+    }), timing);
+
+    let err2 = 0, err2E = 0, ref2 = 0, bitDiffs = 0;
+    let worstBatchRelL2 = 0, worstBatchEinsumRelL2 = 0;
+    for (let start = 0; start < batch; start += 8) {
+      const count = Math.min(batch - start, 8);
+      const read = buf => readBuf(buf, count * M * N * 4, Float32Array, start * M * N * 4);
+      const [got, gotE] = await Promise.all([read(direct), read(einsum)]);
+      const bits = new Uint32Array(got.buffer), bitsE = new Uint32Array(gotE.buffer);
+      for (let h = 0; h < count; h++) {
+        let d2 = 0, e2 = 0, r2 = 0;
+        for (let r = 0; r < M; r++) {
+          const left = ((start + h) * M + r) * K;
+          for (let c = 0; c < N; c++) {
+            const right = (start + h) * K * N + (transB ? c * K : c);
+            const step = transB ? 1 : N;
+            let ref = 0;
+            for (let k = 0; k < K; k++) ref += a[left + k] * b[right + k * step];
+            const i = (h * M + r) * N + c;
+            if (bits[i] !== bitsE[i]) bitDiffs++;
+            d2 += (got[i] - ref) ** 2;
+            e2 += (gotE[i] - ref) ** 2;
+            r2 += ref * ref;
+          }
+        }
+        err2 += d2; err2E += e2; ref2 += r2;
+        worstBatchRelL2 = Math.max(worstBatchRelL2, Math.sqrt(d2 / Math.max(r2, 1e-12)));
+        worstBatchEinsumRelL2 = Math.max(worstBatchEinsumRelL2, Math.sqrt(e2 / Math.max(r2, 1e-12)));
+      }
+    }
+    const ops = 2 * batch * M * N * K;
+    const relL2 = Math.sqrt(err2 / Math.max(ref2, 1e-12));
+    const einsumRelL2 = Math.sqrt(err2E / Math.max(ref2, 1e-12));
+    const outputsPerPath = batch * M * N;
+    for (const [label, time, err, worst] of [
+      ["SGEMM", t, relL2, worstBatchRelL2], ["encodeEinsum", te, einsumRelL2, worstBatchEinsumRelL2],
+    ]) {
+      const tf = ops / (time.medianMs * 1e9);
+      addRow({
+        milestone: "M8", name: `${label} · ${expr}`, size, cudaKey,
+        wgMs: time.medianMs, metricStr: `${tf.toFixed(2)} TF`,
+        accuracy: `relL2=${err.toExponential(2)} (${outputsPerPath} outputs)`, pass: worst < 1e-5,
+      });
+      log(`[M8] ${label} ${expr} ${time.medianMs.toFixed(3)} ms, worst batch relL2=${worst.toExponential(2)}`);
+    }
+    return {
+      ms: t.medianMs, tflops: ops / (t.medianMs * 1e9), relL2, worstBatchRelL2,
+      method: t.method, samplesMs: t.samplesMs,
+      einsumMs: te.medianMs, einsumTflops: ops / (te.medianMs * 1e9), einsumRelL2, worstBatchEinsumRelL2,
+      einsumMethod: te.method, einsumSamplesMs: te.samplesMs, ...timing, outputsPerPath, bitDiffs,
+      pass: worstBatchRelL2 < 1e-5 && worstBatchEinsumRelL2 < 1e-5,
+    };
+  } finally {
+    A.destroy(); B.destroy(); direct.destroy(); einsum.destroy();
+  }
+}
+
 export async function runMilestone8() {
+  const startedAt = new Date().toISOString();
   log("=== MILESTONE 8: wgTENSOR (NVIDIA cuTENSOR 2.0 Parity) ===");
   const m8 = {};
 
@@ -334,21 +408,37 @@ export async function runMilestone8() {
 
     const t = await timeGpuOp((enc) => wg.tensor.encodePermute2D(enc, { outer: N, rows: C, cols: HW, src: dSrc, dst: dDst }), { runs: 10, repsPerRun: 10 });
     const gbps = (2 * total * 4 / (t.medianMs * 1e-3)) / 1e9;
-    const got = await readBuf(dDst, 64 * HW * 4, Float32Array); // verify batch 0 completely!
-    let maxErr = 0;
-    for (let hw = 0; hw < HW; hw++) {
-      for (let c = 0; c < C; c++) {
-        const err = Math.abs(got[hw * C + c] - hSrc[c * HW + hw]);
-        if (err > maxErr) maxErr = err;
+    // Verify all 64 batches in 8 MiB chunks outside the timing bracket.
+    let maxErr = 0, mismatches = 0;
+    try {
+      for (let start = 0; start < N; start += 8) {
+        const count = Math.min(8, N - start);
+        const got = await readBuf(dDst, count * C * HW * 4, Float32Array, start * C * HW * 4);
+        for (let b = 0; b < count; b++) {
+          for (let hw = 0; hw < HW; hw++) {
+            for (let c = 0; c < C; c++) {
+              const val = got[(b * HW + hw) * C + c];
+              const ref = hSrc[((b + start) * C + c) * HW + hw];
+              if (val !== ref) {
+                mismatches++;
+                maxErr = Math.max(maxErr, Math.abs(val - ref));
+              }
+            }
+          }
+        }
       }
+    } finally {
+      dSrc.destroy(); dDst.destroy();
     }
-    dSrc.destroy(); dDst.destroy();
-    const pass = maxErr === 0;
-    m8.permute_4d_16m = { ms: t.medianMs, gbps, maxErr, repsPerRun: 10, pass };
+    const pass = mismatches === 0;
+    m8.permute_4d_16m = {
+      ms: t.medianMs, gbps, maxErr, mismatches, outputsChecked: total, method: t.method,
+      samplesMs: t.samplesMs, repsPerRun: 10, pass,
+    };
     addRow({
       milestone: "M8", name: "4D Permute NCHW→NHWC (SMEM Tile)", size: "64×64×64×64 (16.8M)",
       wgMs: t.medianMs, metricStr: `${gbps.toFixed(1)} GB/s`, cudaKey: "cutensor_permute_16m",
-      accuracy: `maxErr=${maxErr}`, pass,
+      accuracy: `${mismatches}/${total} mismatches`, pass,
     });
     log(`[M8] 4D Permute NCHW->NHWC: ${t.medianMs.toFixed(3)} ms (${gbps.toFixed(1)} GB/s), maxErr=${maxErr}`);
   }
@@ -429,36 +519,15 @@ export async function runMilestone8() {
 
   // 8.3 General 4D Einstein Contraction "ijkl,klmn->ijmn" [16,16,32,32] x [32,32,16,16]
   {
-    const plan = parseEinsumPlan("ijkl,klmn->ijmn", [16, 16, 32, 32], [32, 32, 16, 16]);
+    const expr = "ijkl,klmn->ijmn", shapeA = [16, 16, 32, 32], shapeB = [32, 32, 16, 16];
+    const plan = parseEinsumPlan(expr, shapeA, shapeB);
     const hA = new Float32Array(plan.M * plan.K), hB = new Float32Array(plan.K * plan.N);
     for (let i = 0; i < hA.length; i++) hA[i] = ((i * 1103515245) >>> 16 & 1023) / 1024 - 0.5;
     for (let i = 0; i < hB.length; i++) hB[i] = ((i * 214013) >>> 16 & 1023) / 1024 - 0.5;
-    const dA = uploadBuf(hA), dB = uploadBuf(hB);
-    const dC = device.createBuffer({ size: plan.M * plan.N * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-
-    const t = await timeGpuOp((enc) => wg.tensor.encodeBatchedSgemm(enc, { batch: 1, M: plan.M, N: plan.N, K: plan.K, A: dA, B: dB, C: dC }), { runs: 12, repsPerRun: 20 });
-    const tflops = (2 * plan.M * plan.N * plan.K / (t.medianMs * 1e-3)) / 1e12;
-    const got = await readBuf(dC, plan.M * plan.N * 4, Float32Array);
-    dA.destroy(); dB.destroy(); dC.destroy();
-
-    let err2 = 0, ref2 = 0;
-    for (let r = 0; r < 16; r++) {
-      for (let c = 0; c < 16; c++) {
-        let acc = 0;
-        for (let k = 0; k < plan.K; k++) acc += hA[r * plan.K + k] * hB[k * plan.N + c];
-        const d = got[r * plan.N + c] - acc;
-        err2 += d * d; ref2 += acc * acc;
-      }
-    }
-    const relL2 = Math.sqrt(err2 / Math.max(ref2, 1e-12));
-    const pass = relL2 < 1e-5;
-    m8.contract_4d = { ms: t.medianMs, tflops, relL2, repsPerRun: 20, pass };
-    addRow({
-      milestone: "M8", name: 'einsum("ijkl,klmn->ijmn")', size: "16×16×32×32",
-      wgMs: t.medianMs, metricStr: `${tflops.toFixed(2)} TFLOPS`, cudaKey: "cutensor_contract_4d",
-      accuracy: `relL2=${relL2.toExponential(2)}`, pass,
+    m8.contract_4d = await benchmarkContraction({
+      expr, shapeA, shapeB, a: hA, b: hB, batch: 1, M: 256, N: 256, K: 1024, transB: false,
+      repsPerRun: 20, cudaKey: "cutensor_contract_4d", size: "16×16×32×32",
     });
-    log(`[M8] 4D Contraction ijkl,klmn->ijmn: ${t.medianMs.toFixed(3)} ms (${tflops.toFixed(2)} TFLOPS), relL2=${relL2.toExponential(2)}`);
   }
 
   // 8.4 Batched Attention Contraction "bhqd,bhkd->bhqk" [8,12,256,64] x [8,12,256,64]
@@ -467,49 +536,15 @@ export async function runMilestone8() {
     const hQ = new Float32Array(B * M * K), hK = new Float32Array(B * N * K);
     for (let i = 0; i < hQ.length; i++) hQ[i] = Math.sin(i * 0.17) * 0.5;
     for (let i = 0; i < hK.length; i++) hK[i] = Math.cos(i * 0.13) * 0.5;
-    const dQ = uploadBuf(hQ), dK = uploadBuf(hK);
-    const dOut = device.createBuffer({ size: B * M * N * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-
-    const tDirect = await timeGpuOp((enc) => wg.tensor.encodeBatchedSgemm(enc, { batch: B, M, N, K, A: dQ, B: dK, C: dOut, transB: true }), { runs: 12, repsPerRun: 10 });
-    const tflopsDirect = (2 * B * M * N * K / (tDirect.medianMs * 1e-3)) / 1e12;
-    const gotDirect = await readBuf(dOut, M * N * 4, Float32Array); // verify batch 0
-
-    // A skipped or partially written result must not inherit the SGEMM answer.
-    dOut.destroy();
-    const dEinsum = device.createBuffer({ size: B * M * N * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-    const tEinsum = await timeGpuOp((enc) => wg.tensor.encodeEinsum(enc, {
-      expr: "bhqd,bhkd->bhqk", shapeA: [8, 12, 256, 64], shapeB: [8, 12, 256, 64], A: dQ, B: dK, C: dEinsum,
-    }), { runs: 12, repsPerRun: 10 });
-    const tflopsEinsum = (2 * B * M * N * K / (tEinsum.medianMs * 1e-3)) / 1e12;
-    const gotEinsum = await readBuf(dEinsum, M * N * 4, Float32Array);
-    dQ.destroy(); dK.destroy(); dEinsum.destroy();
-
-    let err2 = 0, err2E = 0, ref2 = 0;
-    for (let r = 0; r < 16; r++) {
-      for (let c = 0; c < 16; c++) {
-        let acc = 0;
-        for (let k = 0; k < K; k++) acc += hQ[r * K + k] * hK[c * K + k];
-        const d1 = gotDirect[r * N + c] - acc;
-        const d2 = gotEinsum[r * N + c] - acc;
-        err2 += d1 * d1; err2E += d2 * d2; ref2 += acc * acc;
-      }
-    }
-    const relL2 = Math.sqrt(err2 / Math.max(ref2, 1e-12));
-    const relL2Einsum = Math.sqrt(err2E / Math.max(ref2, 1e-12));
-    const pass = relL2 < 1e-5 && relL2Einsum < 1e-5;
-    m8.batched_qk = {
-      ms: tDirect.medianMs, tflops: tflopsDirect, relL2,
-      einsumMs: tEinsum.medianMs, einsumTflops: tflopsEinsum, einsumRelL2: relL2Einsum,
-      repsPerRun: 10, pass,
-    };
-    addRow({
-      milestone: "M8", name: 'Batched SGEMM (transB) / encodeEinsum("bhqd,bhkd->bhqk")', size: "96×256×256×64",
-      wgMs: tDirect.medianMs, metricStr: `${tflopsDirect.toFixed(2)} TF (einsum ${tEinsum.medianMs.toFixed(3)} ms)`, cudaKey: "cutensor_batched_qk",
-      accuracy: `relL2=${relL2.toExponential(2)} / ${relL2Einsum.toExponential(2)} (16×16 b0)`, pass,
+    m8.batched_qk = await benchmarkContraction({
+      expr: "bhqd,bhkd->bhqk", shapeA: [8, 12, M, K], shapeB: [8, 12, N, K],
+      a: hQ, b: hK, batch: B, M, N, K, transB: true,
+      repsPerRun: 10, cudaKey: "cutensor_batched_qk", size: "96×256×256×64",
     });
-    log(`[M8] Batched QK^T direct=${tDirect.medianMs.toFixed(3)} ms (${tflopsDirect.toFixed(2)} TF), encodeEinsum=${tEinsum.medianMs.toFixed(3)} ms (${tflopsEinsum.toFixed(2)} TF), relL2=${relL2.toExponential(2)}/${relL2Einsum.toExponential(2)}`);
   }
 
+  // A report can combine milestones from different runs.
+  report.m8Run = { startedAt, completedAt: new Date().toISOString(), userAgent: navigator.userAgent };
   report.milestones.m8_wgtensor = m8;
   return m8;
 }

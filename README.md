@@ -88,7 +88,7 @@ let sched = analyze_level_sets(rows, &l_row_ptr, &l_col_idx);
 
 ## Benchmarks (RTX 2070)
 
-Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` medians in Chromium Dawn/DX12 (with multi-rep bracketing on sub-millisecond kernels) against CUDA Events on the same GPU (`cuBLAS`, `cuSOLVER`, `cuSPARSE`, `cuFFT`, `cuRAND`, and PyTorch 2.10 / `cuDNN 9.10` via [`oracle_m9_pytorch.py`](benchmarks/cuda_oracle/oracle_m9_pytorch.py)). Raw recordings and CUDA oracle sources live in [`benchmarks/`](benchmarks/) and [`THE_WEBGPU_JOURNEY.md`](THE_WEBGPU_JOURNEY.md).
+Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` medians in Chromium Dawn (with multi-rep bracketing on sub-millisecond kernels) against CUDA Events on the same GPU (`cuBLAS`, `cuSOLVER`, `cuSPARSE`, `cuFFT`, `cuRAND`, and PyTorch 2.10 / `cuDNN 9.10` via [`oracle_m9_pytorch.py`](benchmarks/cuda_oracle/oracle_m9_pytorch.py)). Raw recordings and CUDA oracle sources live in [`benchmarks/`](benchmarks/) and [`THE_WEBGPU_JOURNEY.md`](THE_WEBGPU_JOURNEY.md).
 
 ### Summary (one representative op per module)
 
@@ -100,14 +100,15 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 | `wgSPARSE` | `SELL-32` SpMV / Batched `gtsv2` | `1M` rows / `100K × 64` | `0.202 ms` / `0.43 ms` | `0.215 ms` / `1.13 ms` | `0.0` diff / `err = 8.5e-8` |
 | `wgFFT` | 2D C2C / `df64` 1D FFT | `1024²` / `1024 × 1024` | `0.282 ms` / `0.584 ms` | `0.191 ms` / `0.719 ms` (`cuFFT`) | `1.1e-6` / `9.56e-15` |
 | `wgRAND` | `Philox4x32` Normal | `64M` `f32` | `1.114 ms` (`241 GB/s`) | `2.947 ms` (`91 GB/s`, `cuRAND`) | Bit-exact `Philox` core |
-| `wgTENSOR` | 4D Permute / Batched `QKᵀ` (`einsum`*) | `64⁴` / `96×256²×64` | `0.335 ms` / `0.318 ms` (`2.53 TF`) | `1.759 ms` (handwritten CUDA*) / `0.447 ms` | `maxErr = 0` / `1.48e-7` |
+| `wgTENSOR` | 4D Permute / Batched `QKᵀ` (`einsum`*) | `64⁴` / `96×256²×64` | `0.344 ms` / `0.318 ms` (`2.54 TF`) | `1.759 ms` (handwritten CUDA*) / `0.447 ms` | `0/16.8M` / `1.40e-7` (`6.29M`*) |
 | `wgDNN` | Softmax / FlashAttention-2–style fwd | `4096×1024` / `4×8×{1K,8K}×64` | `0.089 ms` / `2.49` & `91.5 ms` | `0.095 ms` (PyTorch CUDA) / `1.28 ms` (`MEM_EFF`*) | `4.4e-10` / `≤2.3e-8` (sampled*), `256 MiB` @ 8K |
 | `wgGRAPH` | PageRank ($M^T$, 30 iters) | `262K` V / `1.8M` E | `1.922 ms` | `4.673 ms` (`cuSPARSE`) | `rel L2 = 2.42e-7` vs FP64 |
 | `wgSPATIAL` | LBVH build + exact `k=8` k-NN | `65,536` 3D pts | `1.48 ms` + `3.53 ms` | `1.72 ms` + `7.05 ms` | `100%` recall (`1,024` checks) |
 
 *Benchmark qualifications:*
 - On Turing (SM75), PyTorch 2.10 / cuDNN 9 fused SDPA requires SM80+, so the reproducible `1K` CUDA baseline ([`oracle_m9_pytorch.py`](benchmarks/cuda_oracle/oracle_m9_pytorch.py), `fp32`, `TF32=off`) runs PyTorch's CUTLASS `EFFICIENT_ATTENTION` (`1.284 ms`; PyTorch `MATH` takes `5.386 ms`). Attention accuracy values (`2.30e-8` at 1K, `4.35e-9` at 4K, `2.14e-9` at 8K) are **sampled** checks against FP64 (6 query rows in head 0 for 1K; 4 query rows in head 0 for 4K/8K). `wgnum`'s attention implementation provides FlashAttention-2–style FP32 forward, Warp-32 subgroup FlashDecoding, and race-free backward (`dQ`, `dK`, `dV`) kernels (`D ∈ {32, 64, 128}`, MHA/GQA/MQA, full / upper-left / lower-right causal, LSE; FP16/BF16 is not yet implemented).
-- The 4D permutation CUDA baseline (`1.759 ms`) is a **handwritten naive CUDA kernel** (`oracle_m7_m10.cu::permute_nchw_nhwc_kernel`), not `cuTENSOR`. For `bhqd,bhkd->bhqk`, [`benchmarks/webgpu_rtx2070_m7_m10.json`](benchmarks/webgpu_rtx2070_m7_m10.json) records both direct `encodeBatchedSgemm(..., transB: true)` (`0.312 ms`, `2.58 TF`) and isolated `encodeEinsum("bhqd,bhkd->bhqk")` into its own output buffer (`0.318 ms`, `2.53 TF`, `rel L2 = 1.48e-7`) via automatic zero-copy `canTransB` detection.
+- The archived M8 run ([`benchmarks/webgpu_rtx2070_m7_m10.json`](benchmarks/webgpu_rtx2070_m7_m10.json), `m8Run`) checks every output outside the timing brackets (`16,777,216` permute outputs, `16,384` reduction rows, `65,536` 4D contraction outputs, and `6,291,456` batched `QKᵀ` outputs) and times direct `encodeBatchedSgemm` and `encodeEinsum` separately (`0 bitDiffs` on both contractions). Reduction GB/s counts each input byte once. The CUDA reduction baseline (`0.508 ms`) uses a handwritten FP32 sum kernel on zero-filled inputs.
+- The 4D permutation CUDA baseline (`1.759 ms`) is a **handwritten naive CUDA kernel** (`oracle_m7_m10.cu::permute_nchw_nhwc_kernel`), not `cuTENSOR`. For `bhqd,bhkd->bhqk`, [`benchmarks/webgpu_rtx2070_m7_m10.json`](benchmarks/webgpu_rtx2070_m7_m10.json) records both direct `encodeBatchedSgemm(..., transB: true)` (`0.309 ms`, `2.60 TF`) and isolated `encodeEinsum("bhqd,bhkd->bhqk")` into its own output buffer (`0.318 ms`, `2.54 TF`, full-output `rel L2 = 1.40e-7`, `0 bitDiffs`) via automatic zero-copy `canTransB` detection.
 - `SELL-32` SpMV benchmarks prepacked `SELL-32` (excluding packing time) against CSR `cuSPARSE`; `gtsv2` uses a structure-of-arrays no-pivot Thomas solver (requires diagonally dominant systems) vs. contiguous `gtsv2StridedBatch`.
 - Randomized top-$K$ symmetric eigensolver (`syevdx` / SmartPCA, subspace iteration + Rayleigh–Ritz) and randomized rank-16 SVD (`gesvdr`) compare rank-16 approximation times against full dense `Ssyevd`/`Sgesvd` baselines rather than matched randomized CUDA solvers.
 - `R2C / C2R` timings bracket the forward `R2C` pass (matching the CUDA `R2C` oracle); `df64` compares emulated double-float (`~48`-bit mantissa) against native `FP64` `DGEMM`/`Z2Z`; full dense factorizations (`potrf`/`getrf`/`geqrf` at `2048²`) and host-synchronized dynamic BFS are slower in WebGPU than CUDA.
@@ -149,11 +150,11 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 | `wgRAND` | `Philox4x32` Box-Muller Normal | `64M` `f32` (`256 MB`) | `1.114 ms` (`240.9 GB/s`, 2×) | `2.947 ms` (`91.1 GB/s`) | `μ=-0.0008`, `σ=1.0001` (`2M` val) |
 | `wgRAND` | `Philox4x32` Poisson($\lambda=8$) | `16M` `u32` (`64 MB`) | `0.508 ms` (`132.1 GB/s`, 4×) | `2.505 ms` (`26.8 GB/s`) | `μ=7.997`, `σ²=7.990` (`1M` val) |
 | `wgRAND` | `Sobol32` QMC (64D + Owen ON) | `256K × 64D` (`16M`) | `0.694 ms` (`96.8 GB/s`, 6×) | `0.672 ms` (unscrambled) | 8D QMC err `3.86e-5` |
-| `wgTENSOR` | 4D Permute `NCHW → NHWC` | `64⁴` (`16.8M` `f32`) | `0.335 ms` (`400.9 GB/s`, 10×) | `1.759 ms` (`76.3 GB/s`, handwritten CUDA) | `maxErr = 0` |
-| `wgTENSOR` | 4D Mode Reduce (`df64` Sum / Mean) | `64⁴ → 64²` (`16.8M`) | `0.438` / `0.463 ms` (`153.2` / `144.9 GB/s`, 8×) | `0.508 ms` (`132.2 GB/s`, handwritten CUDA) | All `4096` rows `≤ 5.69e-11` (`0` bad) |
-| `wgTENSOR` | 4D Mode Reduce (`df64` SumSq / L2) | `64⁴ → 64²` (`16.8M`) | `0.728` / `0.750 ms` (`92.2` / `89.4 GB/s`, 8×) | — | All `4096` rows `≤ 7.75e-15` / `5.53e-15` |
-| `wgTENSOR` | 4D `einsum("ijkl,klmn->ijmn")` | `16×16×32×32` | `0.115 ms` (`1.17 TF`, 20×) | `0.306 ms` (`0.44 TF`, cuBLAS) | `rel L2 = 0` |
-| `wgTENSOR` | Batched `QKᵀ` (`SGEMM` / `encodeEinsum`) | `96×256×256×64` | `0.312` / `0.318 ms` (`2.58` / `2.53 TF`, 10×) | `0.447 ms` (`1.80 TF`, cuBLAS) | `rel L2 = 1.48e-7` / `1.48e-7` (16×16 b0) |
+| `wgTENSOR` | 4D Permute `NCHW → NHWC` | `64⁴` (`16.8M` `f32`) | `0.344 ms` (`390.3 GB/s`, 10×) | `1.759 ms` (`76.3 GB/s`, handwritten CUDA) | `0 / 16,777,216` mismatches |
+| `wgTENSOR` | 4D Mode Reduce (`df64` Sum / Mean) | `64⁴ → 64²` (`16.8M`) | `0.441` / `0.465 ms` (`152.0` / `144.4 GB/s`, 8×) | `0.508 ms` (`132.2 GB/s`, handwritten FP32 Sum only) | All `4096` rows `≤ 5.69e-11` (`0` bad) |
+| `wgTENSOR` | 4D Mode Reduce (`df64` SumSq / L2) | `64⁴ → 64²` (`16.8M`) | `0.714` / `0.710 ms` (`94.0` / `94.6 GB/s`, 8×) | — | Max over `4096` rows `7.75e-15` / `5.53e-15` |
+| `wgTENSOR` | 4D `ijkl,klmn->ijmn` (`SGEMM` / `encodeEinsum`) | `16×16×32×32` | `0.115` / `0.114 ms` (`1.17` / `1.17 TF`, 20×) | `0.306 ms` (`0.44 TF`, cuBLAS) | `rel L2 = 0` (`65,536` outputs, `0` diffs) |
+| `wgTENSOR` | Batched `QKᵀ` (`SGEMM` / `encodeEinsum`) | `96×256×256×64` | `0.309` / `0.318 ms` (`2.60` / `2.54 TF`, 10×) | `0.447 ms` (`1.80 TF`, cuBLAS) | `rel L2 = 1.40e-7` (`6.29M` outputs, `0` diffs) |
 | `wgDNN` | Conv2D `3×3` + Bias + ReLU | `8×64→128 @ 56×56` | `1.442 ms` (`2.57 TF`) | `0.704 ms` (`5.26 TF`, `cuDNN 9`*) | `rel L2 = 5.97e-7` |
 | `wgDNN` | DepthwiseConv2D `3×3` | `16×128 @ 56×56` | `0.606 ms` (`84.8 GB/s`, 8×) | `0.330 ms` (`155.7 GB/s`, `cuDNN 9`*) | `maxErr = 2.08e-7` |
 | `wgDNN` | Online Safe Softmax (`vec4`) | `4096 × 1024` | `0.089 ms` (`376.5 GB/s`, 25×) | `0.095 ms` (`353.2 GB/s`, PyTorch CUDA*) | `maxErr = 4.42e-10` |
