@@ -138,6 +138,8 @@ Every shader below is validated on both Dawn/Tint and Rust `naga`, with zero cro
 | `tensor/tensor_reduce.wgsl` | `reduce_contig`, `reduce_strided_nd` | Arbitrary-axis reduction with `df64` Knuth TwoSum (2D grid for `>65,535` outputs; consistent `dst` & `dst_df64` for `beta != 0`) |
 | `tensor/batched_sgemm.wgsl` | `main` | `64×64×16` SMEM strided batched SGEMM (`transA`/`transB`, oversized grid `>65,535` batches, arbitrary shapes) |
 
+Both tensor reductions accept `op` values 0 (sum), 1 (mean), 2 (max), 3 (min), 4 (L2 norm) and 5 (sum of squares). The kernels write an FP32 result to `dst` and a high/low FP32 pair to `dstDf64`. When `beta` is nonzero, keep the buffers consistent because a nonzero pair takes precedence. Mean, L2 and sum of squares read each row twice within a single dispatch to scale the inputs before reduction. Double-float improves precision but retains FP32 exponent limits.
+
 ### `wgDNN` (`shaders/dnn/` — 9 files)
 | Shader | Entry Points | Notes |
 |---|---|---|
