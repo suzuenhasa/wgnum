@@ -16,7 +16,7 @@ struct BatchedGemmParams {
   strideA: u32,   // elements between batches of A (0 = broadcast!)
   strideB: u32,   // elements between batches of B (0 = broadcast!)
   strideC: u32,   // elements between batches of C
-  flags: u32,     // bit0 = transA, bit1 = transB
+  flags: u32,     // bit0 = transA, bit1 = transB, bit2 = flat_grid (oversized dispatch)
   alpha: f32,
   beta: f32,
   _p0: f32,
@@ -32,11 +32,22 @@ struct BatchedGemmParams {
 var<workgroup> As: array<f32, 1040>; // 16 * 65
 var<workgroup> Bs: array<f32, 1040>; // 16 * 65
 
+fn batched_tile_id(group: vec3<u32>, grid: vec3<u32>) -> vec3<u32> {
+  if ((gp.flags & 4u) == 0u) { return group; }
+  let n_tiles = (gp.N + 63u) / 64u;
+  let m_tiles = (gp.M + 63u) / 64u;
+  let index = group.y * grid.x + group.x;
+  let row = index / n_tiles;
+  return vec3<u32>(index % n_tiles, row % m_tiles, row / m_tiles);
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn main(
-  @builtin(workgroup_id) wgid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>
+  @builtin(workgroup_id) group: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(num_workgroups) grid: vec3<u32>
 ) {
+  let wgid = batched_tile_id(group, grid);
   let b = wgid.z;
   if (b >= gp.batch) { return; }
 

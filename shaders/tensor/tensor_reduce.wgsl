@@ -68,10 +68,11 @@ fn df_mul_f32_dekker(a: vec2<f32>, s: f32) -> vec2<f32> {
 @compute @workgroup_size(256)
 fn reduce_contig(
   @builtin(workgroup_id) wgid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(num_workgroups) grid: vec3<u32>
 ) {
   df_init(rp.df_zero, 1.0 + rp.df_zero);
-  let row = wgid.x;
+  let row = wgid.y * grid.x + wgid.x;
   if (row >= rp.m_out) { return; }
   let tid = lid.x;
   let base = row * rp.k_red;
@@ -128,10 +129,11 @@ fn reduce_contig(
 @compute @workgroup_size(256)
 fn reduce_strided_nd(
   @builtin(workgroup_id) wgid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(num_workgroups) grid: vec3<u32>
 ) {
   df_init(rp.df_zero, 1.0 + rp.df_zero);
-  let out_idx = wgid.x;
+  let out_idx = wgid.y * grid.x + wgid.x;
   if (out_idx >= rp.m_out) { return; }
   let tid = lid.x;
 

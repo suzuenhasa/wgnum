@@ -1044,10 +1044,20 @@ async function init() {
     try {
       const rr = await runAnisotropicRace(ctx, aniso, $("race-canvas"));
       lastRaceReport = rr;
-      setBadge($("race-stat-jac"), `Jacobi @120: ${fmtSci(rr.jacobiEnd)}`, rr.jacobiHit1e6 ? "ok" : "err");
-      setBadge($("race-stat-ic0"), `IC(0) @120: ${fmtSci(rr.ic0End)} (${rr.ic0Hit1e6 ? rr.ic0Hit1e6 + " it!" : ">120"})`, "ok");
-      const gain = rr.jacobiEnd / Math.max(rr.ic0End, 1e-12);
-      setBadge($("race-badge"), `IC(0) ${gain >= 100 ? gain.toExponential(1) : gain.toFixed(1)}× LOWER RESIDUAL!`, "ok");
+      const jac = rr.jacobiTrueRelRes, ic = rr.ic0TrueRelRes;
+      const status = value => !Number.isFinite(value) ? "err" : value < 1e-6 ? "ok" : "warn";
+      setBadge($("race-stat-jac"), `Jacobi true @120 · ${fmtSci(jac)}`, status(jac));
+      setBadge($("race-stat-ic0"), `IC(0) true @120 · ${fmtSci(ic)}`, status(ic));
+      const larger = Math.max(jac, ic);
+      if (!Number.isFinite(larger)) {
+        setBadge($("race-badge"), "Nonfinite residual", "err");
+      } else if (jac === ic) {
+        setBadge($("race-badge"), "Equal true residuals at 120 iterations");
+      } else {
+        const reduction = 100 * Math.abs(jac - ic) / larger;
+        const winner = ic < jac ? "IC(0)" : "Jacobi";
+        setBadge($("race-badge"), `${winner} true residual ${reduction.toFixed(1)}% lower at 120 iterations`);
+      }
     } catch (e) {
       setBadge($("race-badge"), "Race Error", "err");
       log(`Race error: ${e.message}`);

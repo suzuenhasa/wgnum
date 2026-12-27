@@ -33,7 +33,7 @@ struct TransposeParams {
     H: u32,       // input rows
     W: u32,       // input cols
     batch: u32,   // number of H x W matrices
-    _pad: u32,
+    flat_grid: u32, // 0 for native XYZ dispatch, 1 for oversized grids
     dir: f32,     // -1.0 Forward / +1.0 Inverse (for Four-Step twiddle!)
     _pad1: f32,
     _pad2: f32,
@@ -51,12 +51,25 @@ fn cmul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(fma(a.x, b.x, -a.y * b.y), fma(a.x, b.y, a.y * b.x));
 }
 
+// Only the oversized dispatch needs to recover the original tile coordinates.
+// Any padding decodes to b >= batch and is discarded uniformly before the barrier.
+fn transpose_tile_id(group: vec3<u32>, grid: vec3<u32>) -> vec3<u32> {
+    if (params.flat_grid == 0u) { return group; }
+    let cols = (params.W + 31u) / 32u;
+    let rows = (params.H + 31u) / 32u;
+    let index = group.y * grid.x + group.x;
+    let row = index / cols;
+    return vec3<u32>(index % cols, row % rows, row / rows);
+}
+
 // Dispatch: (ceil(W / 32), ceil(H / 32), batch), workgroup_size(32, 8)
 @compute @workgroup_size(32, 8)
 fn transpose_c2c(
     @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
 ) {
+    let wg_id = transpose_tile_id(group, grid);
     let tx = lid.x;
     let ty = lid.y;
     let H = params.H;
@@ -92,8 +105,10 @@ fn transpose_c2c(
 @compute @workgroup_size(32, 8)
 fn transpose_twiddle_c2c(
     @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
 ) {
+    let wg_id = transpose_tile_id(group, grid);
     let tx = lid.x;
     let ty = lid.y;
     let H = params.H;

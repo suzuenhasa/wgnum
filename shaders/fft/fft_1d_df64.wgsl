@@ -61,13 +61,14 @@ fn df_csub(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(re.x, re.y, im.x, im.y);
 }
 
-// Dispatch: `batch` workgroups, workgroup_size(256)
+// Dispatch: `batch` workgroups across X and Y, workgroup_size(256)
 @compute @workgroup_size(256)
 fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
 ) {
-    let b_idx = wg_id.x;
+    let b_idx = wg_id.y * grid.x + wg_id.x;
     if (b_idx >= params.batch) { return; }
 
     df_init(params.df_zero, params.df_one);

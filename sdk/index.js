@@ -538,10 +538,13 @@ export function createWgNum(device, options = {}) {
   // Forward reference helpers shared between namespaces
   async function encodeBatchedSgemmInternal(encoder, { batch, M, N, K, A, B, C, strideA = M * K, strideB = K * N, strideC = M * N, transA = false, transB = false, alpha = 1.0, beta = 0.0 }) {
     const pipe = await getPipeline("tensor", "batched_sgemm", "main");
+    const nTiles = Math.ceil(N / 64), mTiles = Math.ceil(M / 64);
+    const limit = device.limits?.maxComputeWorkgroupsPerDimension ?? 65535;
+    const flatten = nTiles > limit || mTiles > limit || batch > limit;
     const ab = new ArrayBuffer(48), dv = new DataView(ab);
     dv.setUint32(0, batch, true); dv.setUint32(4, M, true); dv.setUint32(8, N, true); dv.setUint32(12, K, true);
     dv.setUint32(16, strideA, true); dv.setUint32(20, strideB, true); dv.setUint32(24, strideC, true);
-    dv.setUint32(28, (transA ? 1 : 0) | (transB ? 2 : 0), true);
+    dv.setUint32(28, (transA ? 1 : 0) | (transB ? 2 : 0) | (flatten ? 4 : 0), true);
     dv.setFloat32(32, alpha, true); dv.setFloat32(36, beta, true);
     const u = makeUniform(new Uint8Array(ab));
     const bg = device.createBindGroup({
@@ -555,7 +558,8 @@ export function createWgNum(device, options = {}) {
     });
     const pass = encoder.beginComputePass();
     pass.setPipeline(pipe); pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(Math.ceil(N / 64), Math.ceil(M / 64), batch);
+    if (flatten) dispatchLinear(pass, nTiles * mTiles * batch);
+    else pass.dispatchWorkgroups(nTiles, mTiles, batch);
     pass.end();
     return u;
   }
@@ -3652,7 +3656,7 @@ export function createWgNum(device, options = {}) {
           ],
         });
         const pass = encoder.beginComputePass();
-        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(batch);
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, batch);
         pass.end();
         return u;
       },
@@ -3677,7 +3681,7 @@ export function createWgNum(device, options = {}) {
           ],
         });
         const pass = encoder.beginComputePass();
-        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(batch);
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, batch);
         pass.end();
         return u;
       },
@@ -3686,7 +3690,10 @@ export function createWgNum(device, options = {}) {
         const ep = twiddleDir !== 0 ? "transpose_twiddle_c2c" : "transpose_c2c";
         const pipe = await getPipeline("fft", "fft_2d_c2c", ep);
         const ab = new ArrayBuffer(32), dv = new DataView(ab);
-        dv.setUint32(0, H, true); dv.setUint32(4, W, true); dv.setUint32(8, batch, true); dv.setUint32(12, 0, true);
+        const cols = Math.ceil(W / 32), rows = Math.ceil(H / 32);
+        const limit = device.limits?.maxComputeWorkgroupsPerDimension ?? 65535;
+        const flatten = cols > limit || rows > limit || batch > limit;
+        dv.setUint32(0, H, true); dv.setUint32(4, W, true); dv.setUint32(8, batch, true); dv.setUint32(12, flatten ? 1 : 0, true);
         dv.setFloat32(16, twiddleDir, true);
         const u = makeUniform(new Uint8Array(ab));
         const bg = device.createBindGroup({
@@ -3699,7 +3706,8 @@ export function createWgNum(device, options = {}) {
         });
         const pass = encoder.beginComputePass();
         pass.setPipeline(pipe); pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(W / 32), Math.ceil(H / 32), batch);
+        if (flatten) dispatchLinear(pass, cols * rows * batch);
+        else pass.dispatchWorkgroups(cols, rows, batch);
         pass.end();
         return u;
       },
@@ -3745,7 +3753,7 @@ export function createWgNum(device, options = {}) {
           ],
         });
         const pass = encoder.beginComputePass();
-        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(batch);
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, batch);
         pass.end();
         return u;
       },
@@ -3846,14 +3854,14 @@ export function createWgNum(device, options = {}) {
           entries: [{ binding: 0, resource: { buffer: u } }, { binding: 1, resource: { buffer: input } }, { binding: 3, resource: { buffer: bufA } }],
         });
         let pass = encoder.beginComputePass();
-        pass.setPipeline(pA); pass.setBindGroup(0, bgA); pass.dispatchWorkgroups(Math.ceil((batch * m) / 256)); pass.end();
+        pass.setPipeline(pA); pass.setBindGroup(0, bgA); dispatchLinear(pass, Math.ceil((batch * m) / 256)); pass.end();
 
         const bgB = device.createBindGroup({
           layout: pB.getBindGroupLayout(0),
           entries: [{ binding: 0, resource: { buffer: u } }, { binding: 3, resource: { buffer: bufB } }],
         });
         pass = encoder.beginComputePass();
-        pass.setPipeline(pB); pass.setBindGroup(0, bgB); pass.dispatchWorkgroups(Math.ceil(m / 256)); pass.end();
+        pass.setPipeline(pB); pass.setBindGroup(0, bgB); dispatchLinear(pass, Math.ceil(m / 256)); pass.end();
 
         const hFA = await runPow2(bufA, bufFA, batch, false, 1.0);
         const hFB = await runPow2(bufB, bufFB, 1, false, 1.0);
@@ -3866,7 +3874,7 @@ export function createWgNum(device, options = {}) {
           ],
         });
         pass = encoder.beginComputePass();
-        pass.setPipeline(pMul); pass.setBindGroup(0, bgMul); pass.dispatchWorkgroups(Math.ceil((batch * m) / 256)); pass.end();
+        pass.setPipeline(pMul); pass.setBindGroup(0, bgMul); dispatchLinear(pass, Math.ceil((batch * m) / 256)); pass.end();
 
         const hInv = await runPow2(bufA, bufFA, batch, true, 1.0 / m);
 
@@ -3875,7 +3883,7 @@ export function createWgNum(device, options = {}) {
           entries: [{ binding: 0, resource: { buffer: u } }, { binding: 1, resource: { buffer: bufFA } }, { binding: 3, resource: { buffer: output } }],
         });
         pass = encoder.beginComputePass();
-        pass.setPipeline(pPost); pass.setBindGroup(0, bgPost); pass.dispatchWorkgroups(Math.ceil((batch * n) / 256)); pass.end();
+        pass.setPipeline(pPost); pass.setBindGroup(0, bgPost); dispatchLinear(pass, Math.ceil((batch * n) / 256)); pass.end();
 
         return makeCompositeHandle([u, hFA, hFB, hInv, bufA, bufFA, bufB, bufFB]);
       },
@@ -4193,8 +4201,12 @@ export function createWgNum(device, options = {}) {
 
       async encodePermute2D(encoder, { outer = 1, rows, cols, src, dst, alpha = 1.0 }) {
         const pipe = await getPipeline("tensor", "permute_tile_2d", "main");
-        const ab = new ArrayBuffer(16), dv = new DataView(ab);
+        const cTiles = Math.ceil(cols / 32), rTiles = Math.ceil(rows / 32);
+        const limit = device.limits?.maxComputeWorkgroupsPerDimension ?? 65535;
+        const flatten = cTiles > limit || rTiles > limit || outer > limit;
+        const ab = new ArrayBuffer(32), dv = new DataView(ab);
         dv.setUint32(0, outer, true); dv.setUint32(4, rows, true); dv.setUint32(8, cols, true); dv.setFloat32(12, alpha, true);
+        dv.setUint32(16, flatten ? 1 : 0, true);
         const u = makeUniform(new Uint8Array(ab));
         const bg = device.createBindGroup({
           layout: pipe.getBindGroupLayout(0),
@@ -4206,7 +4218,8 @@ export function createWgNum(device, options = {}) {
         });
         const pass = encoder.beginComputePass();
         pass.setPipeline(pipe); pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(cols / 32), Math.ceil(rows / 32), outer);
+        if (flatten) dispatchLinear(pass, cTiles * rTiles * outer);
+        else pass.dispatchWorkgroups(cTiles, rTiles, outer);
         pass.end();
         return u;
       },
@@ -4260,7 +4273,7 @@ export function createWgNum(device, options = {}) {
         });
         const pass = encoder.beginComputePass();
         pass.setPipeline(pipe); pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(mOut);
+        dispatchLinear(pass, mOut);
         pass.end();
         return u;
       },
@@ -4294,7 +4307,7 @@ export function createWgNum(device, options = {}) {
         });
         const pass = encoder.beginComputePass();
         pass.setPipeline(pipe); pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(mOut);
+        dispatchLinear(pass, mOut);
         pass.end();
         return u;
       },

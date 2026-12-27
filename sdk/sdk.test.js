@@ -598,6 +598,19 @@ describe("@suzuenhasa/wgnum SDK integrity & math helpers", () => {
     expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:fft/fft_1d_c2c:fft_1d_smem");
     expect(w32.dispatchedGrids.at(-1)).toEqual([35000, 2, 1]);
 
+    // Real, double-float, Bluestein and tiled transposes can also cross the grid limit.
+    for (const key of ["encodeFft1dR2C", "encodeFft1dC2R", "encodeFft1dDf64"]) {
+      (await wgW32.fft[key](enc32, { n: 128, batch: 65537, input: mk(), output: mk(), twiddles: mk() })).destroy();
+      expect(w32.dispatchedGrids.at(-1)).toEqual([32769, 2, 1]);
+    }
+    (await wgW32.fft.encodeTranspose2d(enc32, { H: 3, W: 7, batch: 65536, input: mk(), output: mk() })).destroy();
+    expect(w32.dispatchedGrids.at(-1)).toEqual([32768, 2, 1]);
+    expect(new DataView(w32.writtenUniforms.at(-1).buffer).getUint32(12, true)).toBe(1);
+    w32.dispatchedGrids.length = 0;
+    (await wgW32.fft.encodeFft1dArbitrary(enc32, { n: 97, batch: 65536, input: mk(), output: mk() })).destroy();
+    expect(w32.dispatchedGrids[0]).toEqual([32768, 2, 1]);
+    expect(w32.dispatchedGrids.every(grid => grid.every(d => d <= 65535))).toBe(true);
+
     // 4. LayerNorm modes: 0=with beta, 1=RMSNorm, 2=LayerNorm without beta
     await wgW32.dnn.encodeLayerNorm(enc32, { rows: 1, cols: 4, input: mk(), gamma: mk(), beta: mk(), output: mk() });
     expect(new DataView(w32.writtenUniforms.at(-1).buffer).getUint32(8, true)).toBe(0);
@@ -628,11 +641,21 @@ describe("@suzuenhasa/wgnum SDK integrity & math helpers", () => {
     expect(new DataView(w32.writtenUniforms.at(-1).buffer).getUint32(28, true)).toBe(2); // transB flag bit 1!
     hEin.destroy();
 
-    // General tensor operations also cross the 65,535 workgroup boundary at 64^4.
+    // General tensor operations also cross the 65,535 workgroup boundary at 64^4 / large batches.
     await wgW32.tensor.encodePermute(enc32, { srcShape: [64,64,64,64], perm: [0,2,3,1], src: mk(2**26), dst: mk(2**26) });
     expect(w32.dispatchedGrids.at(-1)).toEqual([32768, 2, 1]);
     await wgW32.tensor.encodeElementwise(enc32, { shape: [2**24], strA: [1], strB: [1], A: mk(2**26), B: mk(2**26), D: mk(2**26) });
     expect(w32.dispatchedGrids.at(-1)).toEqual([32768, 2, 1]);
+    (await wgW32.tensor.encodePermute2D(enc32, { outer: 65536, rows: 4, cols: 5, src: mk(), dst: mk() })).destroy();
+    expect(w32.dispatchedGrids.at(-1)).toEqual([32768, 2, 1]);
+    expect(new DataView(w32.writtenUniforms.at(-1).buffer).getUint32(16, true)).toBe(1);
+    (await wgW32.tensor.encodeReduceContig(enc32, { mOut: 65537, kRed: 4, src: mk(), dst: mk(), dstDf64: mk() })).destroy();
+    expect(w32.dispatchedGrids.at(-1)).toEqual([32769, 2, 1]);
+    (await wgW32.tensor.encodeReduceStrided(enc32, { outShape: [256, 257], outInStride: [257 * 4, 4], redShape: [4], redInStride: [1], src: mk(), dst: mk(), dstDf64: mk() })).destroy();
+    expect(w32.dispatchedGrids.at(-1)).toEqual([32896, 2, 1]);
+    (await wgW32.tensor.encodeBatchedSgemm(enc32, { batch: 65536, M: 2, N: 2, K: 2, A: mk(), B: mk(), C: mk() })).destroy();
+    expect(w32.dispatchedGrids.at(-1)).toEqual([32768, 2, 1]);
+    expect(new DataView(w32.writtenUniforms.at(-1).buffer).getUint32(28, true) & 4).toBe(4);
 
     w32.copies.length = 0;
     w32.dispatchedPipes.length = 0;

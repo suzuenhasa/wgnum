@@ -72,9 +72,12 @@ fn cmul_bl(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
 
 // 1. Prepare zero-padded chirped input A[b, 0..M-1] from x[b, 0..N-1]
 @compute @workgroup_size(256)
-fn bluestein_prep_a(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn bluestein_prep_a(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
     let total = bp.batch * bp.m;
-    let idx = gid.x;
+    let idx = gid.y * grid.x * 256u + gid.x;
     if (idx >= total) { return; }
     let b = idx / bp.m;
     let k = idx - b * bp.m;
@@ -88,8 +91,11 @@ fn bluestein_prep_a(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // 2. Build 1D wrapped chirp kernel B[0..M-1] (single batch, shared across all batches!)
 @compute @workgroup_size(256)
-fn bluestein_prep_b(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let k = gid.x;
+fn bluestein_prep_b(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
+    let k = gid.y * grid.x * 256u + gid.x;
     if (k >= bp.m) { return; }
     if (k < bp.n) {
         buf_out[k] = exact_cossin(chirp_angle(k, bp.n, -bp.dir));
@@ -103,9 +109,12 @@ fn bluestein_prep_b(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // 3. Pointwise spectrum multiply: out[b, k] = FA[b, k] * FB[k]
 @compute @workgroup_size(256)
-fn bluestein_cmul(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn bluestein_cmul(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
     let total = bp.batch * bp.m;
-    let idx = gid.x;
+    let idx = gid.y * grid.x * 256u + gid.x;
     if (idx >= total) { return; }
     let k = idx % bp.m;
     buf_out[idx] = cmul_bl(buf_a[idx], buf_b[k]);
@@ -113,9 +122,12 @@ fn bluestein_cmul(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // 4. Post-multiply & extract N output bins: out[b, k] = scale * conv[b, k] * chirp(k)
 @compute @workgroup_size(256)
-fn bluestein_post(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn bluestein_post(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+) {
     let total = bp.batch * bp.n;
-    let idx = gid.x;
+    let idx = gid.y * grid.x * 256u + gid.x;
     if (idx >= total) { return; }
     let b = idx / bp.n;
     let k = idx - b * bp.n;

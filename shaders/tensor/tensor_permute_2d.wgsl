@@ -8,6 +8,10 @@ struct Tile2dParams {
   rows: u32,
   cols: u32,
   alpha: f32,
+  flat_grid: u32, // 0 for native XYZ dispatch, 1 for oversized grids
+  _pad0: u32,
+  _pad1: u32,
+  _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> tp: Tile2dParams;
@@ -16,11 +20,22 @@ struct Tile2dParams {
 
 var<workgroup> smem_tile: array<f32, 1056>; // 32 * 33 padded -> zero bank conflicts!
 
+fn permute2d_tile_id(group: vec3<u32>, grid: vec3<u32>) -> vec3<u32> {
+  if (tp.flat_grid == 0u) { return group; }
+  let c_tiles = (tp.cols + 31u) / 32u;
+  let r_tiles = (tp.rows + 31u) / 32u;
+  let index = group.y * grid.x + group.x;
+  let row = index / c_tiles;
+  return vec3<u32>(index % c_tiles, row % r_tiles, row / r_tiles);
+}
+
 @compute @workgroup_size(32, 8, 1)
 fn main(
-  @builtin(workgroup_id) wgid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>
+  @builtin(workgroup_id) group: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(num_workgroups) grid: vec3<u32>
 ) {
+  let wgid = permute2d_tile_id(group, grid);
   let b = wgid.z;
   if (b >= tp.outer) { return; }
   let base_off = b * tp.rows * tp.cols;

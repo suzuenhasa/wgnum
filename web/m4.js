@@ -2,11 +2,8 @@
 // The WebGPU Journey — Milestone 4: wgSPARSE Tier 2 (Deadlock-Free Preconditioners!)
 // ============================================================================
 // 1. LIVE INTERACTIVE UNLOCK (Showcase E):
-//    Stiff Anisotropic 3D Engineering PDE Convergence Race (64³ = 262,144 unknowns!)
-//    Drag Anisotropy Ratio (1:1 -> 10:1 -> 100:1 -> 1000:1) & race:
-//      - Standard Jacobi-PCG (stalls on stiff anisotropy!) vs.
-//      - Our Deadlock-Free Level-Set IC(0)-PCG (cuts iterations ~3-4x, ZERO spin-waits!)
-//    Plus live visualization of the 190-Wave Topological Level-Set Parallelism!
+//    The 48³ demo samples both recursive and recomputed residuals every
+//    four iterations. The graph and badges use the recomputed values.
 // 2. FULL wgSPARSE TIER 2 BENCHMARK SUITE vs. RTX 2070 NVIDIA libcusparse.so:
 //    - Deadlock-Free Level-Set SpSV Lower (262k rows) vs cuSPARSE 31.4 GB/s (0.365 ms)
 //    - Deadlock-Free Level-Set IC(0) Factorization (262k rows, verified exact on pattern!)
@@ -274,7 +271,7 @@ function createIC0Pipelines(device, ic0Code) {
 // ============================================================================
 export async function runAnisotropicRace(ctx, anisoRatio, canvas) {
   const { device, loadText, createValidatedPipeline, log } = ctx;
-  const gridN = 48; // 48^3 = 110,592 unknowns (instant live race < 50 ms on RTX 2070!)
+  const gridN = 48; // 48^3 = 110,592 unknowns
   const mat = buildAnisotropicPoisson3D(gridN, anisoRatio, 1.0, 1.0);
   const N = mat.N;
   const maxIters = 120;
@@ -320,7 +317,7 @@ export async function runAnisotropicRace(ctx, anisoRatio, canvas) {
   for (let r = 0; r < N; r++) {
     let s = 0;
     for (let k = mat.rowPtr[r]; k < mat.rowPtr[r + 1]; k++) s += mat.vals[k] * xTrue[mat.colIdx[k]];
-    bHost[r] = s; bNorm2 += s * s;
+    bHost[r] = s; bNorm2 += bHost[r] * bHost[r];
   }
   const bNorm = Math.sqrt(bNorm2);
 
@@ -347,7 +344,7 @@ export async function runAnisotropicRace(ctx, anisoRatio, canvas) {
   const bufAp = device.createBuffer({ size: N * 4, usage: S });
   const bufPart = device.createBuffer({ size: wgRed * 16, usage: S });
   const bufState = device.createBuffer({ size: 6 * 8, usage: S | CS });
-  const rdState = device.createBuffer({ size: 6 * 8, usage: CD | GPUBufferUsage.MAP_READ });
+  const rdState = device.createBuffer({ size: 6 * 8 + N * 4, usage: CD | GPUBufferUsage.MAP_READ });
 
   const bufParSell = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | CD });
   { const ab = new ArrayBuffer(16), dv = new DataView(ab); dv.setUint32(0, N, true); dv.setUint32(4, mat.numSlices, true); dv.setFloat32(8, 1, true); dv.setFloat32(12, 0, true); device.queue.writeBuffer(bufParSell, 0, ab); }
@@ -459,25 +456,17 @@ export async function runAnisotropicRace(ctx, anisoRatio, canvas) {
     }
   };
 
-  const readRelRes = async () => {
-    const enc = device.createCommandEncoder();
+  // Reuse the same readback and synchronization for the scalar state and x.
+  // This verification runs only in the convergence demo, outside timed kernels.
+  const readSample = async (enc, it) => {
     enc.copyBufferToBuffer(bufState, 0, rdState, 0, 48);
+    enc.copyBufferToBuffer(bufX, 0, rdState, 48, N * 4);
     device.queue.submit([enc.finish()]);
     await rdState.mapAsync(GPUMapMode.READ);
-    const st = new Float32Array(rdState.getMappedRange().slice(0));
-    rdState.unmap();
-    return Math.sqrt(Math.max(0, st[6] + st[7])) / bNorm;
-  };
-
-  const readTrueRelRes = async () => {
-    const rdX = device.createBuffer({ size: N * 4, usage: CD | GPUBufferUsage.MAP_READ });
-    const enc = device.createCommandEncoder();
-    enc.copyBufferToBuffer(bufX, 0, rdX, 0, N * 4);
-    device.queue.submit([enc.finish()]);
-    await rdX.mapAsync(GPUMapMode.READ);
-    const xSol = new Float32Array(rdX.getMappedRange().slice(0));
-    rdX.unmap();
-    rdX.destroy();
+    const mapped = rdState.getMappedRange();
+    const st = new Float32Array(mapped, 0, 12);
+    const recursiveRelRes = Math.sqrt(Math.max(0, st[6] + st[7])) / bNorm;
+    const xSol = new Float32Array(mapped, 48, N);
     let trueRes2 = 0, err2 = 0, t2 = 0;
     for (let r = 0; r < N; r++) {
       let ax = 0;
@@ -487,13 +476,12 @@ export async function runAnisotropicRace(ctx, anisoRatio, canvas) {
       err2 += (xSol[r] - xTrue[r]) ** 2;
       t2 += xTrue[r] * xTrue[r];
     }
-    return { trueRelRes: Math.sqrt(trueRes2) / bNorm, relSolErr: Math.sqrt(err2 / t2) };
+    rdState.unmap();
+    return { it, recursiveRelRes, trueRelRes: Math.sqrt(trueRes2) / bNorm, relSolErr: Math.sqrt(err2 / t2) };
   };
 
   // --- Run Race 1: Standard Jacobi-PCG ---
-  const jacobiHist = [{ it: 0, rel: 1.0 }];
-  let jacobiHit1e6 = null;
-  let jacobiTrue = null;
+  const jacobiHist = [{ it: 0, trueRelRes: 1, recursiveRelRes: 1, relSolErr: 1 }];
   {
     const enc = device.createCommandEncoder();
     enc.copyBufferToBuffer(bufZero, 0, bufX, 0, N * 4);
@@ -512,18 +500,12 @@ export async function runAnisotropicRace(ctx, anisoRatio, canvas) {
         p = e2.beginComputePass(); p.setPipeline(pRedRz); p.setBindGroup(0, bgRedRz); p.dispatchWorkgroups(1); p.end();
         p = e2.beginComputePass(); p.setPipeline(pUpdP); p.setBindGroup(0, bgUpdP); p.dispatchWorkgroups(wgSpmv); p.end();
       }
-      device.queue.submit([e2.finish()]);
-      const rel = await readRelRes();
-      jacobiHist.push({ it: step, rel });
-      if (jacobiHit1e6 === null && rel < 1e-6) jacobiHit1e6 = step;
+      jacobiHist.push(await readSample(e2, step));
     }
-    jacobiTrue = await readTrueRelRes();
   }
 
   // --- Run Race 2: Our Deadlock-Free Level-Set IC(0)-PCG! ---
-  const ic0Hist = [{ it: 0, rel: 1.0 }];
-  let ic0Hit1e6 = null;
-  let ic0True = null;
+  const ic0Hist = [{ it: 0, trueRelRes: 1, recursiveRelRes: 1, relSolErr: 1 }];
   {
     const enc = device.createCommandEncoder();
     enc.copyBufferToBuffer(bufZero, 0, bufX, 0, N * 4);
@@ -545,32 +527,36 @@ export async function runAnisotropicRace(ctx, anisoRatio, canvas) {
         p = e2.beginComputePass(); p.setPipeline(pRedRz); p.setBindGroup(0, bgRedRz); p.dispatchWorkgroups(1); p.end();
         p = e2.beginComputePass(); p.setPipeline(pUpdP); p.setBindGroup(0, bgUpdP); p.dispatchWorkgroups(wgSpmv); p.end();
       }
-      device.queue.submit([e2.finish()]);
-      const rel = await readRelRes();
-      ic0Hist.push({ it: step, rel });
-      if (ic0Hit1e6 === null && rel < 1e-6) ic0Hit1e6 = step;
+      ic0Hist.push(await readSample(e2, step));
     }
-    ic0True = await readTrueRelRes();
   }
 
   [bufSoff, bufSci, bufSvl, bufInvD, bufB, bufZero, bufLvlRows, bufLvlU, bufLRp, bufLCi, bufLAv,
    bufURp, bufUCi, bufL2U, bufLVals, bufUVals, bufX, bufR, bufY, bufZ, bufP, bufAp,
    bufPart, bufState, rdState, bufParSell, bufParPcg, bufParMap].forEach((b) => b.destroy());
 
-  if (canvas) drawRaceChart(canvas, { anisoRatio, jacobiHist, ic0Hist, lvlCounts: mat.lvlCounts, maxIters, jacobiHit1e6, ic0Hit1e6 });
+  const firstBelow = (history, field) => history.find(pt => pt[field] < 1e-6)?.it ?? null;
+  const jacobiTrueHit1e6 = firstBelow(jacobiHist, "trueRelRes");
+  const ic0TrueHit1e6 = firstBelow(ic0Hist, "trueRelRes");
+  if (canvas) drawRaceChart(canvas, {
+    anisoRatio, jacobiHist, ic0Hist, lvlCounts: mat.lvlCounts, maxIters,
+    jacobiTrueHit1e6, ic0TrueHit1e6,
+  });
 
-  const jacEnd = jacobiHist[jacobiHist.length - 1].rel;
-  const ic0End = ic0Hist[ic0Hist.length - 1].rel;
-  log(`[Anisotropic Race kx=${anisoRatio}:1 (110k 3D PDE)] Jacobi @120it: true=${fmtSci(jacobiTrue.trueRelRes)} (rec=${fmtSci(jacEnd)}, sol=${fmtSci(jacobiTrue.relSolErr)}) | IC(0)-PCG @120it: true=${fmtSci(ic0True.trueRelRes)} (rec=${fmtSci(ic0End)}, sol=${fmtSci(ic0True.relSolErr)}, hit 1e-6=${ic0Hit1e6 ?? ">120"} it, factor=${ic0FactorMs.toFixed(1)} ms)`);
+  const jac = jacobiHist.at(-1), ic = ic0Hist.at(-1);
+  log(`[Anisotropic race kx=${anisoRatio}:1] True relative residual at ${maxIters} iterations: Jacobi ${fmtSci(jac.trueRelRes)}, IC(0) ${fmtSci(ic.trueRelRes)}`);
   return {
     anisoRatio, unknowns: N, numLevels: mat.numLevels, ic0FactorMs,
-    jacobiEnd: jacEnd, jacobiTrueRelRes: jacobiTrue.trueRelRes, jacobiRelSolErr: jacobiTrue.relSolErr,
-    ic0End, ic0TrueRelRes: ic0True.trueRelRes, ic0RelSolErr: ic0True.relSolErr,
-    jacobiHit1e6, ic0Hit1e6,
+    // Preserve the recursive End and Hit1e6 fields used by earlier JSON readers.
+    jacobiEnd: jac.recursiveRelRes, jacobiTrueRelRes: jac.trueRelRes, jacobiRelSolErr: jac.relSolErr,
+    ic0End: ic.recursiveRelRes, ic0TrueRelRes: ic.trueRelRes, ic0RelSolErr: ic.relSolErr,
+    jacobiHit1e6: firstBelow(jacobiHist, "recursiveRelRes"),
+    ic0Hit1e6: firstBelow(ic0Hist, "recursiveRelRes"),
+    jacobiTrueHit1e6, ic0TrueHit1e6, jacobiHist, ic0Hist, sampleStride,
   };
 }
 
-function drawRaceChart(canvas, { anisoRatio, jacobiHist, ic0Hist, lvlCounts, maxIters, jacobiHit1e6, ic0Hit1e6 }) {
+function drawRaceChart(canvas, { anisoRatio, jacobiHist, ic0Hist, lvlCounts, maxIters, jacobiTrueHit1e6, ic0TrueHit1e6 }) {
   const dpr = window.devicePixelRatio || 1;
   const W = canvas.clientWidth || 800;
   const H = canvas.clientHeight || 290;
@@ -615,13 +601,13 @@ function drawRaceChart(canvas, { anisoRatio, jacobiHist, ic0Hist, lvlCounts, max
     g.fillText(String(it), px, H - 10);
   }
   g.fillStyle = "#94a3b8"; g.textAlign = "left";
-  g.fillText(`PCG Residual Convergence (kx=${anisoRatio}:1 Stiff 3D PDE, 110,592 unknowns)`, padL, 16);
+  g.fillText(`True relative residual · kx=${anisoRatio}:1 · 110,592 unknowns`, padL, 16);
 
   // Plot Jacobi-PCG (crimson)
   g.strokeStyle = "#f87171"; g.lineWidth = 2.8;
   g.beginPath();
   jacobiHist.forEach((pt, idx) => {
-    const px = xMap(pt.it), py = yMap(pt.rel);
+    const px = xMap(pt.it), py = yMap(pt.trueRelRes);
     if (idx === 0) g.moveTo(px, py); else g.lineTo(px, py);
   });
   g.stroke();
@@ -630,7 +616,7 @@ function drawRaceChart(canvas, { anisoRatio, jacobiHist, ic0Hist, lvlCounts, max
   g.strokeStyle = "#34d399"; g.lineWidth = 3.2;
   g.beginPath();
   ic0Hist.forEach((pt, idx) => {
-    const px = xMap(pt.it), py = yMap(pt.rel);
+    const px = xMap(pt.it), py = yMap(pt.trueRelRes);
     if (idx === 0) g.moveTo(px, py); else g.lineTo(px, py);
   });
   g.stroke();
@@ -640,9 +626,9 @@ function drawRaceChart(canvas, { anisoRatio, jacobiHist, ic0Hist, lvlCounts, max
   g.fillStyle = "rgba(11,14,23,0.88)"; g.fillRect(lx, ly, 230, 56);
   g.strokeStyle = "#26314d"; g.strokeRect(lx, ly, 230, 56);
   g.textAlign = "left";
-  g.fillStyle = "#f87171"; g.fillText(`━━ Jacobi-PCG (${jacobiHit1e6 ? jacobiHit1e6 + " it" : "STALLED!"})`, lx + 8, ly + 17);
-  g.fillStyle = "#34d399"; g.fillText(`━━ IC(0)-PCG  (${ic0Hit1e6 ? ic0Hit1e6 + " it!" : ">120 it"})`, lx + 8, ly + 35);
-  g.fillStyle = "#fbbf24"; g.fillText(`--- 1e-6 Engineering Target`, lx + 8, ly + 50);
+  g.fillStyle = "#f87171"; g.fillText(`━━ Jacobi-PCG (${jacobiTrueHit1e6 ? "step " + jacobiTrueHit1e6 : "no hit"})`, lx + 8, ly + 17);
+  g.fillStyle = "#34d399"; g.fillText(`━━ IC(0)-PCG  (${ic0TrueHit1e6 ? "step " + ic0TrueHit1e6 : "no hit"})`, lx + 8, ly + 35);
+  g.fillStyle = "#fbbf24"; g.fillText(`--- 1e-6 target, sampled`, lx + 8, ly + 50);
 
   // Right panel: Level-Set DAG Wave Parallelism Histogram!
   const rx0 = splitX + 18, rw = W - rx0 - padR;

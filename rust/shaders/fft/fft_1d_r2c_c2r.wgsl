@@ -63,14 +63,15 @@ fn bit_rev(x: u32, bits: u32) -> u32 {
 
 // ----------------------------------------------------------------------------
 // 1. Fused R2C: N reals (read as M = N/2 vec2<f32> pairs!) -> M + 1 complex bins
-// Dispatch: `batch` workgroups, workgroup_size(256)
+// Dispatch: `batch` workgroups across X and Y, workgroup_size(256)
 // ----------------------------------------------------------------------------
 @compute @workgroup_size(256)
 fn fft_r2c_1d(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
 ) {
-    let b_idx = wg_id.x;
+    let b_idx = wg_id.y * grid.x + wg_id.x;
     if (b_idx >= params.batch) { return; }
 
     let tid = lid.x;
@@ -142,14 +143,15 @@ fn fft_r2c_1d(
 // ----------------------------------------------------------------------------
 // 2. Fused C2R: M + 1 Hermitian complex bins -> N real floats (as M vec2<f32>)
 //    Exact round-trip C2R(R2C(x)) == x when params.scale = 1.0 / f32(n / 2)!
-// Dispatch: `batch` workgroups, workgroup_size(256)
+// Dispatch: `batch` workgroups across X and Y, workgroup_size(256)
 // ----------------------------------------------------------------------------
 @compute @workgroup_size(256)
 fn fft_c2r_1d(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
 ) {
-    let b_idx = wg_id.x;
+    let b_idx = wg_id.y * grid.x + wg_id.x;
     if (b_idx >= params.batch) { return; }
 
     let tid = lid.x;
