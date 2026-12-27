@@ -34,7 +34,9 @@ export interface EinsumPlan {
   targetBShape: number[];
   targetCShape: number[];
   needsPermA: boolean;
+  canTransA: boolean;
   needsPermB: boolean;
+  canTransB: boolean;
   needsPermC: boolean;
 }
 
@@ -79,6 +81,9 @@ export interface WgNumOptions {
   shaderBaseUrl?: string;
   loadShaderText?: (relPath: string) => Promise<string>;
   useFma?: boolean;
+  adapter?: GPUAdapter;
+  adapterInfo?: { subgroupMinSize?: number; subgroupMaxSize?: number };
+  subgroupSize?: number;
 }
 
 export interface Df64Capabilities {
@@ -278,6 +283,11 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
       gateQweight: GPUBuffer; gateScales: GPUBuffer; upQweight: GPUBuffer; upScales: GPUBuffer; Y: GPUBuffer;
       outStride?: number; outColOff?: number; xRowOff?: number;
     }): Promise<GPUBuffer>;
+    encodeQ4RmsNormGateUpSwiGLU(encoder: GPUCommandEncoder, args: {
+      M: number; N: number; K: number; X: GPUBuffer; normGamma: GPUBuffer;
+      gateQweight: GPUBuffer; gateScales: GPUBuffer; upQweight: GPUBuffer; upScales: GPUBuffer; Y: GPUBuffer;
+      rmsEps?: number; outStride?: number; outColOff?: number; xRowOff?: number;
+    }): Promise<DestroyableHandle>;
   };
   solver: {
     encodePolar3x3Batched(encoder: GPUCommandEncoder, args: {

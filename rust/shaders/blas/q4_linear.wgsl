@@ -17,6 +17,8 @@ struct Q4Params {
 }
 
 @group(0) @binding(0) var<uniform> qp: Q4Params;
+// Only q4_embed uses the scalar view. An exact-size token list may end mid-vec4.
+@group(0) @binding(1) var<storage, read> embed_tokens: array<u32>;
 @group(0) @binding(1) var<storage, read> X: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> qweight: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> scales: array<u32>;
@@ -333,14 +335,7 @@ fn q4_embed(
   let t = wgid.y;
   if (k >= qp.K || t >= qp.M) { return; }
 
-  let v4 = X[t >> 2u];
-  let lane = t & 3u;
-  var tok_f = v4.x;
-  if (lane == 1u) { tok_f = v4.y; }
-  else if (lane == 2u) { tok_f = v4.z; }
-  else if (lane == 3u) { tok_f = v4.w; }
-  let tok_id = bitcast<u32>(tok_f);
-
+  let tok_id = embed_tokens[t];
   if (tok_id < qp.out_col_off || tok_id >= qp.out_col_off + qp.N) { return; }
   let local_row = tok_id - qp.out_col_off;
 

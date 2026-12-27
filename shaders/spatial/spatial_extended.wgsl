@@ -312,13 +312,13 @@ fn wgs84_vincenty_km(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let cs_p1 = exact_cossin_s(phi1);
   let cs_p2 = exact_cossin_s(phi2);
-  let tanU1 = (1.0 - WGS_F) * (cs_p1.y / max(abs(cs_p1.x), 1e-12)) * select(1.0, -1.0, cs_p1.x < 0.0);
-  let tanU2 = (1.0 - WGS_F) * (cs_p2.y / max(abs(cs_p2.x), 1e-12)) * select(1.0, -1.0, cs_p2.x < 0.0);
-  let cosU1 = inverseSqrt(1.0 + tanU1 * tanU1);
-  let sinU1 = tanU1 * cosU1;
-  let cosU2 = inverseSqrt(1.0 + tanU2 * tanU2);
-  let sinU2 = tanU2 * cosU2;
-
+  // Reduced latitude stays in [-pi/2, pi/2]. Guard against a negative rounded cos(pi/2).
+  let unit1 = normalize(vec2<f32>(max(0.0, cs_p1.x), (1.0 - WGS_F) * cs_p1.y));
+  let unit2 = normalize(vec2<f32>(max(0.0, cs_p2.x), (1.0 - WGS_F) * cs_p2.y));
+  let cosU1 = unit1.x;
+  let cosU2 = unit2.x;
+  let sinU1 = unit1.y;
+  let sinU2 = unit2.y;
   let L = lon2 - lon1;
   var lam = L;
   var sin_sigma = 0.0;
@@ -333,11 +333,23 @@ fn wgs84_vincenty_km(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t1 = cosU2 * cs_lam.y;
     let t2 = fma(cosU1, sinU2, -sinU1 * cosU2 * cs_lam.x);
     sin_sigma = sqrt(fma(t1, t1, t2 * t2));
-    if (sin_sigma < 1e-10) {
-      f_out0[i] = 0.0;
-      return;
-    }
     cos_sigma = fma(sinU1, sinU2, cosU1 * cosU2 * cs_lam.x);
+    if (sin_sigma < 1e-10) {
+      if (cos_sigma >= 0.0) {
+        f_out0[i] = 0.0;
+        return;
+      }
+      // Exact antipodal pair: for pole-to-pole use exact WGS-84 half-meridian;
+      // otherwise fall through to the spherical fallback below.
+      if (cosU1 < 1e-7 && cosU2 < 1e-7) {
+        cos2_alpha = 1.0;
+        sigma = 3.141592653589793;
+        sin_sigma = 0.0;
+        cos_2sm = 0.0;
+        converged = true;
+      }
+      break;
+    }
     sigma = atan2(sin_sigma, cos_sigma);
     let sin_alpha = (cosU1 * cosU2 * cs_lam.y) / sin_sigma;
     cos2_alpha = max(1.0 - sin_alpha * sin_alpha, 0.0);
@@ -356,10 +368,12 @@ fn wgs84_vincenty_km(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (!converged) {
     // Graceful spherical Vincenty fallback for nearly exact antipodal pairs
     let cs_dl = exact_cossin_s(L);
-    let t1 = cs_p2.x * cs_dl.y;
-    let t2 = fma(cs_p1.x, cs_p2.y, -cs_p1.y * cs_p2.x * cs_dl.x);
+    let c1 = max(0.0, cs_p1.x);
+    let c2 = max(0.0, cs_p2.x);
+    let t1 = c2 * cs_dl.y;
+    let t2 = fma(c1, cs_p2.y, -cs_p1.y * c2 * cs_dl.x);
     let num = sqrt(fma(t1, t1, t2 * t2));
-    let den = fma(cs_p1.y, cs_p2.y, cs_p1.x * cs_p2.x * cs_dl.x);
+    let den = fma(cs_p1.y, cs_p2.y, c1 * c2 * cs_dl.x);
     f_out0[i] = 6371.0088 * atan2(num, den);
     return;
   }

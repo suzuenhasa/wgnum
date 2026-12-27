@@ -101,48 +101,48 @@
       "key": "cudnn_conv2d_resnet",
       "label": "cuDNN 9 Conv2D 3x3 (ResNet)",
       "size": "8x64->128 @ 56x56",
-      "ms": 1.7177,
-      "metric": 2.154,
+      "ms": 0.7037,
+      "metric": 5.257,
       "unit": "TFLOPS"
     },
     {
       "key": "cudnn_dwconv2d",
       "label": "cuDNN 9 DepthwiseConv2D 3x3",
       "size": "16x128 @ 56x56",
-      "ms": 0.8534,
-      "metric": 60.2,
+      "ms": 0.33,
+      "metric": 155.69,
       "unit": "GB/s"
     },
     {
       "key": "cudnn_softmax_4096x1024",
       "label": "cuDNN 9 Softmax",
       "size": "4096 x 1024",
-      "ms": 0.0955,
-      "metric": 351.39,
+      "ms": 0.095,
+      "metric": 353.19,
       "unit": "GB/s"
     },
     {
       "key": "cudnn_maxpool2d",
       "label": "cuDNN 9 MaxPool2D 2x2",
       "size": "16x64 @ 56x56",
-      "ms": 0.2686,
-      "metric": 59.79,
+      "ms": 0.0605,
+      "metric": 265.55,
       "unit": "GB/s"
     },
     {
       "key": "cuda_layernorm_4096x1024",
       "label": "cuDNN 9 / PyTorch LayerNorm",
       "size": "4096 x 1024",
-      "ms": 0.3466,
-      "metric": 96.81,
+      "ms": 0.0921,
+      "metric": 364.44,
       "unit": "GB/s"
     },
     {
       "key": "cuda_flashattn_4x8x1024x64",
-      "label": "PyTorch 2.10 SDPA (MEM_EFFICIENT on SM75; cuDNN/Flash require SM80+)",
+      "label": "PyTorch 2.10.0 SDPA (CUTLASS EFFICIENT_ATTENTION on sm_75; cuDNN/Flash require SM80+)",
       "size": "4x8x1024x64",
-      "ms": 4.6211,
-      "metric": 0.929,
+      "ms": 1.2842,
+      "metric": 3.345,
       "unit": "TFLOPS"
     },
     {
@@ -168,6 +168,26 @@
       "ms": 7.05068,
       "metric": 9.295,
       "unit": "Mq/s"
+    },
+    {
+      "key": "cuda_sdpa_math_4x8x1024x64",
+      "label": "PyTorch 2.10.0 SDPA (MATH materialized FP32)",
+      "size": "4x8x1024x64",
+      "ms": 5.3863,
+      "metric": 0.797,
+      "unit": "TFLOPS"
     }
-  ]
+  ],
+  "m9_pytorch_meta": {
+    "gpu": "NVIDIA GeForce RTX 2070",
+    "compute_capability": "sm_75",
+    "torch": "2.10.0+cu128",
+    "cuda": "12.8",
+    "cudnn": 91002,
+    "cudnn_benchmark": false,
+    "allow_tf32": false,
+    "dtype": "float32",
+    "bursts": 7,
+    "iters_per_burst": 40
+  }
 }

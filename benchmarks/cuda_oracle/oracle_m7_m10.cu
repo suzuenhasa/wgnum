@@ -273,7 +273,8 @@ int main() {
   }
 
   // M9 (cuDNN 9 Conv2D, DepthwiseConv2D, Softmax, MaxPool2D, LayerNorm, Flash/SDPA)
-  // is benchmarked via PyTorch 2.10+cu128 cuDNN 9 on the same RTX 2070 and merged into JSON!
+  // is benchmarked via benchmarks/cuda_oracle/oracle_m9_pytorch.py (PyTorch 2.10+cu128 cuDNN 9)
+  // on the same RTX 2070 and merged into rtx2070_oracle_m7_m10.json.
 
   // --------------------------------------------------------------------------
   // M10: Graph BFS + cuSPARSE PageRank (262,144 nodes, 3D 64^3 + shortcuts) + 1M PIP

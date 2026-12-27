@@ -77,8 +77,9 @@ fn digit_rev4_1024(x: u32) -> u32 {
 fn fft_1d_smem(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
-    let b_idx = wg_id.x;
+    let b_idx = wg_id.y * num_wg.x + wg_id.x;
     if (b_idx >= params.batch) { return; }
 
     let tid = lid.x;
@@ -140,8 +141,9 @@ fn fft_1d_smem(
 fn fft_1d_1024_r4(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
-    let b_idx = wg_id.x;
+    let b_idx = wg_id.y * num_wg.x + wg_id.x;
     if (b_idx >= params.batch) { return; }
 
     let tid = lid.x;
@@ -215,11 +217,12 @@ fn digit_rev4_64(x: u32) -> u32 {
 fn fft_1d_64_multi(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
     let tid = lid.x;
     let f_loc = tid >> 4u;        // 0..15 FFT index within WG
     let lane = tid & 15u;         // 0..15 butterfly index within 64-pt FFT
-    let b_idx = wg_id.x * 16u + f_loc;
+    let b_idx = (wg_id.y * num_wg.x + wg_id.x) * 16u + f_loc;
     let valid = b_idx < params.batch;
     let s_base = f_loc * 64u;
     let g_base = b_idx * 64u;

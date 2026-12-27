@@ -1,10 +1,10 @@
 # The WebGPU Journey — Building a Cross-Vendor CUDA Math & Compute Toolkit in Pure WGSL
 
-> **Mission:** Build a zero-dependency, cross-vendor **WGSL numerical & GPU computing ecosystem** (`wgnum`) covering all 10 major pillars of NVIDIA's CUDA math stack — `wgThrust`, `wgBLAS`, `wgSOLVER`, `wgSPARSE`, `wgFFT`, `wgRAND`, `wgTENSOR`, `wgDNN`, `wgGRAPH`, and `wgSPATIAL` — running from a single pure-WGSL codebase (`78` shaders) across browsers (`sdk/`) and native Rust `wgpu` (`rust/`), verified against FP64 CPU references and real NVIDIA CUDA/cuDNN libraries on the same RTX 2070 silicon.
+> **Mission:** Build a zero-dependency, cross-vendor **WGSL numerical & GPU computing ecosystem** (`wgnum`) covering all 10 major pillars of NVIDIA's CUDA math stack — `wgThrust`, `wgBLAS`, `wgSOLVER`, `wgSPARSE`, `wgFFT`, `wgRAND`, `wgTENSOR`, `wgDNN`, `wgGRAPH`, and `wgSPATIAL` — running from a single pure-WGSL codebase (`82` shaders) across browsers (`sdk/`) and native Rust `wgpu` (`rust/`), verified against FP64 CPU references and real NVIDIA CUDA/cuDNN libraries on the same RTX 2070 silicon.
 
 ### Design & Reference Documents
 - **[`README.md`](README.md)** — Library overview, module catalog, quickstart, and RTX 2070 benchmark summary.
-- **[`docs/API_REFERENCE.md`](docs/API_REFERENCE.md)** — Complete JS/TS SDK encoders, turnkey orchestrators, Rust helpers, and all `78` WGSL shaders.
+- **[`docs/API_REFERENCE.md`](docs/API_REFERENCE.md)** — Complete JS/TS SDK encoders, turnkey orchestrators, Rust helpers, and all `82` WGSL shaders.
 - **[`docs/WGSOLVER_PARITY_SPEC.md`](docs/WGSOLVER_PARITY_SPEC.md)** — `cuSOLVER` (`cusolverDn` / `cusolverDnX`) → `wgSOLVER` parity design (`f32` + `df64`, batched `3×3` Polar, batched `16×16`/`32×32`, blocked dense, `LDLᵀ`, randomized top-$K$ / low-rank).
 - **[`docs/WGSPARSE_PARITY_SPEC.md`](docs/WGSPARSE_PARITY_SPEC.md)** — `cuSPARSE` (`CSR`, `SELL-32`, `BSR 3×3`, `SpMM`, `SDDMM`, `SpGEMM`, `gtsv2`) + deadlock-free level-set `SpSV` / `SpSM` / `IC(0)` / `ILU(0)` + turnkey `PCG` / `BiCGSTAB`.
 - **[`docs/WGBLAS_SHARED_CORE_SPEC.md`](docs/WGBLAS_SHARED_CORE_SPEC.md)** — Shared `wgBLAS` core (`Level 1/2/3`, `df64` precision module with automatic FMA/Dekker canary, complex `CGEMM`).
@@ -32,13 +32,13 @@ WebGPU now ships across modern browsers and native runtimes (`wgpu` in Rust, Goo
 All hardware benchmarks in this repo were measured on one consumer **NVIDIA RTX 2070** (Turing, SM75 — `7.5 TFLOPS` FP32, `236 GFLOPS` FP64, `448 GB/s` GDDR6, `8 GB` VRAM) so WebGPU and native CUDA could be timed on the **exact same silicon**:
 
 - **WebGPU Hardware Runner:** Chromium Dawn/DX12 served via `bun run web/server.ts` (`http://localhost:8787`), using hardware `timestamp-query` medians with multi-rep bracketing on sub-millisecond kernels to clear Dawn's `65.536 µs` timestamp quantization.
-- **Native Rust `wgpu` Crate (`rust/`):** Packages the exact same `78` `.wgsl` files (`cargo test` parses and validates `78/78` modules with `naga`; `cargo package --offline` verifies a standalone crate).
-- **CUDA / cuDNN Ground-Truth Oracle (`benchmarks/cuda_oracle/`):** Real `libcublas`, `libcusolver`, `libcusparse`, `libcufft`, `libcurand`, and PyTorch 2.10 / `cuDNN 9.10` timed with CUDA Events on the same RTX 2070.
+- **Native Rust `wgpu` Crate (`rust/`):** Packages the exact same `82` `.wgsl` files (`cargo test` parses and validates `82/82` shaders with `naga`; `core::strip_enable_subgroups` bridges upstream `gfx-rs/wgpu#5555` for the 2 optional subgroup modules).
+- **CUDA / cuDNN Ground-Truth Oracle (`benchmarks/cuda_oracle/`):** Real `libcublas`, `libcusolver`, `libcusparse`, `libcufft`, `libcurand`, and PyTorch 2.10 / `cuDNN 9.10` ([`oracle_m9_pytorch.py`](benchmarks/cuda_oracle/oracle_m9_pytorch.py)) timed with CUDA Events on the same RTX 2070.
 - **Independent Correctness Verification:** Double-precision CPU references (plus headless Chromium SwiftShader functional & strict-`16 KiB` portability runs) and the browser-based **`http://localhost:8787/verify.html`** cross-vendor test harness.
 
 ```mermaid
 flowchart LR
-    WGSL["Single Pure-WGSL Source<br/>78 shaders across 10 pillars + demos"]
+    WGSL["Single Pure-WGSL Source<br/>82 shaders across 10 pillars + demos"]
     SDK["Browser / Bun JS+TS SDK<br/>sdk/ + verify.html"]
     RUST["Native Rust wgpu Crate<br/>rust/ + naga validation"]
     ORACLE["Same-Silicon RTX 2070 Oracle<br/>cuBLAS · cuSOLVER · cuSPARSE · cuFFT<br/>cuRAND · cuDNN 9 + FP64 CPU Ref"]
@@ -87,7 +87,7 @@ flowchart LR
 ### Hardening, Portability & Packaging Blitz (Audit → Commit `b342a68`)
 - [x] **100% baseline `16 KiB` WebGPU portability:** Added `≤ 10 KiB` fallback kernels (`gesvdj_batched_16_16k`, `potrf_diag_32`, `strsm_rlt_diag_32`, `strsm_lln_unit_32`) and trimmed `qr_apply_tw.wgsl` padding so every SDK encoder runs on default-limit WebGPU devices (`16,384 B` SMEM, `8` storage buffers/stage).
 - [x] **Bug fixes caught by independent audit & live verification:** Fixed `LayerNorm` mean-cancellation (`1000 ± 1`), `Gamma`/`Exponential` parameter mapping, `SwiGLU` dual backward, `LBVH` default refit depth on degenerate 31-point trees, `PageRank` $M^T$ transpose + dangling sinks, `PCG` fresh-SpMV true residual, `gesvdj` scale-invariance & null-space completion, `df64` `DOT` Dekker fallback, missing `workgroupBarrier()` in `layernorm_backward_dx`, and rank-deficient FP32 noise amplification in `ts_orth_qr_32.wgsl`.
-- [x] **Self-contained JS/TS & Rust distribution:** `npm pack` bundles all `78` `.wgsl` files (`82` files, `171.2 KiB`), `cargo package --offline` bundles & compiles cleanly (`83` files, `123.3 KiB`), `bun test` enforces `859` assertions + 100% TS/JS runtime parity, and `cargo test` validates `78/78` WGSL modules in `naga`.
+- [x] **Self-contained JS/TS & Rust distribution:** `npm pack` bundles all `82` `.wgsl` files, `cargo test` validates all `82/82` WGSL shaders in `naga`, and `bun test` enforces 100% TS/JS runtime parity plus exact 64D Joe–Kuo 6 Sobol32 parity with cuRAND/SciPy.
 - [x] **1-click cross-vendor validation page (`web/verify.html`):** Runs 11 independent FP64-checked checks across all 10 pillars + strict `16 KiB` device portability and exports a shareable hardware/accuracy JSON report.
 - [x] **10 standalone browser examples (`examples/`):** 4 CPU-to-GPU tutorials + 6 interactive 3D/physics demos (spectral ocean, spectral prism/diamond ray tracer, 65K galaxy collision, volumetric clouds, 32K starling murmuration, 24K SPH liquid tank).
 
@@ -143,13 +143,13 @@ flowchart LR
 | **M7** | `Philox4x32` Uniform / Normal | `64M` `f32` (`256 MB`) | `2.536` / `2.947 ms` | **`1.049`** / **`1.114 ms`** (`2×`) | **`242%`** / **`265%`** | `μ/σ` checked on `2M` samples |
 | **M7** | `Philox4x32` Poisson($\lambda=8$) | `16M` `u32` (`64 MB`) | `2.505 ms` (`26.8 GB/s`) | **`0.508 ms` (`132.1 GB/s`, `4×`)** | **`493%`** | `μ=7.997, σ²=7.990` (`1M` val) |
 | **M7** | `Sobol32` QMC (64D + Owen ON) | `256K × 64D` (`16M`) | `0.672 ms` (unscrambled) | `0.694 ms` (`96.8 GB/s`, `6×`) | `96.8%` | 8D QMC err `3.86e-5` |
-| **M8** | 4D Permute `NCHW → NHWC` | `64⁴` (`16.8M` `f32`) | `1.759 ms` (`76.3 GB/s`) | **`0.341 ms` (`393.8 GB/s`, `10×`)** | **`516%`** | `maxErr = 0` |
-| **M8** | 4D Mode Reduce (`df64` TwoSum) | `64⁴ → 64²` (`16.8M`) | `0.508 ms` (`132.2 GB/s`) | `0.520 ms` (`129.0 GB/s`, `8×`) | `97.7%` | $\kappa=5\times 10^5$ err `5.69e-11` |
-| **M8** | 4D `einsum` / Batched `QKᵀ` | `16²×32²` / `96×256²×64` | `0.306` / `0.447 ms` | **`0.128`** / **`0.341 ms`** (`2.36 TF`) | **`239%`** / **`131%`** | `0` / `1.48e-7` |
-| **M9** | Conv2D `3×3` / Depthwise `3×3` | `8×64→128` / `16×128 @ 56²` | `1.718` / `0.853 ms` (`cuDNN 9`) | **`1.442`** (`2.57 TF`) / **`0.606 ms`** | **`119%`** / **`141%`** | `5.97e-7` / `2.08e-7` |
-| **M9** | Softmax / LayerNorm / MaxPool2D | `4096×1024` / `16×64 @ 56²` | `0.095` / `0.347` / `0.269 ms` | **`0.089`** / **`0.184`** / **`0.069 ms`** | **`107%`** / **`189%`** / **`390%`** | `4.4e-10` / `9.4e-8` / `0` |
-| **M9** | **Causal FlashAttention-2 (`1K`)** | `4×8×1024×64` | `4.621 ms` (CUTLASS `MEM_EFF`*) | **`2.490 ms` (`1.72 TF`, `2×`)** | **`186%`** | `rel L2 = 2.30e-8`, `32 MiB` |
-| **M9** | **Causal FlashAttention-2 (`4K`/`8K`)** | `4×8×{4096,8192}×64` | Materialized scores `2` / `8 GiB` | **`47.35`** / **`91.46 ms` (`3.01 TF`)** | O(N) VRAM | `4.35e-9` / `2.14e-9`, `256 MiB` @ 8K |
+| **M8** | 4D Permute `NCHW → NHWC` | `64⁴` (`16.8M` `f32`) | `1.759 ms` (`76.3 GB/s`, handwritten CUDA) | **`0.341 ms` (`393.8 GB/s`, `10×`)** | **`516%`** | `maxErr = 0` |
+| **M8** | 4D Mode Reduce (`df64` TwoSum) | `64⁴ → 64²` (`16.8M`) | `0.508 ms` (`132.2 GB/s`, handwritten CUDA) | `0.520 ms` (`129.0 GB/s`, `8×`) | `97.7%` | $\kappa=5\times 10^5$ err `5.69e-11` |
+| **M8** | 4D `einsum` / Batched `QKᵀ` (`transB`) | `16²×32²` / `96×256²×64` | `0.306` / `0.447 ms` (`cuBLAS`) | **`0.128`** / **`0.341 ms`** (`2.36 TF`) | **`239%`** / **`131%`** | `0` / `1.48e-7` (16×16 b0) |
+| **M9** | Conv2D `3×3` / Depthwise `3×3` | `8×64→128` / `16×128 @ 56²` | `0.704` / `0.330 ms` (`cuDNN 9`*) | `1.442` (`2.57 TF`) / `0.606 ms` | `49%` / `54%` | `5.97e-7` / `2.08e-7` |
+| **M9** | Softmax / LayerNorm / MaxPool2D | `4096×1024` / `16×64 @ 56²` | `0.095` / `0.092` / `0.061 ms` (`cuDNN 9`*) | **`0.089`** / `0.184` / `0.069 ms` | **`107%`** / `50%` / `88%` | `4.4e-10` / `9.4e-8` / `0` |
+| **M9** | **Causal FlashAttention-2 (`1K`)** | `4×8×1024×64` | `1.284 ms` (`MEM_EFF`*) / `5.386 ms` (`MATH`) | `2.490 ms` (`1.72 TF`, `2×`) | `52%` / `216%` | Sample `rel L2 = 2.30e-8` (6 rows h0), `32 MiB` |
+| **M9** | **Causal FlashAttention-2 (`4K`/`8K`)** | `4×8×{4096,8192}×64` | Materialized scores `2` / `8 GiB` | **`47.35`** / **`91.46 ms` (`3.01 TF`)** | O(N) VRAM | Sample `4.35e-9` / `2.14e-9` (4 rows h0), `256 MiB` @ 8K |
 | **M10** | Frontier BFS (fixed-depth / dyn) | `262K` V / `1.8M` E | `0.488 ms` / `2.69 ms` | `0.623 ms` / `50.2 ms` | `78%` / `5.4%` | `0` mismatches |
 | **M10** | PageRank $M^T$ `SELL-32` (`30 it`) | `262K` V / `1.8M` E | `4.673 ms` (`11.6 GE/s`) | **`1.922 ms` (`28.3 GE/s`, `3×`)** | **`243%`** | `rel L2 = 2.42e-7` vs FP64, `Σ=1` |
 | **M10** | Shiloach–Vishkin CC + Triangles | `4K` V / `4` comps | `0.283 ms` | **`0.152 ms`** (`25×`) | **`186%`** | `4/4` comps, `4096/4096` tris |
@@ -157,7 +157,8 @@ flowchart LR
 | **M10** | Point-in-Polygon (`64V`) + Geodesic | `1,048,576` pts | `0.557 ms` | **`0.465 ms` (`2.25 Bpts/s`, `10×`)** | **`120%`** | `0` diffs; WGS-84 `0.1 m` err |
 
 *\*Important qualifications:*
-- On Turing (SM75), PyTorch 2.10 / cuDNN 9 fused SDPA requires SM80+, so the `1K` CUDA baseline is PyTorch's CUTLASS `MEM_EFFICIENT` FP32 backend rather than upstream FlashAttention-2.
+- M9 cuDNN / PyTorch baselines are reproduced by [`benchmarks/cuda_oracle/oracle_m9_pytorch.py`](benchmarks/cuda_oracle/oracle_m9_pytorch.py) (PyTorch 2.10.0+cu128, cuDNN 9.10.2, `fp32`, `cudnn.benchmark=False`, `TF32=off`). On Turing (SM75), cuDNN/Flash SDPA requires SM80+, so `1K` CUDA SDPA reports both CUTLASS `EFFICIENT_ATTENTION` (`1.284 ms`) and `MATH` (`5.386 ms`). Attention accuracy checks are **sampled** against FP64 (6 query rows in head 0 for 1K; 4 query rows in head 0 for 4K/8K).
+- M8 4D permute & reduction CUDA baselines in `oracle_m7_m10.cu` are handwritten CUDA kernels rather than `cuTENSOR`. The `0.341 ms` `bhqd,bhkd->bhqk` timing uses `encodeBatchedSgemm(transB: true)`, and `encodeEinsum` now automatically routes through the same zero-copy `transB: true` path.
 - Randomized top-$K$ symmetric eigen (`solveSyevTopK`) and rank-16 SVD (`solveSvdLowRank`) compare low-rank approximation against full dense `Ssyevd`/`Sgesvd` rather than matched randomized CUDA routines.
 - `Jacobi-PCG` recursive residual drifts below the FP32 rounding floor (`~1.3e-5` true SpMV residual; `4.6e-7` solution error); `wg.sparse.solvePcgJacobi`, `solvePcgIc0`, and `solveBiCGSTAB` now verify and report the fresh-SpMV true residual.
 - The 9 parity-blitz extension shaders (`thrust_ops`, `blas_extended`, `solver_extended`, `sparse_extended`, `fft_bluestein`, `rand_extended`, `dnn_training`, `graph_extended`, `spatial_extended`) are verified numerically across `22/22` live Chromium WebGPU FP64-checked tests (including `FA2` GQA causal backward `≤ 2.7e-7`, Bluestein prime-127 `4.3e-7`, 3D `64³` FFT `2.3e-7`, `LDLᵀ` `4.6e-8`, `SpGEMM` `3.3e-8`, `ILU(0)` `3.0e-7`, `IC(0)-PCG` `3.2e-7`, and strict `16 KiB` default-limit execution) and have not yet been individually hardware-timed against CUDA.

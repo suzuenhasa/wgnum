@@ -90,15 +90,32 @@ fn head_merge(@builtin(global_invocation_id) gid: vec3<u32>) {
   Q_out[idx] = Q_in[(h * rp.seq_len + t) * rp.head_dim + d];
 }
 
-// 3. Apply repetition penalty to seen token IDs (stored as bitcast f32 in Q_in!)
+// 3. Direct use of apply_rep_penalty requires unique token IDs.
+// For arbitrary histories, use apply_rep_penalty_distinct as the SDK does.
+// Only the first invocation that claims a token may modify its logit.
+// For apply_rep_penalty_distinct, supply a freshly zeroed u32 bitset of ceil(vocab_size / 32) words at binding 9.
+@group(0) @binding(1) var<storage, read> seen_ids: array<u32>;
+@group(0) @binding(9) var<storage, read_write> claimed: array<atomic<u32>>;
 //    rp.seq_len = n_seen, rp.num_q_heads = vocab_size, rp.rope_theta = rep_penalty
 //    Q_out = logits[vocab_size]
 @compute @workgroup_size(256, 1, 1)
 fn apply_rep_penalty(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i >= rp.seq_len) { return; }
-  let tok = bitcast<u32>(Q_in[i]);
+  let tok = seen_ids[i];
   if (tok >= rp.num_q_heads) { return; }
+  let pen = rp.rope_theta;
+  let v = Q_out[tok];
+  Q_out[tok] = select(v / pen, v * pen, v < 0.0);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn apply_rep_penalty_distinct(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= rp.seq_len) { return; }
+  let tok = seen_ids[gid.x];
+  if (tok >= rp.num_q_heads) { return; }
+  let mask = 1u << (tok & 31u);
+  if ((atomicOr(&claimed[tok >> 5u], mask) & mask) != 0u) { return; }
   let pen = rp.rope_theta;
   let v = Q_out[tok];
   Q_out[tok] = select(v / pen, v * pen, v < 0.0);

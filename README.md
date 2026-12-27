@@ -1,6 +1,6 @@
 # `wgnum`
 
-A zero-dependency WebGPU numerical computing library written in pure WGSL (`78` shaders), with a browser/Bun JavaScript & TypeScript SDK (`sdk/`) and a native Rust `wgpu` crate (`rust/`) sharing the same shader source.
+A zero-dependency WebGPU numerical computing library written in pure WGSL (`82` shaders), with a browser/Bun JavaScript & TypeScript SDK (`sdk/`) and a native Rust `wgpu` crate (`rust/`) sharing the same shader source.
 
 Built by `@suzuenhasa`.
 
@@ -12,16 +12,16 @@ The library implements partial equivalents of NVIDIA's CUDA math ecosystem. Kern
 
 ## Modules
 
-| Module | CUDA counterpart | Included routines & shaders (`78` `.wgsl` total) |
+| Module | CUDA counterpart | Included routines & shaders (`82` `.wgsl` total) |
 |---|---|---|
 | `core` / `wgThrust` | Thrust / CUB | Emulated `df64` arithmetic + automatic FMA/Dekker canary, arbitrary-`n` exclusive & inclusive prefix scan, `u32`/`f32`/`i32` key-value radix sort, `df64` parallel reductions (`sum`/`min`/`max`/`prod`/`sumSq`), stream compaction (`copy_if`), `unique`, `reduce_by_key`, `gather`/`scatter`, stream copy (`6` shaders) |
-| `wgBLAS` | cuBLAS | Full Level-1 (`AXPY`, auto-Dekker `df64` `DOT`/`NRM2`/`ASUM`, `SCAL`, `SWAP`, `ROT`, `IAMAX`, `IAMIN`), Level-2 (`GEMV` `N`/`T`, `GER`, `SYMV`, `TRMV`, `TRSV`), Level-3 (`SGEMM NN`/`NT` with unaligned fallback, `df64` GEMM, `SSYRK`, `SYMM`, `TRMM`, general 8-mode `STRSM`, complex `CGEMM`) (`9` shaders) |
+| `wgBLAS` | cuBLAS | Full Level-1 (`AXPY`, auto-Dekker `df64` `DOT`/`NRM2`/`ASUM`, `SCAL`, `SWAP`, `ROT`, `IAMAX`, `IAMIN`), Level-2 (`GEMV` `N`/`T`, `GER`, `SYMV`, `TRMV`, `TRSV`), Level-3 (`SGEMM NN`/`NT` with unaligned fallback, `df64` GEMM, `SSYRK`, `SYMM`, `TRMM`, general 8-mode `STRSM`, complex `CGEMM`), and Group-32 W4A32 quantized linear/embed + fused Gate+Up+SwiGLU & RMSNorm+Gate+Up+SwiGLU with portable & Warp-32 subgroup fast paths (`11` shaders) |
 | `wgSOLVER` | cuSOLVER | Batched `16×16` `potrf` / `syevj` / scale-invariant null-space-complete `gesvdj` (+ 16 KiB auto-fallback), single-WG `32×32` `syevj` / `gesvdj`, symmetric indefinite Bunch–Kaufman `LDLᵀ` (`1×1` + `2×2` pivots), batched `3×3` polar decomposition, turnkey blocked `potrf`/`getrf`/`geqrf`, turnkey `solveCholesky` & `solveLu` with `df64` iterative refinement, thin rectangular SVD (`M ≥ N`, `N ≤ 32`), turnkey randomized top-$K$ symmetric eigensolver & low-rank SVD (`15` shaders) |
 | `wgSPARSE` | cuSPARSE | `CSR` (scalar/vec8), `SELL-32`, and `BSR 3×3` SpMV; `CSR × Dense` `SpMM`, `SDDMM`, 2-phase `CSR × CSR` `SpGEMM`, `COO → CSR`, batched tridiagonal `gtsv2` (with optional per-system zero-pivot `info` status), level-set `SpSV`, multi-RHS `SpSM`, scale-safe `IC(0)`, non-symmetric level-set `ILU(0)`, graph coloring (`csrcolor`), turnkey Jacobi-`PCG`, `IC(0)-PCG`, and non-symmetric `BiCGSTAB` (all with fresh-SpMV true residual verification) (`12` shaders) |
 | `wgFFT` | cuFFT | Power-of-two 1D C2C (`64..2048`), four-step large-N 1D C2C (`4096..4M`), **arbitrary-length Bluestein Chirp-Z 1D C2C** (any `N ≥ 2`: primes, `96`, `100`, `1000`, etc.), fused 1D/2D `R2C`/`C2R`, 2D & 3D C2C, reusable FFT plans (`createPlan`), and `df64` 1D C2C FFT — all using 24-bit Cody–Waite trig (`5` shaders) |
-| `wgRAND` | cuRAND | Bit-exact `Philox4x32-10` (raw `u32`, uniform, `df64` uniform, Box–Muller normal, log-normal, Poisson, exponential, gamma, Bernoulli, binomial, categorical), `Sobol32` QMC (64D Joe–Kuo, optional Owen scrambling and inverse-normal transform) (`3` shaders) |
-| `wgTENSOR` | cuTENSOR | General N-D permute, tiled 2D transpose, broadcast elementwise ops, `df64` mode reduction (contig & strided), strided batched SGEMM (`NN`/`NT`/`TN`/`TT`), validated TTGT `einsum` planner AND 1-call `encodeEinsum` executor (`5` shaders) |
-| `wgDNN` | cuDNN | Turnkey `encodeConv2d` (`im2col`, `col2im`, bias+act), depthwise `3×3` conv, online safe Softmax / LogSoftmax (+ backward), two-pass centered LayerNorm & RMSNorm (fwd + backward), BatchNorm2D (infer + backward), `MaxPool2D` (+ argmax) / `AvgPool2D` (fwd + race-free gather backward), activations fwd/bwd + dual-output `SwiGLU` fwd/bwd, stateless Philox inverted `Dropout`, and **O(N)-VRAM FlashAttention-2–style forward AND backward (`dQ`, `dK`, `dV`, zero atomics)** in WGSL (FP32, $D \in \{32, 64, 128\}$, MHA/GQA/MQA, full / upper-left / lower-right causal) (`7` shaders) |
+| `wgRAND` | cuRAND | Bit-exact `Philox4x32-10` (raw `u32`, uniform, `df64` uniform, Box–Muller normal, log-normal, Poisson, exponential, gamma, Bernoulli, binomial, categorical), `Sobol32` QMC (64D Joe–Kuo 6 bit-exact with cuRAND/SciPy, optional Owen scrambling and inverse-normal transform) (`3` shaders) |
+| `wgTENSOR` | cuTENSOR | General N-D permute, tiled 2D transpose, broadcast elementwise ops, `df64` mode reduction (contig & strided), strided batched SGEMM (`NN`/`NT`/`TN`/`TT`), validated TTGT `einsum` planner AND 1-call `encodeEinsum` executor (with zero-copy `transA`/`transB` fast path) (`5` shaders) |
+| `wgDNN` | cuDNN | Turnkey `encodeConv2d` (`im2col`, `col2im`, bias+act), depthwise `3×3` conv, online safe Softmax / LogSoftmax (+ backward), two-pass centered LayerNorm & RMSNorm (fwd + backward), BatchNorm2D (infer + backward), `MaxPool2D` (+ argmax) / `AvgPool2D` (fwd + race-free gather backward), activations fwd/bwd + dual-output `SwiGLU` fwd/bwd, stateless Philox inverted `Dropout`, NeoX RoPE + QK-RMSNorm + KV-cache scatter + race-free repetition penalty + GPU argmax, and **O(N)-VRAM FlashAttention-2–style forward, Warp-32 subgroup FlashDecoding, AND backward (`dQ`, `dK`, `dV`, zero atomics)** in WGSL (FP32, $D \in \{32, 64, 128\}$, MHA/GQA/MQA, full / upper-left / lower-right causal) (`9` shaders) |
 | `wgGRAPH` | cuGraph | Turnkey `runBfs`, `runSssp`, `runConnectedComponents`, GPU `encodeCsrTranspose`, zero-sync GPU dangling-sink `runPageRank` (CSR & `SELL-32`), triangle count & Jaccard similarity, Label Propagation (`LPA`), parallel `k`-Core peeling, and Katz centrality (`2` shaders, `15` entry points) |
 | `wgSPATIAL` | cuSpatial / LBVH | Turnkey 1-call `buildLbvh` (Morton 3D + Radix Sort + Karras LBVH + race-free double-buffered refit), exact `k=1..8` & `k=1..32` LBVH k-NN, turnkey CSR fixed-radius neighbor lists (`queryRadiusLists`), arbitrary-dimension exact k-NN (`D = 1..128`, `k = 1..32`), 2D single & multi-polygon-with-holes PIP, spherical great-circle distance & true ellipsoidal **WGS-84 Vincenty** geodesic distance (`3` shaders) |
 | `demos` | — | Interactive showcase shaders: batched SVD video denoiser, 2D FFT ocean & optical PSF lab, `gtsv2` hair simulation, sparse 2D fluid, `df64` orbital fit, corotational soft-body FEM (`11` shaders) |
@@ -32,7 +32,7 @@ Host helpers included in both `sdk/` and `rust/`: `f64ToDf64` / `packDf64Array` 
 
 - **No cross-workgroup spin-waits:** WebGPU does not guarantee forward progress across workgroups. Scan, radix sort, triangular solves (`SpSV`, `IC(0)`), graph coloring, and LBVH AABB refit use multi-pass, topological level-set, or double-buffered wavefront schedules so they do not deadlock across vendors.
 - **Emulated extended precision (`df64`):** WebGPU lacks native `f64` compute. `df64` pairs two `f32` values (`~48`-bit mantissa, `~14` decimal digits) with runtime-uniform anti-reassociation guards. On first `df64` use, the SDK runs a small FMA canary (`detectDf64Capabilities()`) and automatically falls back to Veltkamp–Dekker splitting on backends that do not fuse `fma` (such as SwiftShader).
-- **Single WGSL source of truth:** All `78` `.wgsl` files in `shaders/` are packaged into both `@suzuenhasa/wgnum` (`sdk/`) and the standalone `wgnum` Rust crate (`rust/`), with automated tests asserting byte-for-byte parity.
+- **Single WGSL source of truth:** All `82` `.wgsl` files in `shaders/` are packaged into both `@suzuenhasa/wgnum` (`sdk/`) and the standalone `wgnum` Rust crate (`rust/`), with automated tests asserting byte-for-byte parity (`naga` validates all 82 shaders; `core::strip_enable_subgroups` bridges upstream `gfx-rs/wgpu#5555` for the 2 optional `enable subgroups;` modules).
 - **100% baseline `16 KiB` WebGPU portability:** Every SDK encoder runs within WebGPU's guaranteed `16,384`-byte workgroup storage and `8`-storage-buffer-per-stage limits. Where wider `64`-column panel shaders exist for desktop throughput (`gesvdj_batched_16`, `potrf_diag_64`, `strsm_rlt_diag`, `strsm_lln_unit_64`), the SDK automatically routes default-limit devices to dedicated `≤ 10 KiB` equivalents (`gesvdj_batched_16_16k`, `potrf_diag_32`, `strsm_rlt_diag_32`, `strsm_lln_unit_32`).
 
 ## Quickstart
@@ -51,7 +51,7 @@ bun run web/server.ts
 # JS/TS SDK tests (manifest, host helpers, df64 FMA-canary fallback, TS/JS parity)
 cd sdk && bun test
 
-# Rust crate tests (parses and validates all 78 WGSL modules with naga)
+# Rust crate tests (parses and validates all 82 WGSL modules with naga)
 cd rust && cargo test
 ```
 
@@ -88,7 +88,7 @@ let sched = analyze_level_sets(rows, &l_row_ptr, &l_col_idx);
 
 ## Benchmarks (RTX 2070)
 
-Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` medians in Chromium Dawn/DX12 (with multi-rep bracketing on sub-millisecond kernels) against CUDA Events on the same GPU (`cuBLAS`, `cuSOLVER`, `cuSPARSE`, `cuFFT`, `cuRAND`, and PyTorch 2.10 / `cuDNN 9.10`). Raw recordings and CUDA oracle sources live in [`benchmarks/`](benchmarks/) and [`THE_WEBGPU_JOURNEY.md`](THE_WEBGPU_JOURNEY.md).
+Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` medians in Chromium Dawn/DX12 (with multi-rep bracketing on sub-millisecond kernels) against CUDA Events on the same GPU (`cuBLAS`, `cuSOLVER`, `cuSPARSE`, `cuFFT`, `cuRAND`, and PyTorch 2.10 / `cuDNN 9.10` via [`oracle_m9_pytorch.py`](benchmarks/cuda_oracle/oracle_m9_pytorch.py)). Raw recordings and CUDA oracle sources live in [`benchmarks/`](benchmarks/) and [`THE_WEBGPU_JOURNEY.md`](THE_WEBGPU_JOURNEY.md).
 
 ### Summary (one representative op per module)
 
@@ -100,17 +100,18 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 | `wgSPARSE` | `SELL-32` SpMV / Batched `gtsv2` | `1M` rows / `100K × 64` | `0.203 ms` / `0.40 ms` | `0.215 ms` / `1.13 ms` | `0.0` diff / `err = 8.5e-8` |
 | `wgFFT` | 2D C2C / `df64` 1D FFT | `1024²` / `1024 × 1024` | `0.282 ms` / `0.584 ms` | `0.191 ms` / `0.719 ms` (`cuFFT`) | `1.1e-6` / `9.56e-15` |
 | `wgRAND` | `Philox4x32` Normal | `64M` `f32` | `1.114 ms` (`241 GB/s`) | `2.947 ms` (`91 GB/s`, `cuRAND`) | Bit-exact `Philox` core |
-| `wgTENSOR` | 4D Permute / `einsum` `bhqd,bhkd->bhqk` | `64⁴` / `96×256²×64` | `0.341 ms` / `0.341 ms` (`2.36 TF`) | `1.759 ms` / `0.447 ms` | `maxErr = 0` / `1.48e-7` |
-| `wgDNN` | Conv2D `3×3` / FlashAttention-2–style fwd | `8×64→128` / `4×8×{1K,8K}×64` | `1.44 ms` / `2.49` & `91.5 ms` | `1.72 ms` / `4.62 ms` (`1K`*) | `5.97e-7` / `≤2.3e-8`, `256 MiB` @ 8K |
+| `wgTENSOR` | 4D Permute / Batched `QKᵀ` (`transB`*) | `64⁴` / `96×256²×64` | `0.341 ms` / `0.341 ms` (`2.36 TF`) | `1.759 ms` (handwritten CUDA*) / `0.447 ms` | `maxErr = 0` / `1.48e-7` |
+| `wgDNN` | Softmax / FlashAttention-2–style fwd | `4096×1024` / `4×8×{1K,8K}×64` | `0.089 ms` / `2.49` & `91.5 ms` | `0.095 ms` (`cuDNN 9`) / `1.28 ms` (`MEM_EFF`*) | `4.4e-10` / `≤2.3e-8` (sampled*), `256 MiB` @ 8K |
 | `wgGRAPH` | PageRank ($M^T$, 30 iters) | `262K` V / `1.8M` E | `1.922 ms` | `4.673 ms` (`cuSPARSE`) | `rel L2 = 2.42e-7` vs FP64 |
 | `wgSPATIAL` | LBVH build + exact `k=8` k-NN | `65,536` 3D pts | `1.48 ms` + `3.53 ms` | `1.72 ms` + `7.05 ms` | `100%` recall (`1,024` checks) |
 
 *Benchmark qualifications:*
-- On Turing (SM75), PyTorch 2.10 / cuDNN 9 fused SDPA requires SM80+, so the `1K` CUDA baseline runs PyTorch's CUTLASS `MEM_EFFICIENT` FP32 backend rather than upstream FlashAttention-2. `wgnum`'s attention implementation provides FlashAttention-2–style FP32 forward and race-free backward (`dQ`, `dK`, `dV`) kernels (`D ∈ {32, 64, 128}`, MHA/GQA/MQA, full / upper-left / lower-right causal, LSE; FP16/BF16 is not yet implemented).
+- On Turing (SM75), PyTorch 2.10 / cuDNN 9 fused SDPA requires SM80+, so the reproducible `1K` CUDA baseline ([`oracle_m9_pytorch.py`](benchmarks/cuda_oracle/oracle_m9_pytorch.py), `fp32`, `TF32=off`) runs PyTorch's CUTLASS `EFFICIENT_ATTENTION` (`1.284 ms`; PyTorch `MATH` takes `5.386 ms`). Attention accuracy values (`2.30e-8` at 1K, `4.35e-9` at 4K, `2.14e-9` at 8K) are **sampled** checks against FP64 (6 query rows in head 0 for 1K; 4 query rows in head 0 for 4K/8K). `wgnum`'s attention implementation provides FlashAttention-2–style FP32 forward, Warp-32 subgroup FlashDecoding, and race-free backward (`dQ`, `dK`, `dV`) kernels (`D ∈ {32, 64, 128}`, MHA/GQA/MQA, full / upper-left / lower-right causal, LSE; FP16/BF16 is not yet implemented).
+- The 4D permutation CUDA baseline (`1.759 ms`) is a **handwritten naive CUDA kernel** (`oracle_m7_m10.cu::permute_nchw_nhwc_kernel`), not `cuTENSOR`. The `0.341 ms` `bhqd,bhkd->bhqk` timing benchmarks `encodeBatchedSgemm(..., transB: true)` directly; `encodeEinsum` now also detects `canTransA`/`canTransB` and dispatches the same zero-copy `transB: true` path without allocating a temporary permuted `B` buffer.
 - `SELL-32` SpMV benchmarks prepacked `SELL-32` (excluding packing time) against CSR `cuSPARSE`; `gtsv2` uses a structure-of-arrays no-pivot Thomas solver (requires diagonally dominant systems) vs. contiguous `gtsv2StridedBatch`.
 - Randomized top-$K$ symmetric eigensolver (`syevdx` / SmartPCA, subspace iteration + Rayleigh–Ritz) and randomized rank-16 SVD (`gesvdr`) compare rank-16 approximation times against full dense `Ssyevd`/`Sgesvd` baselines rather than matched randomized CUDA solvers.
 - `R2C / C2R` timings bracket the forward `R2C` pass (matching the CUDA `R2C` oracle); `df64` compares emulated double-float (`~48`-bit mantissa) against native `FP64` `DGEMM`/`Z2Z`; full dense factorizations (`potrf`/`getrf`/`geqrf` at `2048²`) and host-synchronized dynamic BFS are slower in WebGPU than CUDA.
-- For the 262K 3D Poisson Jacobi-PCG solve, the final true residual recomputed via fresh SpMV (`‖b − Ax‖ / ‖b‖`) plateaus around `~1.3e-5` (FP32 rounding floor; solution error `4.6e-7`), whereas the unrefreshed recursive residual reported `1.7e-9`; `wg.sparse.solvePcgJacobi` and `web/m3.js`/`m5.js` now verify and report the true recomputed residual.
+- For the 262K 3D Poisson Jacobi-PCG solve, the final true residual recomputed via fresh SpMV (`‖b − Ax‖ / ‖b‖`) plateaus around `~1.3e-5` (FP32 rounding floor; solution error `4.6e-7`), whereas the unrefreshed recursive residual reported `1.46e-9`; `wg.sparse.solvePcgJacobi` and `web/m3.js`/`m5.js` now verify and report the true recomputed residual.
 
 <details>
 <summary>Full RTX 2070 benchmark table (all 43 recorded kernels, M0–M10)</summary>
@@ -133,7 +134,7 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 | `wgSPARSE` | `CSR × Dense` `SpMM` | `262K × 32` | `0.95 ms` (`121.9 GF`) | `0.83 ms` (`140.3 GF`) | `err = 5.1e-8` |
 | `wgSPARSE` | `BSR 3×3` SpMV / `SDDMM` / `csrcolor` | `262K–298K` | `215 GB/s` / `43.4 GF` / `0.39 ms` | — | `5.0e-8` / `8.8e-8` / `0` conflicts |
 | `wgSPARSE` | Level-set `IC(0)` | `262K` rows (`190` waves) | `1.73 ms` (`600 Mnnz/s`) | — | `IC(0)-PCG` residual `3.98e-18` |
-| `wgSPARSE` | 3D Poisson `Jacobi-PCG` (`df64` dots) | `262,144` unknowns (`120` it) | `14.91 ms` (`0.124 ms/it`) | — | `‖r‖/‖b‖ = 1.46e-9` |
+| `wgSPARSE` | 3D Poisson `Jacobi-PCG` (`df64` dots) | `262,144` unknowns (`120` it) | `14.91 ms` (`0.124 ms/it`) | — | True SpMV `‖b−Ax‖/‖b‖ ≈ 1.3e-5` (recursive `1.46e-9`) |
 | `wgFFT` | 1D C2C FFT (four-step) | `4096 × 1,024` | `1.005 ms` (`250.4 GF`) | `833 GF` (`cuFFT`) | `err = 5.1e-7` |
 | `wgFFT` | 2D C2C FFT | `1024 × 1024` | `0.282 ms` (`372.1 GF`) | `0.191 ms` (`549.0 GF`) | Parseval `1.1e-6`, DC `6.5e-7` |
 | `wgFFT` | Fused 1D `R2C` / `C2R` | `4096 × 1,024` reals | `0.218 ms` (`576.0 GF`) | `0.097 ms` (`1,303 GF`) | `R2C = 3.8e-7`, rt `6.3e-7` |
@@ -148,17 +149,17 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 | `wgRAND` | `Philox4x32` Box-Muller Normal | `64M` `f32` (`256 MB`) | `1.114 ms` (`240.9 GB/s`, 2×) | `2.947 ms` (`91.1 GB/s`) | `μ=-0.0008`, `σ=1.0001` (`2M` val) |
 | `wgRAND` | `Philox4x32` Poisson($\lambda=8$) | `16M` `u32` (`64 MB`) | `0.508 ms` (`132.1 GB/s`, 4×) | `2.505 ms` (`26.8 GB/s`) | `μ=7.997`, `σ²=7.990` (`1M` val) |
 | `wgRAND` | `Sobol32` QMC (64D + Owen ON) | `256K × 64D` (`16M`) | `0.694 ms` (`96.8 GB/s`, 6×) | `0.672 ms` (unscrambled) | 8D QMC err `3.86e-5` |
-| `wgTENSOR` | 4D Permute `NCHW → NHWC` | `64⁴` (`16.8M` `f32`) | `0.341 ms` (`393.8 GB/s`, 10×) | `1.759 ms` (`76.3 GB/s`) | `maxErr = 0` |
-| `wgTENSOR` | 4D Mode Reduce (`df64` TwoSum) | `64⁴ → 64²` (`16.8M`) | `0.520 ms` (`129.0 GB/s`, 8×) | `0.508 ms` (`132.2 GB/s`) | $\kappa=5\times 10^5$ err `5.69e-11` |
+| `wgTENSOR` | 4D Permute `NCHW → NHWC` | `64⁴` (`16.8M` `f32`) | `0.341 ms` (`393.8 GB/s`, 10×) | `1.759 ms` (`76.3 GB/s`, handwritten CUDA) | `maxErr = 0` |
+| `wgTENSOR` | 4D Mode Reduce (`df64` TwoSum) | `64⁴ → 64²` (`16.8M`) | `0.520 ms` (`129.0 GB/s`, 8×) | `0.508 ms` (`132.2 GB/s`, handwritten CUDA) | $\kappa=5\times 10^5$ err `5.69e-11` |
 | `wgTENSOR` | 4D `einsum("ijkl,klmn->ijmn")` | `16×16×32×32` | `0.128 ms` (`1.05 TF`, 20×) | `0.306 ms` (`0.44 TF`, cuBLAS) | `rel L2 = 0` |
-| `wgTENSOR` | Batched `einsum("bhqd,bhkd->bhqk")` | `96×256×256×64` | `0.341 ms` (`2.36 TF`, 10×) | `0.447 ms` (`1.80 TF`, cuBLAS) | `rel L2 = 1.48e-7` |
-| `wgDNN` | Conv2D `3×3` + Bias + ReLU | `8×64→128 @ 56×56` | `1.442 ms` (`2.57 TF`) | `1.718 ms` (`2.15 TF`, `cuDNN 9`) | `rel L2 = 5.97e-7` |
-| `wgDNN` | DepthwiseConv2D `3×3` | `16×128 @ 56×56` | `0.606 ms` (`84.8 GB/s`, 8×) | `0.853 ms` (`60.2 GB/s`, `cuDNN 9`) | `maxErr = 2.08e-7` |
-| `wgDNN` | Online Safe Softmax (`vec4`) | `4096 × 1024` | `0.089 ms` (`376.5 GB/s`, 25×) | `0.095 ms` (`351.4 GB/s`, `cuDNN 9`) | `maxErr = 4.42e-10` |
-| `wgDNN` | LayerNorm / RMSNorm | `4096 × 1024` | `0.184 ms` (`182.9 GB/s`, 20×) | `0.347 ms` (`96.8 GB/s`, PyTorch) | `maxErr = 9.36e-8` |
-| `wgDNN` | MaxPool2D `2×2` (+ argmax) | `16×64 @ 56×56` | `0.069 ms` (`233.3 GB/s`, 40×) | `0.269 ms` (`59.8 GB/s`, `cuDNN 9`) | `maxErr = 0` |
-| `wgDNN` | Causal FlashAttention-2 (`1K`) | `4×8×1024×64` | `2.490 ms` (`1.72 TF`, 2×) | `4.621 ms` (CUTLASS `MEM_EFF`*) | `rel L2 = 2.30e-8`, `32 MiB` |
-| `wgDNN` | Causal FlashAttention-2 (`4K` / `8K`) | `4×8×{4096,8192}×64` | `47.35` / `91.46 ms` (`3.01 TF`) | Materialized scores `2` / `8 GiB` | `rel L2 = 4.35e-9` / `2.14e-9`, `256 MiB` |
+| `wgTENSOR` | Batched `SGEMM(transB)` / `bhqd,bhkd->bhqk` | `96×256×256×64` | `0.341 ms` (`2.36 TF`, 10×) | `0.447 ms` (`1.80 TF`, cuBLAS) | `rel L2 = 1.48e-7` (16×16 b0) |
+| `wgDNN` | Conv2D `3×3` + Bias + ReLU | `8×64→128 @ 56×56` | `1.442 ms` (`2.57 TF`) | `0.704 ms` (`5.26 TF`, `cuDNN 9`*) | `rel L2 = 5.97e-7` |
+| `wgDNN` | DepthwiseConv2D `3×3` | `16×128 @ 56×56` | `0.606 ms` (`84.8 GB/s`, 8×) | `0.330 ms` (`155.7 GB/s`, `cuDNN 9`*) | `maxErr = 2.08e-7` |
+| `wgDNN` | Online Safe Softmax (`vec4`) | `4096 × 1024` | `0.089 ms` (`376.5 GB/s`, 25×) | `0.095 ms` (`353.2 GB/s`, `cuDNN 9`*) | `maxErr = 4.42e-10` |
+| `wgDNN` | LayerNorm / RMSNorm | `4096 × 1024` | `0.184 ms` (`182.9 GB/s`, 20×) | `0.092 ms` (`364.4 GB/s`, PyTorch*) | `maxErr = 9.36e-8` |
+| `wgDNN` | MaxPool2D `2×2` (+ argmax) | `16×64 @ 56×56` | `0.069 ms` (`233.3 GB/s`, 40×) | `0.061 ms` (`265.6 GB/s`, `cuDNN 9`*) | `maxErr = 0` |
+| `wgDNN` | Causal FlashAttention-2 (`1K`) | `4×8×1024×64` | `2.490 ms` (`1.72 TF`, 2×) | `1.284 ms` (`MEM_EFF`*) / `5.386 ms` (`MATH`) | Sample `rel L2 = 2.30e-8` (6 rows h0), `32 MiB` |
+| `wgDNN` | Causal FlashAttention-2 (`4K` / `8K`) | `4×8×{4096,8192}×64` | `47.35` / `91.46 ms` (`3.01 TF`) | Materialized scores `2` / `8 GiB` | Sample `rel L2 = 4.35e-9` / `2.14e-9` (4 rows h0), `256 MiB` |
 | `wgGRAPH` | Frontier BFS (fixed-depth / dynamic) | `262K` V / `1.8M` E | `0.623 ms` / `50.2 ms` | `0.488 ms` / `2.69 ms` | `0` mismatches / `262,144` V |
 | `wgGRAPH` | PageRank $M^T$ `SELL-32` + teleport (30 it) | `262K` V / `1.8M` E | `1.922 ms` (`28.3 GE/s`, 3×) | `4.673 ms` (`11.6 GE/s`) | `rel L2 = 2.42e-7` vs FP64, `Σ=1.0000` |
 | `wgGRAPH` | Shiloach–Vishkin CC + Triangles + Jaccard | `4K` V / `4` comps | `0.152 ms` (25×) | `0.283 ms` | `4/4` comps, `4096/4096` tris |
@@ -183,7 +184,7 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 ├── README.md
 ├── THE_WEBGPU_JOURNEY.md   # Full M0–M10 benchmark tables and notes
 ├── docs/                   # Guides, API reference, and module parity specs
-├── shaders/                # 78 pure-WGSL shaders (core, blas, solver, sparse, fft, rand, tensor, dnn, graph, spatial, demos)
+├── shaders/                # 82 pure-WGSL shaders (core, blas, solver, sparse, fft, rand, tensor, dnn, graph, spatial, demos)
 ├── sdk/                    # Zero-dependency JS/TS SDK and tests
 ├── rust/                   # Native Rust wgpu crate sharing ../shaders + naga validation tests
 ├── examples/               # 11 standalone runnable HTML/JS examples

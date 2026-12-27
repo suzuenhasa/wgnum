@@ -87,7 +87,9 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
             piv_loc_wg = pr;
             ipiv[j + k] = j + pr;
             let pv = L_panel[pr * nb + k];
-            if (abs(pv) > 1e-30) {
+            // A small normal pivot can still have a finite reciprocal.
+            // Subnormals may flush to zero on WebGPU.
+            if (abs(pv) >= 1.17549435e-38) {
                 inv_piv_wg = 1.0 / pv;
             } else {
                 inv_piv_wg = 0.0;

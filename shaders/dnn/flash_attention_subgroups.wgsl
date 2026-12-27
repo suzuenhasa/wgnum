@@ -29,6 +29,7 @@ struct FlashAttnParams {
 var<workgroup> sm_O: array<vec4<f32>, 256>; // 4 KB (8 warps x 32 vec4)
 var<workgroup> sm_m: array<f32, 8>;
 var<workgroup> sm_l: array<f32, 8>;
+var<workgroup> sg_ctr: atomic<u32>;
 
 fn visible_k_count() -> u32 {
   if (fp.causal_mode == 1u) { return min(fp.seq_k, 1u); }
@@ -38,13 +39,13 @@ fn visible_k_count() -> u32 {
 @compute @workgroup_size(256, 1, 1)
 fn fa2_d128_decode_w32_sg(
   @builtin(workgroup_id) wgid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>
+  @builtin(subgroup_invocation_id) lane: u32
 ) {
   let bh = wgid.z;
   if (bh >= fp.batch_heads) { return; }
-  let tid = lid.x;
-  let warp = tid >> 5u; // 0..7
-  let lane = tid & 31u; // 0..31 (1 vec4<f32> of D=128)
+  var raw_warp: u32 = 0u;
+  if (lane == 0u) { raw_warp = atomicAdd(&sg_ctr, 1u); }
+  let warp = subgroupBroadcastFirst(raw_warp); // 0..7 (WGSL-spec subgroup-uniform ID)
   let gqa = max(fp.gqa_ratio, 1u);
   let kv_bh = bh / gqa;
   let kv_s = select(fp.kv_stride, fp.seq_k, fp.kv_stride == 0u);
@@ -75,7 +76,7 @@ fn fa2_d128_decode_w32_sg(
   }
 
   // Merge 8 warps with only 2 barriers total!
-  if (lane == 0u) {
+  if (lane == 0u && warp < 8u) {
     sm_m[warp] = m_i;
     sm_l[warp] = l_i;
   }
@@ -86,8 +87,8 @@ fn fa2_d128_decode_w32_sg(
   let m_glob = max(max(m01, m23), max(m45, m67));
 
   let w_s = select(0.0, exp(m_i - m_glob), l_i > 0.0);
-  sm_O[warp * 32u + lane] = o_val * w_s;
-  if (lane == 0u) { sm_l[warp] = l_i * w_s; }
+  if (warp < 8u) { sm_O[warp * 32u + lane] = o_val * w_s; }
+  if (lane == 0u && warp < 8u) { sm_l[warp] = l_i * w_s; }
   workgroupBarrier();
 
   if (warp == 0u) {

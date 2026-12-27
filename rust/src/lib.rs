@@ -1,11 +1,12 @@
 //! `wgnum` — Zero-Dependency, Cross-Vendor Pure-WGSL GPU Numerics Library
 //!
-//! Embeds the exact same 78 `.wgsl` compute & render kernels verified across
+//! Embeds the exact same 82 `.wgsl` compute & render kernels verified across
 //! Dawn/DX12, Vulkan, and Apple Silicon Metal across all 10 CUDA-equivalent pillars
 //! (`wgBLAS`, `df64`, `wgSOLVER`, `wgSPARSE`, `wgFFT`, `wgThrust`, `wgRAND`,
 //! `wgTENSOR`, `wgDNN`, `wgGRAPH`, `wgSPATIAL`) plus pure-Rust host helpers for
-//! `df64` packing, exact FP64-split FFT twiddles, CUDA 12/13 `SELL-32` conversion,
-//! and DAG Topological Level-Set analysis.
+//! `df64` packing/unpacking, exact FP64-split FFT twiddles, CUDA 12/13 `SELL-32` conversion,
+//! DAG Topological Level-Set analysis, 64D Joe–Kuo 6 `Sobol32` direction tables,
+//! and binary TTGT `einsum` planning.
 
 /// Core precision (`df64`) & deadlock-free parallel primitive WGSL sources.
 pub mod core {
@@ -19,6 +20,18 @@ pub mod core {
     /// Compose `df64.wgsl` library with any downstream `df64` shader body.
     pub fn compose_df64(body: &str) -> String {
         format!("{DF64_LIB}\n{body}")
+    }
+
+    /// Prepare a WebGPU `enable subgroups;` WGSL shader for native `wgpu` / `naga`.
+    ///
+    /// WebGPU browsers (Dawn/Tint) require the `enable subgroups;` directive, while
+    /// `naga` currently rejects that directive (tracked in `gfx-rs/wgpu#5555`) and
+    /// enables subgroup builtins programmatically via `wgpu::Features::SUBGROUP`.
+    pub fn strip_enable_subgroups(src: &str) -> String {
+        src.lines()
+            .filter(|line| line.trim() != "enable subgroups;")
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -146,6 +159,27 @@ pub fn f64_to_df64(x: f64) -> [f32; 2] {
     [hi, lo]
 }
 
+/// Pack a slice of `f64` values into an interleaved `df64` `Vec<f32>` (`[hi0, lo0, hi1, lo1, ...]`).
+pub fn pack_df64_array(src: &[f64]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(src.len() * 2);
+    for &x in src {
+        let [hi, lo] = f64_to_df64(x);
+        out.push(hi);
+        out.push(lo);
+    }
+    out
+}
+
+/// Unpack an interleaved `df64` slice (`[hi0, lo0, ...]`) back into `Vec<f64>`.
+pub fn unpack_df64_array(src: &[f32]) -> Vec<f64> {
+    let n = src.len() / 2;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        out.push(src[2 * i] as f64 + src[2 * i + 1] as f64);
+    }
+    out
+}
+
 /// Build exact FP64-split `df64` twiddle table `[cos_hi, cos_lo, sin_hi, sin_lo]` for 1D FFT length `n`.
 pub fn build_df64_fft_twiddles(n: usize) -> Vec<f32> {
     let half = n / 2;
@@ -263,6 +297,212 @@ pub fn analyze_level_sets(rows: usize, lower_row_ptr: &[u32], lower_col_idx: &[u
     }
 }
 
+/// Build 32-bit Sobol direction number table (`dims * 32` words) using exact Joe–Kuo 6
+/// primitive polynomials over GF(2) up to 64 dimensions (bit-exact with cuRAND
+/// `CURAND_DIRECTION_VECTORS_32_JOEKUO6` and SciPy).
+pub fn build_sobol32_direction_table(dims: usize) -> Vec<u32> {
+    const JK: &[(usize, u32, &[u32])] = &[
+        (1, 0, &[1]), (2, 1, &[1, 3]), (3, 1, &[1, 3, 1]),
+        (3, 2, &[1, 1, 1]), (4, 1, &[1, 1, 3, 3]), (4, 4, &[1, 3, 5, 13]),
+        (5, 2, &[1, 1, 5, 5, 17]), (5, 4, &[1, 1, 5, 5, 5]), (5, 7, &[1, 1, 7, 11, 19]),
+        (5, 11, &[1, 1, 5, 1, 1]), (5, 13, &[1, 1, 1, 3, 11]), (5, 14, &[1, 3, 5, 5, 31]),
+        (6, 1, &[1, 3, 3, 9, 7, 49]), (6, 13, &[1, 1, 1, 15, 21, 21]), (6, 16, &[1, 3, 1, 13, 27, 49]),
+        (6, 19, &[1, 1, 1, 15, 7, 5]), (6, 22, &[1, 3, 1, 15, 13, 25]), (6, 25, &[1, 1, 5, 5, 19, 61]),
+        (7, 1, &[1, 3, 7, 11, 23, 15, 103]), (7, 4, &[1, 3, 7, 13, 13, 15, 69]), (7, 7, &[1, 1, 3, 13, 7, 35, 63]),
+        (7, 8, &[1, 3, 5, 9, 1, 25, 53]), (7, 14, &[1, 3, 1, 13, 9, 35, 107]), (7, 19, &[1, 3, 1, 5, 27, 61, 31]),
+        (7, 21, &[1, 1, 5, 11, 19, 41, 61]), (7, 28, &[1, 3, 5, 3, 3, 13, 69]), (7, 31, &[1, 1, 7, 13, 1, 19, 1]),
+        (7, 32, &[1, 3, 7, 5, 13, 19, 59]), (7, 37, &[1, 1, 3, 9, 25, 29, 41]), (7, 41, &[1, 3, 5, 13, 23, 1, 55]),
+        (7, 42, &[1, 3, 7, 3, 13, 59, 17]), (7, 50, &[1, 3, 1, 3, 5, 53, 69]), (7, 55, &[1, 1, 5, 5, 23, 33, 13]),
+        (7, 56, &[1, 1, 7, 7, 1, 61, 123]), (7, 59, &[1, 1, 7, 9, 13, 61, 49]), (7, 62, &[1, 3, 3, 5, 3, 55, 33]),
+        (8, 14, &[1, 3, 1, 15, 31, 13, 49, 245]), (8, 21, &[1, 3, 5, 15, 31, 59, 63, 97]), (8, 22, &[1, 3, 1, 11, 11, 11, 77, 249]),
+        (8, 38, &[1, 3, 1, 11, 27, 43, 71, 9]), (8, 47, &[1, 1, 7, 15, 21, 11, 81, 45]), (8, 49, &[1, 3, 7, 3, 25, 31, 65, 79]),
+        (8, 50, &[1, 3, 1, 1, 19, 11, 3, 205]), (8, 52, &[1, 1, 5, 9, 19, 21, 29, 157]), (8, 56, &[1, 3, 7, 11, 1, 33, 89, 185]),
+        (8, 67, &[1, 3, 3, 3, 15, 9, 79, 71]), (8, 70, &[1, 3, 7, 11, 15, 39, 119, 27]), (8, 84, &[1, 1, 3, 1, 11, 31, 97, 225]),
+        (8, 97, &[1, 1, 1, 3, 23, 43, 57, 177]), (8, 103, &[1, 3, 7, 7, 17, 17, 37, 71]), (8, 115, &[1, 3, 1, 5, 27, 63, 123, 213]),
+        (8, 122, &[1, 1, 3, 5, 11, 43, 53, 133]), (9, 8, &[1, 3, 5, 5, 29, 17, 47, 173, 479]), (9, 13, &[1, 3, 3, 11, 3, 1, 109, 9, 69]),
+        (9, 16, &[1, 1, 1, 5, 17, 39, 23, 5, 343]), (9, 22, &[1, 3, 1, 5, 25, 15, 31, 103, 499]), (9, 25, &[1, 1, 1, 11, 11, 17, 63, 105, 183]),
+        (9, 44, &[1, 1, 5, 11, 9, 29, 97, 231, 363]), (9, 47, &[1, 1, 5, 15, 19, 45, 41, 7, 383]), (9, 52, &[1, 3, 7, 7, 31, 19, 83, 137, 221]),
+        (9, 55, &[1, 1, 1, 3, 23, 15, 111, 223, 83]), (9, 59, &[1, 1, 5, 13, 31, 15, 55, 25, 161]), (9, 62, &[1, 1, 3, 13, 25, 47, 39, 87, 257]),
+    ];
+    let d_count = dims.clamp(1, 64);
+    let mut table = vec![0u32; d_count * 32];
+    for i in 0..32 {
+        table[i] = 1u32 << (31 - i);
+    }
+    for d in 1..d_count {
+        let (s, a, m) = JK[d - 1];
+        let base = d * 32;
+        for i in 0..s {
+            table[base + i] = m[i] << (31 - i);
+        }
+        for i in s..32 {
+            let mut val = table[base + i - s] ^ (table[base + i - s] >> s);
+            for k in 1..s {
+                if ((a >> (s - 1 - k)) & 1) != 0 {
+                    val ^= table[base + i - k];
+                }
+            }
+            table[base + i] = val;
+        }
+    }
+    table
+}
+
+/// Validated binary TTGT (`Transpose-Transpose-GEMM-Transpose`) plan for `wgTENSOR` `einsum`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EinsumPlan {
+    pub expr: String,
+    pub batch_modes: Vec<char>,
+    pub free_a_modes: Vec<char>,
+    pub free_b_modes: Vec<char>,
+    pub contract_modes: Vec<char>,
+    pub batch: usize,
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub out_shape: Vec<usize>,
+    pub perm_a: Vec<usize>,
+    pub needs_perm_a: bool,
+    pub can_trans_a: bool,
+    pub target_a_shape: Vec<usize>,
+    pub perm_b: Vec<usize>,
+    pub needs_perm_b: bool,
+    pub can_trans_b: bool,
+    pub target_b_shape: Vec<usize>,
+    pub perm_c: Vec<usize>,
+    pub needs_perm_c: bool,
+    pub target_c_shape: Vec<usize>,
+}
+
+/// Parse and strictly validate a binary Einstein summation expression (e.g. `"bhqd,bhkd->bhqk"`,
+/// `"ijkl,klmn->ijmn"`) into an exact TTGT plan matching `sdk/index.js::parseEinsumPlan`.
+pub fn parse_einsum_plan(expr: &str, shape_a: &[usize], shape_b: &[usize]) -> Result<EinsumPlan, String> {
+    use std::collections::{HashMap, HashSet};
+
+    let cleaned: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    let arrow_parts: Vec<&str> = cleaned.split("->").collect();
+    if arrow_parts.len() != 2 {
+        return Err(format!("Invalid einsum expression (expected exactly one '->'): \"{expr}\""));
+    }
+    let lhs_parts: Vec<&str> = arrow_parts[0].split(',').collect();
+    if lhs_parts.len() != 2 {
+        return Err(format!("Invalid binary einsum expression (expected exactly two operands): \"{expr}\""));
+    }
+    let (a_str, b_str, o_str) = (lhs_parts[0], lhs_parts[1], arrow_parts[1]);
+    if a_str.is_empty()
+        || b_str.is_empty()
+        || !a_str.chars().all(|c| c.is_ascii_alphabetic())
+        || !b_str.chars().all(|c| c.is_ascii_alphabetic())
+        || !o_str.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        return Err(format!("Invalid einsum mode labels: \"{expr}\""));
+    }
+
+    let a_modes: Vec<char> = a_str.chars().collect();
+    let b_modes: Vec<char> = b_str.chars().collect();
+    let o_modes: Vec<char> = o_str.chars().collect();
+    if a_modes.len() != shape_a.len() || b_modes.len() != shape_b.len() {
+        return Err(format!("Einsum rank mismatch: {expr} vs {shape_a:?} and {shape_b:?}"));
+    }
+
+    let a_set: HashSet<char> = a_modes.iter().copied().collect();
+    let b_set: HashSet<char> = b_modes.iter().copied().collect();
+    let o_set: HashSet<char> = o_modes.iter().copied().collect();
+    if a_set.len() != a_modes.len() {
+        return Err(format!("Unsupported repeated/diagonal index in left operand of \"{expr}\""));
+    }
+    if b_set.len() != b_modes.len() {
+        return Err(format!("Unsupported repeated/diagonal index in right operand of \"{expr}\""));
+    }
+    if o_set.len() != o_modes.len() {
+        return Err(format!("Invalid repeated index in output of \"{expr}\""));
+    }
+
+    let mut dim_size: HashMap<char, usize> = HashMap::new();
+    for (&mode, &s) in a_modes.iter().zip(shape_a.iter()) {
+        if s == 0 {
+            return Err(format!("Invalid dimension size {s} for mode {mode}"));
+        }
+        dim_size.insert(mode, s);
+    }
+    for (&mode, &s) in b_modes.iter().zip(shape_b.iter()) {
+        if s == 0 {
+            return Err(format!("Invalid dimension size {s} for mode {mode}"));
+        }
+        if let Some(&prev) = dim_size.get(&mode) {
+            if prev != s {
+                return Err(format!("Mode {mode} size mismatch ({prev} vs {s})"));
+            }
+        }
+        dim_size.insert(mode, s);
+    }
+
+    for &mode in &o_modes {
+        if !a_set.contains(&mode) && !b_set.contains(&mode) {
+            return Err(format!("Output mode \"{mode}\" in \"{expr}\" does not appear in either input operand"));
+        }
+    }
+    for &mode in &a_modes {
+        if !b_set.contains(&mode) && !o_set.contains(&mode) {
+            return Err(format!("Unsupported unilateral reduction of mode \"{mode}\" in left operand of \"{expr}\""));
+        }
+    }
+    for &mode in &b_modes {
+        if !a_set.contains(&mode) && !o_set.contains(&mode) {
+            return Err(format!("Unsupported unilateral reduction of mode \"{mode}\" in right operand of \"{expr}\""));
+        }
+    }
+
+    let batch_modes: Vec<char> = o_modes.iter().copied().filter(|m| a_set.contains(m) && b_set.contains(m)).collect();
+    let free_a_modes: Vec<char> = o_modes.iter().copied().filter(|m| a_set.contains(m) && !b_set.contains(m)).collect();
+    let free_b_modes: Vec<char> = o_modes.iter().copied().filter(|m| !a_set.contains(m) && b_set.contains(m)).collect();
+    let contract_modes: Vec<char> = a_modes.iter().copied().filter(|m| b_set.contains(m) && !o_set.contains(m)).collect();
+
+    let prod = |ms: &[char]| -> usize { ms.iter().map(|m| dim_size[m]).product() };
+    let perm_for = |src: &[char], target: &[char]| -> Vec<usize> {
+        target.iter().map(|m| src.iter().position(|x| x == m).unwrap()).collect()
+    };
+    let is_identity = |perm: &[usize]| -> bool { perm.iter().enumerate().all(|(i, &p)| i == p) };
+
+    let target_a: Vec<char> = batch_modes.iter().chain(&free_a_modes).chain(&contract_modes).copied().collect();
+    let target_a_trans: Vec<char> = batch_modes.iter().chain(&contract_modes).chain(&free_a_modes).copied().collect();
+    let target_b: Vec<char> = batch_modes.iter().chain(&contract_modes).chain(&free_b_modes).copied().collect();
+    let target_b_trans: Vec<char> = batch_modes.iter().chain(&free_b_modes).chain(&contract_modes).copied().collect();
+    let target_c: Vec<char> = batch_modes.iter().chain(&free_a_modes).chain(&free_b_modes).copied().collect();
+
+    let perm_a = perm_for(&a_modes, &target_a);
+    let perm_b = perm_for(&b_modes, &target_b);
+    let perm_c = perm_for(&target_c, &o_modes);
+    let needs_perm_a = !is_identity(&perm_a);
+    let needs_perm_b = !is_identity(&perm_b);
+    let can_trans_a = needs_perm_a && is_identity(&perm_for(&a_modes, &target_a_trans));
+    let can_trans_b = needs_perm_b && is_identity(&perm_for(&b_modes, &target_b_trans));
+
+    Ok(EinsumPlan {
+        expr: cleaned,
+        batch: prod(&batch_modes),
+        m: prod(&free_a_modes),
+        n: prod(&free_b_modes),
+        k: prod(&contract_modes),
+        out_shape: o_modes.iter().map(|m| dim_size[m]).collect(),
+        needs_perm_a,
+        can_trans_a,
+        target_a_shape: target_a.iter().map(|m| dim_size[m]).collect(),
+        perm_a,
+        needs_perm_b,
+        can_trans_b,
+        target_b_shape: target_b.iter().map(|m| dim_size[m]).collect(),
+        perm_b,
+        needs_perm_c: !is_identity(&perm_c),
+        target_c_shape: target_c.iter().map(|m| dim_size[m]).collect(),
+        perm_c,
+        batch_modes,
+        free_a_modes,
+        free_b_modes,
+        contract_modes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,11 +518,15 @@ mod tests {
     }
 
     #[test]
-    fn all_78_wgsl_shader_files_parse_and_validate_with_naga() {
+    fn all_82_wgsl_shader_files_parse_and_validate_with_naga() {
         let df64_canary = core::compose_df64(core::DF64_CANARY_BODY);
         let orbital_fit = core::compose_df64(demos::ORBITAL_FIT_BODY);
         let fft_1d_df64 = core::compose_df64(fft::FFT_1D_DF64_BODY);
         let tensor_reduce = core::compose_df64(tensor::TENSOR_REDUCE_BODY);
+        assert!(blas::Q4_LINEAR_SUBGROUPS.contains("enable subgroups;"));
+        assert!(dnn::FLASH_ATTENTION_SUBGROUPS.contains("enable subgroups;"));
+        let q4_linear_sg_naga = core::strip_enable_subgroups(blas::Q4_LINEAR_SUBGROUPS);
+        let flash_attn_sg_naga = core::strip_enable_subgroups(dnn::FLASH_ATTENTION_SUBGROUPS);
 
         let all: &[(&str, &str)] = &[
             ("core/df64_canary", &df64_canary),
@@ -300,6 +544,7 @@ mod tests {
             ("blas/ssyrk_lower", blas::SSYRK_LOWER),
             ("blas/strsm_rlt_diag", blas::STRSM_RLT_DIAG),
             ("blas/q4_linear", blas::Q4_LINEAR),
+            ("blas/q4_linear_subgroups", &q4_linear_sg_naga),
             ("solver/polar3x3_batched", solver::POLAR3X3_BATCHED),
             ("solver/potrf_batched_16", solver::POTRF_BATCHED_16),
             ("solver/syevj_batched_16", solver::SYEVJ_BATCHED_16),
@@ -346,6 +591,7 @@ mod tests {
             ("dnn/pool2d", dnn::POOL2D),
             ("dnn/activation", dnn::ACTIVATION),
             ("dnn/flash_attention", dnn::FLASH_ATTENTION),
+            ("dnn/flash_attention_subgroups", &flash_attn_sg_naga),
             ("dnn/dnn_training", dnn::DNN_TRAINING),
             ("dnn/rope_kv", dnn::ROPE_KV),
             ("graph/graph_traverse", graph::GRAPH_TRAVERSE),
@@ -365,6 +611,7 @@ mod tests {
             ("demos/fft_spectral_lab", demos::FFT_SPECTRAL_LAB),
             ("demos/fft_spectral_render", demos::FFT_SPECTRAL_RENDER),
         ];
+        assert_eq!(all.len(), 81); // 81 modules + 1 shared core/df64.wgsl library = 82 .wgsl files
 
         for (name, src) in all {
             validate_wgsl(name, src);
@@ -405,5 +652,92 @@ mod tests {
         let s = tw[333 * 4 + 2] as f64 + tw[333 * 4 + 3] as f64;
         assert!((c - ang.cos()).abs() < 1e-14);
         assert!((s - ang.sin()).abs() < 1e-14);
+
+        let vals = [std::f64::consts::PI, std::f64::consts::E, -123456.789012345];
+        let packed = pack_df64_array(&vals);
+        let unpacked = unpack_df64_array(&packed);
+        for (a, b) in vals.iter().zip(unpacked.iter()) {
+            assert!((a - b).abs() / a.abs() < 1e-14);
+        }
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ];
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes(chunk[4 * i..4 * i + 4].try_into().unwrap());
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g; g = f; f = e; e = d.wrapping_add(t1);
+                d = c; c = b; b = a; a = t1.wrapping_add(t2);
+            }
+            for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *slot = slot.wrapping_add(delta);
+            }
+        }
+        h.iter().map(|v| format!("{v:08x}")).collect()
+    }
+
+    #[test]
+    fn host_helpers_sobol32_and_einsum_plan() {
+        let tbl = build_sobol32_direction_table(64);
+        assert_eq!(tbl.len(), 64 * 32);
+        assert_eq!(tbl[24 * 32 + 2], 0x20000000);
+        let bytes: Vec<u8> = tbl.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(
+            sha256_hex(&bytes),
+            "e7859e3870546b11d8387d204847023bd369691e746411bf304c8dd58411698d"
+        );
+
+        let p1 = parse_einsum_plan("bhqd,bhkd->bhqk", &[8, 12, 256, 64], &[8, 12, 256, 64]).unwrap();
+        assert_eq!((p1.batch, p1.m, p1.n, p1.k), (96, 256, 256, 64));
+        assert_eq!(p1.out_shape, vec![8, 12, 256, 256]);
+        assert!(!p1.needs_perm_a);
+        assert!(!p1.can_trans_a);
+        assert!(p1.needs_perm_b);
+        assert!(p1.can_trans_b);
+        assert!(!p1.needs_perm_c);
+
+        let p2 = parse_einsum_plan("ijkl,klmn->ijmn", &[16, 16, 32, 32], &[32, 32, 16, 16]).unwrap();
+        assert_eq!((p2.batch, p2.m, p2.n, p2.k), (1, 256, 256, 1024));
+        assert!(!p2.needs_perm_a && !p2.needs_perm_b && !p2.needs_perm_c);
+
+        assert!(parse_einsum_plan("ij,jk->iz", &[4, 4], &[4, 4]).is_err());
+        assert!(parse_einsum_plan("ii,ij->j", &[4, 4], &[4, 4]).is_err());
+        assert!(parse_einsum_plan("ij,jk->k", &[4, 4], &[4, 4]).is_err());
+        assert!(parse_einsum_plan("ij->ji", &[4, 4], &[4, 4]).is_err());
     }
 }

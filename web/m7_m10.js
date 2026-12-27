@@ -430,29 +430,41 @@ export async function runMilestone8() {
     const dQ = uploadBuf(hQ), dK = uploadBuf(hK);
     const dOut = device.createBuffer({ size: B * M * N * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
 
-    const t = await timeGpuOp((enc) => wg.tensor.encodeBatchedSgemm(enc, { batch: B, M, N, K, A: dQ, B: dK, C: dOut, transB: true }), { runs: 12, repsPerRun: 10 });
-    const tflops = (2 * B * M * N * K / (t.medianMs * 1e-3)) / 1e12;
-    const got = await readBuf(dOut, M * N * 4, Float32Array); // verify batch 0
+    const tDirect = await timeGpuOp((enc) => wg.tensor.encodeBatchedSgemm(enc, { batch: B, M, N, K, A: dQ, B: dK, C: dOut, transB: true }), { runs: 12, repsPerRun: 10 });
+    const tflopsDirect = (2 * B * M * N * K / (tDirect.medianMs * 1e-3)) / 1e12;
+    const gotDirect = await readBuf(dOut, M * N * 4, Float32Array); // verify batch 0
+
+    const tEinsum = await timeGpuOp((enc) => wg.tensor.encodeEinsum(enc, {
+      expr: "bhqd,bhkd->bhqk", shapeA: [8, 12, 256, 64], shapeB: [8, 12, 256, 64], A: dQ, B: dK, C: dOut,
+    }), { runs: 12, repsPerRun: 10 });
+    const tflopsEinsum = (2 * B * M * N * K / (tEinsum.medianMs * 1e-3)) / 1e12;
+    const gotEinsum = await readBuf(dOut, M * N * 4, Float32Array);
     dQ.destroy(); dK.destroy(); dOut.destroy();
 
-    let err2 = 0, ref2 = 0;
+    let err2 = 0, err2E = 0, ref2 = 0;
     for (let r = 0; r < 16; r++) {
       for (let c = 0; c < 16; c++) {
         let acc = 0;
         for (let k = 0; k < K; k++) acc += hQ[r * K + k] * hK[c * K + k];
-        const d = got[r * N + c] - acc;
-        err2 += d * d; ref2 += acc * acc;
+        const d1 = gotDirect[r * N + c] - acc;
+        const d2 = gotEinsum[r * N + c] - acc;
+        err2 += d1 * d1; err2E += d2 * d2; ref2 += acc * acc;
       }
     }
     const relL2 = Math.sqrt(err2 / Math.max(ref2, 1e-12));
-    const pass = relL2 < 1e-5;
-    m8.batched_qk = { ms: t.medianMs, tflops, relL2, repsPerRun: 10, pass };
+    const relL2Einsum = Math.sqrt(err2E / Math.max(ref2, 1e-12));
+    const pass = relL2 < 1e-5 && relL2Einsum < 1e-5;
+    m8.batched_qk = {
+      ms: tDirect.medianMs, tflops: tflopsDirect, relL2,
+      einsumMs: tEinsum.medianMs, einsumTflops: tflopsEinsum, einsumRelL2: relL2Einsum,
+      repsPerRun: 10, pass,
+    };
     addRow({
-      milestone: "M8", name: 'Batched einsum("bhqd,bhkd->bhqk")', size: "96×256×256×64",
-      wgMs: t.medianMs, metricStr: `${tflops.toFixed(2)} TFLOPS`, cudaKey: "cutensor_batched_qk",
-      accuracy: `relL2=${relL2.toExponential(2)}`, pass,
+      milestone: "M8", name: 'Batched SGEMM (transB) / encodeEinsum("bhqd,bhkd->bhqk")', size: "96×256×256×64",
+      wgMs: tDirect.medianMs, metricStr: `${tflopsDirect.toFixed(2)} TF (einsum ${tEinsum.medianMs.toFixed(3)} ms)`, cudaKey: "cutensor_batched_qk",
+      accuracy: `relL2=${relL2.toExponential(2)} / ${relL2Einsum.toExponential(2)} (16×16 b0)`, pass,
     });
-    log(`[M8] Batched QK^T (96x256x256x64): ${t.medianMs.toFixed(3)} ms (${tflops.toFixed(2)} TFLOPS), relL2=${relL2.toExponential(2)}`);
+    log(`[M8] Batched QK^T direct=${tDirect.medianMs.toFixed(3)} ms (${tflopsDirect.toFixed(2)} TF), encodeEinsum=${tEinsum.medianMs.toFixed(3)} ms (${tflopsEinsum.toFixed(2)} TF), relL2=${relL2.toExponential(2)}/${relL2Einsum.toExponential(2)}`);
   }
 
   report.milestones.m8_wgtensor = m8;
@@ -685,13 +697,13 @@ export async function runMilestone9() {
     }
     const relL2 = Math.sqrt(err2 / Math.max(ref2, 1e-12));
     const pass = relL2 < 1e-5;
-    m9.flash_attention = { ms: t.medianMs, tflops, relL2, vramMiB: 32, conventionalScoresMiB: 128, repsPerRun: 2, pass };
+    m9.flash_attention = { ms: t.medianMs, tflops, relL2, validationSampleRows: 6, validationHead: 0, vramMiB: 32, conventionalScoresMiB: 128, repsPerRun: 2, pass };
     addRow({
       milestone: "M9", name: "FlashAttention-2 (Causal, O(N) VRAM)", size: "4×8×1024×64",
       wgMs: t.medianMs, metricStr: `${tflops.toFixed(2)} TFLOPS`, cudaKey: "cuda_flashattn_4x8x1024x64",
-      accuracy: `relL2=${relL2.toExponential(2)} (32 vs 128 MiB)`, pass,
+      accuracy: `sample relL2=${relL2.toExponential(2)} (6 rows h0; 32 vs 128 MiB)`, pass,
     });
-    log(`[M9] FlashAttention-2 (4x8x1024x64 causal): ${t.medianMs.toFixed(3)} ms (${tflops.toFixed(2)} TFLOPS), relL2=${relL2.toExponential(2)}`);
+    log(`[M9] FlashAttention-2 (4x8x1024x64 causal): ${t.medianMs.toFixed(3)} ms (${tflops.toFixed(2)} TFLOPS), sample relL2=${relL2.toExponential(2)} (6 rows, head 0)`);
   }
 
   report.milestones.m9_wgdnn = m9;
@@ -745,14 +757,14 @@ export async function runFlashAttentionLongContext() {
     }
     const relL2 = Math.sqrt(err2 / Math.max(ref2, 1e-12));
     const pass = relL2 < 1e-5;
-    out[`fa2_${S}`] = { seq: S, ms: t.medianMs, tflops, relL2, vramMiB, conventionalScoresMiB: scoreMiB, pass };
+    out[`fa2_${S}`] = { seq: S, ms: t.medianMs, tflops, relL2, validationSampleRows: checkRows.length, validationHead: 0, vramMiB, conventionalScoresMiB: scoreMiB, pass };
     addRow({
       milestone: "M9+", name: `FlashAttention-2 Long Context (${S} tok)`, size: `4×8×${S}×64`,
       wgMs: t.medianMs, metricStr: `${tflops.toFixed(2)} TFLOPS`,
       cudaKey: null, refLabel: `Std Attn: ${(scoreMiB / 1024).toFixed(0)} GiB OOM!`, pctOverride: `${vramMiB} MiB O(N)`,
-      accuracy: `relL2=${relL2.toExponential(2)}`, pass,
+      accuracy: `sample relL2=${relL2.toExponential(2)} (4 rows h0)`, pass,
     });
-    log(`[M9+] FlashAttention-2 S=${S}: ${t.medianMs.toFixed(2)} ms (${tflops.toFixed(2)} TFLOPS), VRAM=${vramMiB} MiB vs ${scoreMiB} MiB std scores, relL2=${relL2.toExponential(2)}`);
+    log(`[M9+] FlashAttention-2 S=${S}: ${t.medianMs.toFixed(2)} ms (${tflops.toFixed(2)} TFLOPS), VRAM=${vramMiB} MiB vs ${scoreMiB} MiB std scores, sample relL2=${relL2.toExponential(2)} (4 rows, head 0)`);
   }
   report.milestones.m9_flash_attention_long = out;
   return out;

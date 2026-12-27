@@ -1,6 +1,6 @@
 # `wgnum` API & Shader Reference
 
-Complete lookup reference for the **Browser/Bun JS/TS SDK (`sdk/`)**, **Native Rust `wgpu` crate (`rust/`)**, and all **78 pure-WGSL shaders (`shaders/`)** spanning all 10 CUDA-equivalent pillars.
+Complete lookup reference for the **Browser/Bun JS/TS SDK (`sdk/`)**, **Native Rust `wgpu` crate (`rust/`)**, and all **82 pure-WGSL shaders (`shaders/`)** spanning all 10 CUDA-equivalent pillars.
 
 ---
 
@@ -9,14 +9,15 @@ Complete lookup reference for the **Browser/Bun JS/TS SDK (`sdk/`)**, **Native R
 | JS/TS (`@suzuenhasa/wgnum`) | Rust (`wgnum`) | Purpose |
 |---|---|---|
 | `f64ToDf64(x)` | `f64_to_df64(x: f64) -> [f32; 2]` | Splits IEEE-754 `f64` into exact `(hi, lo)` pair (~48-bit mantissa) |
-| `packDf64Array(f64Arr)` | *(use `f64_to_df64`)* | Packs `Float64Array` → interleaved `Float32Array` `[hi0, lo0, ...]` |
-| `unpackDf64Array(df64Arr)` | `hi as f64 + lo as f64` | Unpacks interleaved `df64` `Float32Array` → `Float64Array` |
+| `packDf64Array(f64Arr)` | `pack_df64_array(src: &[f64]) -> Vec<f32>` | Packs `f64` array → interleaved `f32` `[hi0, lo0, ...]` |
+| `unpackDf64Array(df64Arr)` | `unpack_df64_array(src: &[f32]) -> Vec<f64>` | Unpacks interleaved `df64` `f32` → `f64` array |
 | `buildDf64FftTwiddles(n)` | `build_df64_fft_twiddles(n) -> Vec<f32>` | Precomputes exact FP64-split `N/2` twiddles `[cos_hi, cos_lo, sin_hi, sin_lo]` for `fft_1d_df64` |
-| `buildSobol32DirectionTable(dims)` | — | Generates Joe & Kuo (2010) 32-bit Sobol direction numbers for up to `64D` QMC (`wgRAND`) |
-| `parseEinsumPlan(expr, sA, sB)` | — | Compiles binary Einstein summation strings (e.g. `"bhqd,bhkd->bhqk"`) into validated TTGT permute + batched SGEMM plans (`wgTENSOR`); rejects undeclared output modes, diagonals, and unilateral reductions |
+| `buildSobol32DirectionTable(dims)` | `build_sobol32_direction_table(dims) -> Vec<u32>` | Generates exact Joe–Kuo 6 32-bit Sobol direction numbers (bit-exact with cuRAND & SciPy) up to `64D` (`wgRAND`) |
+| `parseEinsumPlan(expr, sA, sB)` | `parse_einsum_plan(expr, &sA, &sB) -> Result<EinsumPlan, String>` | Compiles binary Einstein summation strings (e.g. `"bhqd,bhkd->bhqk"`) into validated TTGT plans with `canTransA`/`canTransB` detection (`wgTENSOR`); rejects undeclared output modes, diagonals, and unilateral reductions |
 | `csrToSell32(rows, rp, ci, v)` | `csr_to_sell32(rows, &rp, &ci, &v)` | Converts CSR → warp-coalesced `SELL-32` (`C = 32`) |
 | `analyzeLevelSets(rows, rp, ci)` | `analyze_level_sets(rows, &rp, &ci)` | Computes topological DAG waves for deadlock-free GPU `SpSV` and `IC(0)` |
-| `listAllShaders()` / `SHADER_MANIFEST` | `core`, `blas`, `solver`, `sparse`, `fft`, `rand`, `tensor`, `dnn`, `graph`, `spatial`, `demos` | Canonical registry of all 78 `.wgsl` shader files & entry points |
+| — | `core::strip_enable_subgroups(src) -> String` | Strips `enable subgroups;` for native `wgpu` / `naga` (upstream `gfx-rs/wgpu#5555`) |
+| `listAllShaders()` / `SHADER_MANIFEST` | `core`, `blas`, `solver`, `sparse`, `fft`, `rand`, `tensor`, `dnn`, `graph`, `spatial`, `demos` | Canonical registry of all 82 `.wgsl` shader files & entry points |
 
 ---
 
@@ -25,7 +26,7 @@ Complete lookup reference for the **Browser/Bun JS/TS SDK (`sdk/`)**, **Native R
 ### Device Setup & Runtime Creation
 - **`requestOptimalDevice({ powerPreference = "high-performance" })`**
   Requests a `GPUAdapter` & `GPUDevice` with maximum adapter limits and enables optional features (`timestamp-query`, `shader-f16`, `subgroups`, `float32-filterable`) when available.
-- **`createWgNum(device, { shaderBaseUrl, loadShaderText, useFma })`**
+- **`createWgNum(device, { shaderBaseUrl, loadShaderText, useFma, adapter, adapterInfo, subgroupSize })`**
   Creates a pipeline-cached `wgnum` runtime.
   - `wg.getSource(relPath)` / `wg.getModule(group, name)` / `wg.getPipeline(group, name, entryPoint)`
   - **`wg.detectDf64Capabilities()`**: Runs `core/df64_canary.wgsl` once per device (cached) and returns `{ hasFusedFma, hasGuardedTwoSum, dekkerFallbackSafe, source }`. Automatically selects Dekker splitting on unfused-FMA backends (e.g. SwiftShader) whenever `useFma` is omitted.
@@ -36,19 +37,19 @@ Every encoder writes its uniform buffer(s), encodes compute passes onto your `GP
 | Namespace | Methods | Key Parameters & Notes |
 |---|---|---|
 | **`wg.core`** | `encodeStreamCopy`, `encodeScanLocal`, `encodeScanAddOffsets`, `encodeExclusiveScan`, `encodeInclusiveScan`, `encodeReducePass1`, `encodeRadixHist`, `encodeRadixScatter`, `encodeRadixSortKV`, `encodeRadixSortF32KV`, `encodeRadixSortI32KV`, `encodeCompactF32`, `encodeCompactIndices`, `encodeUniqueU32`, `encodeReduceByKey`, `encodeGatherF32`, `encodeScatterF32` | Full `wgThrust` parity: arbitrary-`n` exclusive & inclusive prefix scan, `df64` reductions (`sum`/`min`/`max`/`prod`/`sumSq`), `u32`/`f32`/`i32` KV radix sort, stream compaction, `unique`, `reduce_by_key`, `gather`, `scatter` |
-| **`wg.blas`** | `encodeSgemm`, `encodeSgemmNT`, `encodeDf64Gemm`, `encodeGemv` (`N`/`T`), `encodeGer`, `encodeSymv`, `encodeTrmv`, `encodeTrsv`, `encodeTrsm` (all 8 modes!), `encodeSymm`, `encodeTrmm`, `encodeCgemm`, `encodeAxpy`, `encodeScal`, `encodeSwap`, `encodeRot`, `encodeDotDf64Pass1`, `encodeNrm2Pass1`, `encodeAsumPass1`, `encodeIamaxPass1`, `encodeIaminPass1`, `encodeSyrkLower`, `encodeTrsmRltDiag` | Complete Level-1, Level-2, Level-3, and Complex FP32 (`CGEMM`) coverage; 100% baseline `16 KiB` safe (with automatic `32`-col panel routing on `16 KiB` devices) and auto-Dekker `df64` fallback |
+| **`wg.blas`** | `encodeSgemm`, `encodeSgemmNT`, `encodeDf64Gemm`, `encodeGemv` (`N`/`T`), `encodeGer`, `encodeSymv`, `encodeTrmv`, `encodeTrsv`, `encodeTrsm` (all 8 modes!), `encodeSymm`, `encodeTrmm`, `encodeCgemm`, `encodeAxpy`, `encodeScal`, `encodeSwap`, `encodeRot`, `encodeDotDf64Pass1`, `encodeNrm2Pass1`, `encodeAsumPass1`, `encodeIamaxPass1`, `encodeIaminPass1`, `encodeSyrkLower`, `encodeTrsmRltDiag`, `encodeQ4Linear`, `encodeQ4Embed`, `encodeQ4GateUpSwiGLU`, `encodeQ4RmsNormGateUpSwiGLU` | Complete Level-1, Level-2, Level-3, Complex FP32 (`CGEMM`), and Group-32 W4A32 quantized linear/embed/SwiGLU with auto Warp-32 / generic subgroup dispatch; 100% baseline `16 KiB` safe and auto-Dekker `df64` fallback |
 | **`wg.solver`** | `encodePolar3x3Batched`, `encodePotrfBatched16`, `encodeSyevjBatched16`, `encodeGesvdjBatched16`, `encodeSyevj32`, `encodeGesvdj32`, `encodeLdlt32`, `encodeLdltSolve32`, `encodeRefineResidualDf64`, `encodeBlockedPotrf`, `encodeBlockedGetrf`, `encodeBlockedGeqrf`, `solveCholesky`, `solveLu`, `encodeSvdRectThin`, `solveSyevTopK`, `solveSvdLowRank`, plus all low-level panel & subspace encoders | Full dense, batched, symmetric indefinite (`LDLᵀ` Bunch–Kaufman `1×1`/`2×2`), thin rectangular SVD, and turnkey factor-and-solve APIs with optional `df64` iterative refinement; automatic `16 KiB` device fallback |
 | **`wg.sparse`** | `encodeSpmvCsr`, `encodeSpmvSell`, `encodeSpmvBsr3x3`, `encodeSpmmCsr`, `encodeSddmmCsr`, `spgemmCsr`, `encodeCooToCsrPtr`, `encodeGtsvBatched64` (optional `info`), `encodeCsrColorStep`, `encodeSpsvLevelStep`, `encodeSpsmLevelStep`, `encodeIc0LevelStep`, `encodeIlu0LevelStep`, `encodeTransposeLToU`, `solvePcgJacobi`, `solvePcgIc0`, `solveBiCGSTAB` | Complete sparse BLAS (`SpMV`/`SpMM`/`SDDMM`/`SpGEMM`/`SpSV`/`SpSM`), `IC(0)` & non-symmetric `ILU(0)`, zero-pivot-checked `gtsv2`, and turnkey SPD (`Jacobi-PCG`, `IC(0)-PCG`) + non-symmetric (`BiCGSTAB`) iterative solvers with fresh-SpMV true residual verification |
 | **`wg.fft`** | `encodeFft1dC2C`, `encodeFft1d64Multi`, `encodeFft1dFourStep`, `encodeFft1dArbitrary` (Bluestein!), `encodeFft1dR2C`, `encodeFft1dC2R`, `encodeTranspose2d`, `encodeFft2dC2C`, `encodeFft2dR2C`, `encodeFft2dC2R`, `encodeFft3dC2C`, `encodeFft1dDf64`, `createPlan` | Power-of-two (`64..4M`), arbitrary-length Bluestein Chirp-Z (any `n ≥ 2`), 1D/2D `R2C`/`C2R`, 2D & 3D C2C, reusable cuFFT-style plans, and 14-digit `df64` 1D FFT — all with 24-bit Cody–Waite trig |
 | **`wg.rand`** | `encodePhiloxU32`, `encodePhiloxUniform`, `encodePhiloxUniformDf64`, `encodePhiloxNormal`, `encodePhiloxLogNormal`, `encodePhiloxPoisson`, `encodePhiloxExp`, `encodePhiloxGamma`, `encodePhiloxBernoulli`, `encodePhiloxBinomial`, `encodePhiloxCategorical`, `encodeSobol32` | Bit-exact `Philox4x32-10` continuous + discrete samplers + 64D Joe–Kuo Owen-scrambled `Sobol32` QMC |
 | **`wg.tensor`** | `encodePermute`, `encodePermute2D`, `encodeElementwise`, `encodeReduceContig`, `encodeReduceStrided`, `encodeBatchedSgemm`, `encodeEinsum` | General N-D tensor ops + 1-call turnkey TTGT `encodeEinsum` supporting arbitrary binary Einstein summations (with automatic temp buffer management and `alpha`/`beta`) |
-| **`wg.dnn`** | `encodeConv2d`, `encodeIm2Col`, `encodeCol2Im`, `encodeConvBiasAct`, `encodeDepthwiseConv2d3x3`, `encodeSoftmax`, `encodeSoftmaxBackward`, `encodeLayerNorm`, `encodeLayerNormBackward`, `encodeRmsNorm`, `encodeRmsNormBackward`, `encodeBatchNorm2d`, `encodeBatchNorm2dBackward`, `encodePool2d`, `encodePool2dBackward`, `encodeActivation`, `encodeSwiGLU`, `encodeSwiGLUBackward`, `encodeDropout`, `encodeFlashAttention`, `encodeFlashAttentionBackward` | Complete forward AND training backward suite: turnkey `encodeConv2d`, LayerNorm/RMSNorm/BatchNorm2D/Pool2D/SwiGLU backward, stateless Philox `Dropout`, and O(N)-VRAM race-free FlashAttention-2 forward + backward (`dQ, dK, dV`, `D ∈ {32, 64, 128}`, GQA/MQA, causal `0/1/2`) |
+| **`wg.dnn`** | `encodeConv2d`, `encodeIm2Col`, `encodeCol2Im`, `encodeConvBiasAct`, `encodeDepthwiseConv2d3x3`, `encodeSoftmax`, `encodeSoftmaxBackward`, `encodeLayerNorm`, `encodeLayerNormBackward`, `encodeRmsNorm`, `encodeRmsNormBackward`, `encodeBatchNorm2d`, `encodeBatchNorm2dBackward`, `encodePool2d`, `encodePool2dBackward`, `encodeActivation`, `encodeSwiGLU`, `encodeSwiGLUBackward`, `encodeDropout`, `encodeFlashAttention`, `encodeFlashAttentionBackward`, `encodeRopeKv`, `encodeQkNormRopeKv`, `encodeHeadMerge`, `encodeApplyRepPenalty`, `encodeLogitArgmax` | Complete forward, LLM decode, AND training backward suite: turnkey `encodeConv2d`, LayerNorm/RMSNorm/BatchNorm2D/Pool2D/SwiGLU backward, stateless Philox `Dropout`, NeoX RoPE + KV-cache scatter + race-free distinct repetition penalty + GPU argmax, and O(N)-VRAM race-free FlashAttention-2 forward, Warp-32 subgroup FlashDecoding, & backward (`dQ, dK, dV`, `D ∈ {32, 64, 128}`, GQA/MQA, causal `0/1/2`) |
 | **`wg.graph`** | `runBfs`, `runSssp`, `runPageRank`, `runConnectedComponents`, `encodeCsrTranspose`, `encodeLpaStep`, `encodeKcoreStep`, `encodeKatzStep`, plus all low-level step encoders | Turnkey graph orchestrators (including zero-sync GPU dangling-sink PageRank), GPU CSR transpose, community detection (`LPA`), parallel `k`-Core, Katz centrality, exact triangles & Jaccard |
 | **`wg.spatial`** | `buildLbvh`, `queryRadiusLists`, `encodeLbvhKnn8`, `encodeLbvhKnn32`, `encodeKnnNd`, `encodePointInPolygon`, `encodePointInMultiPolygon`, `encodeHaversineKm`, `encodeWgs84VincentyKm`, plus low-level LBVH encoders | 1-call Karras LBVH builder, exact `k=1..32` 3D k-NN, CSR fixed-radius neighbor lists, exact `D=1..128` high-D k-NN, multi-polygon-with-holes PIP, spherical Haversine & true ellipsoidal WGS-84 Vincenty geodesic distance |
 
 ---
 
-## 3. Complete 78-Shader Catalog (`shaders/`)
+## 3. Complete 82-Shader Catalog (`shaders/`)
 
 Every shader below is validated on both Dawn/Tint and Rust `naga`, with zero cross-workgroup spin-waits.
 
@@ -62,7 +63,7 @@ Every shader below is validated on both Dawn/Tint and Rust `naga`, with zero cro
 | `core/radix_sort_u32.wgsl` | `radix_hist`, `radix_scatter` | Deadlock-free 4-bit LSD `(u32, u32)` KV sort |
 | `core/thrust_ops.wgsl` | `reduce_f32_pass1`, `scan_inclusive_fix`, `radix_f32_encode`, `radix_f32_decode`, `radix_i32_flip`, `compact_scatter_f32`, `compact_scatter_u32`, `gather_f32`, `scatter_f32`, `unique_mark_u32`, `reduce_by_key_seg` | Complete `wgThrust` reductions (`df64`), float/int radix sort codecs, stream compaction, unique, reduce-by-key, gather/scatter |
 
-### `wgBLAS` (`shaders/blas/` — 9 files)
+### `wgBLAS` (`shaders/blas/` — 11 files)
 | Shader | Entry Points | Notes |
 |---|---|---|
 | `blas/level1_vec.wgsl` | `axpy_main`, `dot_df64_pass1` | Coalesced `vec4` AXPY & auto-Dekker `df64`-accumulated partial DOT |
@@ -74,6 +75,8 @@ Every shader below is validated on both Dawn/Tint and Rust `naga`, with zero cro
 | `blas/df64_gemm.wgsl` | `main` | `64×64` tiled `DF64-GEMM` (FMA & Dekker modes) |
 | `blas/ssyrk_lower.wgsl` | `main` | Symmetric rank-$k$ lower-triangle update |
 | `blas/strsm_rlt_diag.wgsl` | `main` | Blocked right lower-triangular diagonal panel solve (`nb <= 64`) |
+| `blas/q4_linear.wgsl` | `q4_gemv`, `q4_gate_up_swiglu`, `q4_gemm`, `q4_embed` | Portable Group-32 W4A32 quantized GEMV/GEMM, fused Gate+Up+SwiGLU, and scalar-`u32` token embedding gather |
+| `blas/q4_linear_subgroups.wgsl` | `q4_gemv_sg`, `q4_gate_up_swiglu_sg`, `q4_gemv_w32_sg`, `q4_gemv_w32_r8_sg`, `q4_gate_up_swiglu_w32_sg`, `q4_rmsnorm_gate_up_swiglu_w32_sg` | Optional `enable subgroups;` W4A32 kernels with WGSL-spec-portable subgroup reductions & Warp-32 SMEM super-tiles |
 
 ### `wgSOLVER` (`shaders/solver/` — 15 files)
 | Shader | Entry Points | Notes |
@@ -135,16 +138,18 @@ Every shader below is validated on both Dawn/Tint and Rust `naga`, with zero cro
 | `tensor/tensor_reduce.wgsl` | `reduce_contig`, `reduce_strided_nd` | Arbitrary-axis reduction with `df64` Knuth TwoSum (consistent `dst` & `dst_df64` for `beta != 0`) |
 | `tensor/batched_sgemm.wgsl` | `main` | `64×64×16` SMEM strided batched SGEMM (`transA`/`transB`, arbitrary shapes) |
 
-### `wgDNN` (`shaders/dnn/` — 7 files)
+### `wgDNN` (`shaders/dnn/` — 9 files)
 | Shader | Entry Points | Notes |
 |---|---|---|
 | `dnn/conv2d_im2col.wgsl` | `im2col_nchw`, `col2im_nchw`, `conv_bias_act_nchw`, `depthwise_conv2d_3x3` | Full NCHW Conv2D fwd/bwd + SMEM halo Depthwise `3×3` |
-| `dnn/norm_softmax.wgsl` | `softmax_rows`, `softmax_backward`, `layernorm_rows`, `batchnorm2d_infer`, `batchnorm2d_infer_split` | Online safe Softmax/Bwd, 2-pass centered LayerNorm & RMSNorm, BatchNorm2D inference (packed & split) |
+| `dnn/norm_softmax.wgsl` | `softmax_rows`, `softmax_backward`, `layernorm_rows`, `batchnorm2d_infer`, `batchnorm2d_infer_split` | Online safe Softmax/Bwd, 2-pass centered LayerNorm (with/without bias) & RMSNorm, BatchNorm2D inference (packed & split) |
 | `dnn/softmax_v4.wgsl` | `main` | Vectorized `vec4` online safe Softmax fast path (`cols % 4 == 0 && cols <= 1024`) |
 | `dnn/pool2d.wgsl` | `main` | MaxPool2D (+ argmax) & AvgPool2D |
 | `dnn/activation.wgsl` | `main` | ReLU, LeakyReLU, GELU, SiLU, Sigmoid, Tanh (fwd/bwd) & SwiGLU (fwd) |
-| `dnn/flash_attention.wgsl` | `main`, `fa2_d32`, `fa2_d64`, `fa2_d128`, `fa2_d32_lse`, `fa2_d64_lse`, `fa2_d128_lse` | FlashAttention-2–style FP32 forward attention (`D ∈ {32, 64, 128}`, MHA/GQA/MQA, full / upper-left / lower-right causal, optional LSE, 8 KB SMEM) |
+| `dnn/flash_attention.wgsl` | `main`, `fa2_d32`, `fa2_d64`, `fa2_d128`, `fa2_d32_lse`, `fa2_d64_lse`, `fa2_d128_lse`, `fa2_d32_decode`, `fa2_d64_decode`, `fa2_d128_decode` | FlashAttention-2–style FP32 forward & single-query FlashDecoding (`D ∈ {32, 64, 128}`, MHA/GQA/MQA, full / upper-left / lower-right causal, optional LSE, 8 KB SMEM) |
+| `dnn/flash_attention_subgroups.wgsl` | `fa2_d128_decode_w32_sg` | Optional `enable subgroups;` zero-barrier Warp-32 coalesced `D=128` FlashDecoding |
 | `dnn/dnn_training.wgsl` | `layernorm_backward_dx`, `layernorm_backward_dgb`, `swiglu_backward`, `pool2d_backward`, `batchnorm2d_backward_dgb`, `batchnorm2d_backward_dx`, `dropout_fwd_bwd`, `fa2_bwd_dq`, `fa2_bwd_dkv` | Complete backward & training suite + race-free O(N)-VRAM FlashAttention-2 backward (`D ∈ {32, 64, 128}`, GQA, causal `0/1/2`, `9.3 KB` SMEM) |
+| `dnn/rope_kv.wgsl` | `rope_kv_scatter`, `head_merge`, `apply_rep_penalty`, `apply_rep_penalty_distinct`, `logit_argmax_reduce`, `qk_norm_rope_kv` | NeoX split-half 1D RoPE, fused QK-RMSNorm+RoPE+KV scatter, head merge, atomic-bitset distinct repetition penalty, and 256-bucket GPU argmax |
 
 ### `wgGRAPH` & `wgSPATIAL` (`shaders/graph/`, `shaders/spatial/` — 5 files)
 | Shader | Entry Points | Notes |

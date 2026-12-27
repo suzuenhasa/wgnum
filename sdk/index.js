@@ -146,26 +146,30 @@ export function analyzeLevelSets(rows, lowerRowPtr, lowerColIdx) {
  * primitive polynomials over GF(2) up to 64 dimensions (cuRAND `CURAND_RNG_QUASI_SOBOL32` parity).
  */
 export function buildSobol32DirectionTable(dims = 64) {
+  // Joe-Kuo 6, dimensions 2..64. Check all 2,048 words against
+  // curandGetDirectionVectors32(CURAND_DIRECTION_VECTORS_32_JOEKUO6).
   const JK = [
-    [1,0,[1]], [2,1,[1,3]], [3,1,[1,3,1]], [3,2,[1,1,1]], [4,1,[1,1,3,3]], [4,4,[1,3,5,13]],
-    [5,2,[1,1,5,5,17]], [5,4,[1,1,5,5,5]], [5,7,[1,1,7,11,19]], [5,11,[1,1,5,1,1]],
-    [5,13,[1,1,1,3,11]], [5,14,[1,3,5,5,31]], [6,1,[1,3,3,9,7,49]], [6,13,[1,1,1,15,21,21]],
-    [6,16,[1,3,1,13,27,49]], [6,19,[1,1,1,15,7,5]], [6,22,[1,3,1,15,13,25]], [6,25,[1,1,5,5,19,61]],
+    [1,0,[1]], [2,1,[1,3]], [3,1,[1,3,1]],
+    [3,2,[1,1,1]], [4,1,[1,1,3,3]], [4,4,[1,3,5,13]],
+    [5,2,[1,1,5,5,17]], [5,4,[1,1,5,5,5]], [5,7,[1,1,7,11,19]],
+    [5,11,[1,1,5,1,1]], [5,13,[1,1,1,3,11]], [5,14,[1,3,5,5,31]],
+    [6,1,[1,3,3,9,7,49]], [6,13,[1,1,1,15,21,21]], [6,16,[1,3,1,13,27,49]],
+    [6,19,[1,1,1,15,7,5]], [6,22,[1,3,1,15,13,25]], [6,25,[1,1,5,5,19,61]],
     [7,1,[1,3,7,11,23,15,103]], [7,4,[1,3,7,13,13,15,69]], [7,7,[1,1,3,13,7,35,63]],
-    [7,8,[1,3,5,9,1,25,53]], [7,14,[1,3,1,13,9,35,107]], [7,19,[1,3,5,15,17,19,21]],
-    [7,21,[1,1,7,11,13,29,3]], [7,28,[1,3,7,7,21,61,55]], [7,31,[1,1,1,9,23,37,97]],
-    [7,32,[1,3,3,5,19,33,3]], [7,37,[1,1,3,13,11,7,37]], [7,41,[1,1,7,13,25,5,83]],
-    [7,42,[1,3,5,11,7,11,103]], [7,50,[1,1,1,3,13,39,27]], [7,55,[1,3,1,15,17,63,13]],
-    [7,56,[1,1,5,5,1,27,33]], [7,59,[1,3,3,3,25,17,115]], [7,62,[1,1,3,15,29,15,41]],
-    [8,14,[1,3,1,7,3,23,79,105]], [8,21,[1,3,7,9,31,29,17,135]], [8,22,[1,1,5,13,11,3,29,115]],
-    [8,38,[1,3,1,7,13,1,89,119]], [8,47,[1,1,3,7,31,15,45,23]], [8,49,[1,3,3,11,27,31,73,235]],
-    [8,50,[1,1,7,11,19,29,113,115]], [8,52,[1,3,5,5,21,9,7,147]], [8,56,[1,1,1,15,5,49,59,239]],
-    [8,67,[1,1,1,1,1,33,65,129]], [8,70,[1,3,5,15,27,45,35,135]], [8,84,[1,1,7,13,9,37,83,103]],
-    [8,97,[1,3,1,5,27,61,95,215]], [8,103,[1,1,3,11,15,27,59,185]], [8,115,[1,3,5,9,25,15,7,19]],
-    [8,122,[1,1,5,3,19,35,75,247]], [9,8,[1,3,7,13,23,29,77,119,337]], [9,13,[1,1,1,9,17,45,89,233,153]],
-    [9,16,[1,3,3,7,9,55,103,149,405]], [9,22,[1,1,5,13,15,25,113,217,315]], [9,25,[1,3,5,1,21,59,35,163,477]],
-    [9,44,[1,1,3,15,27,13,57,171,39]], [9,47,[1,3,1,11,13,43,105,69,243]], [9,52,[1,1,7,5,25,35,29,187,311]],
-    [9,55,[1,3,7,3,7,61,119,141,471]], [9,59,[1,1,3,9,29,51,19,251,383]], [9,62,[1,3,5,13,3,11,93,125,31]],
+    [7,8,[1,3,5,9,1,25,53]], [7,14,[1,3,1,13,9,35,107]], [7,19,[1,3,1,5,27,61,31]],
+    [7,21,[1,1,5,11,19,41,61]], [7,28,[1,3,5,3,3,13,69]], [7,31,[1,1,7,13,1,19,1]],
+    [7,32,[1,3,7,5,13,19,59]], [7,37,[1,1,3,9,25,29,41]], [7,41,[1,3,5,13,23,1,55]],
+    [7,42,[1,3,7,3,13,59,17]], [7,50,[1,3,1,3,5,53,69]], [7,55,[1,1,5,5,23,33,13]],
+    [7,56,[1,1,7,7,1,61,123]], [7,59,[1,1,7,9,13,61,49]], [7,62,[1,3,3,5,3,55,33]],
+    [8,14,[1,3,1,15,31,13,49,245]], [8,21,[1,3,5,15,31,59,63,97]], [8,22,[1,3,1,11,11,11,77,249]],
+    [8,38,[1,3,1,11,27,43,71,9]], [8,47,[1,1,7,15,21,11,81,45]], [8,49,[1,3,7,3,25,31,65,79]],
+    [8,50,[1,3,1,1,19,11,3,205]], [8,52,[1,1,5,9,19,21,29,157]], [8,56,[1,3,7,11,1,33,89,185]],
+    [8,67,[1,3,3,3,15,9,79,71]], [8,70,[1,3,7,11,15,39,119,27]], [8,84,[1,1,3,1,11,31,97,225]],
+    [8,97,[1,1,1,3,23,43,57,177]], [8,103,[1,3,7,7,17,17,37,71]], [8,115,[1,3,1,5,27,63,123,213]],
+    [8,122,[1,1,3,5,11,43,53,133]], [9,8,[1,3,5,5,29,17,47,173,479]], [9,13,[1,3,3,11,3,1,109,9,69]],
+    [9,16,[1,1,1,5,17,39,23,5,343]], [9,22,[1,3,1,5,25,15,31,103,499]], [9,25,[1,1,1,11,11,17,63,105,183]],
+    [9,44,[1,1,5,11,9,29,97,231,363]], [9,47,[1,1,5,15,19,45,41,7,383]], [9,52,[1,3,7,7,31,19,83,137,221]],
+    [9,55,[1,1,1,3,23,15,111,223,83]], [9,59,[1,1,5,13,31,15,55,25,161]], [9,62,[1,1,3,13,25,47,39,87,257]],
   ];
   const D = Math.max(1, Math.min(dims, 64));
   const table = new Uint32Array(D * 32);
@@ -263,20 +267,26 @@ export function parseEinsumPlan(expr, shapeA, shapeB) {
   const isIdentity = (perm) => perm.every((p, i) => p === i);
 
   const targetA = [...batchModes, ...freeAModes, ...contractModes];
+  const targetATrans = [...batchModes, ...contractModes, ...freeAModes];
   const targetB = [...batchModes, ...contractModes, ...freeBModes];
+  const targetBTrans = [...batchModes, ...freeBModes, ...contractModes];
   const targetC = [...batchModes, ...freeAModes, ...freeBModes];
 
   const permA = permFor(aModes, targetA);
   const permB = permFor(bModes, targetB);
   const permC = permFor(targetC, oModes);
+  const needsPermA = !isIdentity(permA);
+  const needsPermB = !isIdentity(permB);
+  const canTransA = needsPermA && isIdentity(permFor(aModes, targetATrans));
+  const canTransB = needsPermB && isIdentity(permFor(bModes, targetBTrans));
 
   return {
     expr: cleaned,
     batchModes, freeAModes, freeBModes, contractModes,
     batch: prod(batchModes), M: prod(freeAModes), N: prod(freeBModes), K: prod(contractModes),
     outShape: oModes.map((m) => dimSize.get(m)),
-    permA, needsPermA: !isIdentity(permA), targetAShape: targetA.map((m) => dimSize.get(m)),
-    permB, needsPermB: !isIdentity(permB), targetBShape: targetB.map((m) => dimSize.get(m)),
+    permA, needsPermA, canTransA, targetAShape: targetA.map((m) => dimSize.get(m)),
+    permB, needsPermB, canTransB, targetBShape: targetB.map((m) => dimSize.get(m)),
     permC, permCOut: permC, needsPermC: !isIdentity(permC), targetCShape: targetC.map((m) => dimSize.get(m)),
   };
 }
@@ -308,6 +318,8 @@ function makeCompositeHandle(buffers) {
 }
 
 // ---------------- WebGPU Device Runtime & Pipeline Cache ----------------
+
+const deviceAdapterInfoMap = new WeakMap();
 
 /** Request a WebGPU device with highest adapter limits & optional math features unlocked. */
 export async function requestOptimalDevice(options = {}) {
@@ -345,6 +357,7 @@ export async function requestOptimalDevice(options = {}) {
   } catch {
     device = await adapter.requestDevice({ requiredFeatures });
   }
+  if (adapter?.info) deviceAdapterInfoMap.set(device, adapter.info);
   return { adapter, device, features: requiredFeatures };
 }
 
@@ -355,6 +368,14 @@ export async function requestOptimalDevice(options = {}) {
  * exact Veltkamp Dekker splitting on unfused-FMA backends like SwiftShader).
  */
 export function createWgNum(device, options = {}) {
+  const adapterInfo = options.adapterInfo ?? options.adapter?.info ?? device.adapterInfo ?? deviceAdapterInfoMap.get(device) ?? null;
+  const hasSubgroups = Boolean(device.features?.has?.("subgroups"));
+  const fixedSubgroupSize = typeof options.subgroupSize === "number"
+    ? options.subgroupSize
+    : (adapterInfo && adapterInfo.subgroupMinSize > 0 && adapterInfo.subgroupMinSize === adapterInfo.subgroupMaxSize
+        ? adapterInfo.subgroupMinSize
+        : null);
+  const hasWarp32Subgroups = hasSubgroups && fixedSubgroupSize === 32;
   const explicitBase = options.shaderBaseUrl ? options.shaderBaseUrl.replace(/\/$/, "") : null;
   const pkgShaderBase = new URL("./shaders", import.meta.url).href.replace(/\/$/, "");
   const loadShaderText = options.loadShaderText ?? (async (relPath) => {
@@ -1481,7 +1502,7 @@ export function createWgNum(device, options = {}) {
         const cleanup = [u];
         let bBuf = B;
         if (B === C) {
-          const bytes = Math.max(16, M * ldB * 4);
+          const bytes = ((M - 1) * ldB + N) * 4;
           bBuf = device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
           encoder.copyBufferToBuffer(B, 0, bBuf, 0, bytes);
           cleanup.push(bBuf);
@@ -1563,17 +1584,34 @@ export function createWgNum(device, options = {}) {
 
       /**
        * Asymmetric Group-32 W4A32 Quantized Linear (`Y = X * W^T`, optional residual add).
-       * Automatically selects fused 4-row/WG `q4_gemv` for `M <= 4` decode and 16x32 SMEM-tiled `q4_gemm` for `M > 4` prefill.
+       * Automatically selects Warp-32 SMEM super-tile subgroup GEMV (`q4_gemv_w32_r8_sg` for `N <= 2048`,
+       * `q4_gemv_w32_sg` for `N > 2048`) when fixed 32-wide subgroups are available, generic `q4_gemv_sg`
+       * on other subgroup widths, `q4_gemv` without subgroups (`M <= 4`), and 16x32 SMEM-tiled `q4_gemm` for `M > 4`.
        */
       async encodeQ4Linear(encoder, { M, N, K, X, qweight, scales, Y, addResidual = false, outStride = 0, outColOff = 0, xRowOff = 0 }) {
         if (!Number.isInteger(M) || M <= 0 || !Number.isInteger(N) || N <= 0 || !Number.isInteger(K) || K <= 0 || (K & 31) !== 0) {
           throw new RangeError(`encodeQ4Linear: invalid shape (M=${M}, N=${N}, K=${K}; K must be a positive multiple of 32)`);
         }
         const useGemv = M <= 4;
-        const useSg = useGemv && Boolean(device.features?.has?.("subgroups"));
-        const pipe = useSg
-          ? await getPipeline("blas", "q4_linear_subgroups", "q4_gemv_sg")
-          : await getPipeline("blas", "q4_linear", useGemv ? "q4_gemv" : "q4_gemm");
+        let pipe, gx, gy;
+        if (useGemv && hasWarp32Subgroups) {
+          const useR8 = N <= 2048;
+          pipe = await getPipeline("blas", "q4_linear_subgroups", useR8 ? "q4_gemv_w32_r8_sg" : "q4_gemv_w32_sg");
+          gx = Math.ceil(N / (useR8 ? 8 : 16));
+          gy = M;
+        } else if (useGemv && hasSubgroups) {
+          pipe = await getPipeline("blas", "q4_linear_subgroups", "q4_gemv_sg");
+          gx = Math.ceil(N / 4);
+          gy = M;
+        } else if (useGemv) {
+          pipe = await getPipeline("blas", "q4_linear", "q4_gemv");
+          gx = Math.ceil(N / 4);
+          gy = M;
+        } else {
+          pipe = await getPipeline("blas", "q4_linear", "q4_gemm");
+          gx = Math.ceil(N / 32);
+          gy = Math.ceil(M / 16);
+        }
         const u = makeUniform(new Uint32Array([M, N, K, addResidual ? 1 : 0, outStride, outColOff, xRowOff, 0]));
         const bg = device.createBindGroup({
           layout: pipe.getBindGroupLayout(0),
@@ -1587,8 +1625,7 @@ export function createWgNum(device, options = {}) {
         });
         const pass = encoder.beginComputePass();
         pass.setPipeline(pipe); pass.setBindGroup(0, bg);
-        if (useGemv) pass.dispatchWorkgroups(Math.ceil(N / 4), M, 1);
-        else pass.dispatchWorkgroups(Math.ceil(N / 32), Math.ceil(M / 16), 1);
+        pass.dispatchWorkgroups(gx, gy, 1);
         pass.end();
         return u;
       },
@@ -1617,15 +1654,22 @@ export function createWgNum(device, options = {}) {
         return u;
       },
 
-      /** Fused W4A32 Gate + Up + SwiGLU (`Y = silu(X*W_gate^T) * (X*W_up^T)` for M <= 4 decode, automatically uses subgroups). */
+      /** Fused W4A32 Gate + Up + SwiGLU (`Y = silu(X*W_gate^T) * (X*W_up^T)`, automatically selects Warp-32 / generic subgroups / portable fallback). */
       async encodeQ4GateUpSwiGLU(encoder, { M, N, K, X, gateQweight, gateScales, upQweight, upScales, Y, outStride = 0, outColOff = 0, xRowOff = 0 }) {
         if (!Number.isInteger(M) || M <= 0 || !Number.isInteger(N) || N <= 0 || !Number.isInteger(K) || K <= 0 || (K & 31) !== 0) {
           throw new RangeError(`encodeQ4GateUpSwiGLU: invalid shape (M=${M}, N=${N}, K=${K}; K must be a positive multiple of 32)`);
         }
-        const useSg = Boolean(device.features?.has?.("subgroups"));
-        const pipe = useSg
-          ? await getPipeline("blas", "q4_linear_subgroups", "q4_gate_up_swiglu_sg")
-          : await getPipeline("blas", "q4_linear", "q4_gate_up_swiglu");
+        let pipe, gx;
+        if (hasWarp32Subgroups) {
+          pipe = await getPipeline("blas", "q4_linear_subgroups", "q4_gate_up_swiglu_w32_sg");
+          gx = Math.ceil(N / 8);
+        } else if (hasSubgroups) {
+          pipe = await getPipeline("blas", "q4_linear_subgroups", "q4_gate_up_swiglu_sg");
+          gx = Math.ceil(N / 2);
+        } else {
+          pipe = await getPipeline("blas", "q4_linear", "q4_gate_up_swiglu");
+          gx = Math.ceil(N / 2);
+        }
         const u = makeUniform(new Uint32Array([M, N, K, 0, outStride, outColOff, xRowOff, 0]));
         const bg = device.createBindGroup({
           layout: pipe.getBindGroupLayout(0),
@@ -1641,9 +1685,60 @@ export function createWgNum(device, options = {}) {
         });
         const pass = encoder.beginComputePass();
         pass.setPipeline(pipe); pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(N / 2), M, 1);
+        pass.dispatchWorkgroups(gx, M, 1);
         pass.end();
         return u;
+      },
+
+      /**
+       * Fused RMSNorm + W4A32 Gate + Up + SwiGLU (`Y = silu(RMSNorm(X)*W_gate^T) * (RMSNorm(X)*W_up^T)`).
+       * Uses single-pass `q4_rmsnorm_gate_up_swiglu_w32_sg` on fixed Warp-32 subgroup devices when `K <= 2048`,
+       * and falls back seamlessly to `encodeRmsNorm` + `encodeQ4GateUpSwiGLU` otherwise.
+       */
+      async encodeQ4RmsNormGateUpSwiGLU(encoder, { M, N, K, X, normGamma, gateQweight, gateScales, upQweight, upScales, Y, rmsEps = 1e-6, outStride = 0, outColOff = 0, xRowOff = 0 }) {
+        if (!Number.isInteger(M) || M <= 0 || !Number.isInteger(N) || N <= 0 || !Number.isInteger(K) || K <= 0 || (K & 31) !== 0) {
+          throw new RangeError(`encodeQ4RmsNormGateUpSwiGLU: invalid shape (M=${M}, N=${N}, K=${K}; K must be a positive multiple of 32)`);
+        }
+        if (hasWarp32Subgroups && K <= 2048) {
+          const pipe = await getPipeline("blas", "q4_linear_subgroups", "q4_rmsnorm_gate_up_swiglu_w32_sg");
+          const ab = new ArrayBuffer(32), dv = new DataView(ab);
+          dv.setUint32(0, M, true); dv.setUint32(4, N, true); dv.setUint32(8, K, true);
+          dv.setUint32(12, 0, true); dv.setUint32(16, outStride, true); dv.setUint32(20, outColOff, true);
+          dv.setUint32(24, xRowOff, true); dv.setFloat32(28, rmsEps, true);
+          const u = makeUniform(new Uint8Array(ab));
+          const bg = device.createBindGroup({
+            layout: pipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: u } },
+              { binding: 1, resource: { buffer: X } },
+              { binding: 2, resource: { buffer: gateQweight } },
+              { binding: 3, resource: { buffer: gateScales } },
+              { binding: 4, resource: { buffer: Y } },
+              { binding: 5, resource: { buffer: upQweight } },
+              { binding: 6, resource: { buffer: upScales } },
+              { binding: 7, resource: { buffer: normGamma } },
+            ],
+          });
+          const pass = encoder.beginComputePass();
+          pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+          pass.dispatchWorkgroups(Math.ceil(N / 8), M, 1);
+          pass.end();
+          return u;
+        }
+        const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+        const bytes = M * K * 4;
+        const cleanup = [];
+        let normIn = X;
+        if (xRowOff > 0) {
+          normIn = device.createBuffer({ size: bytes, usage: S });
+          encoder.copyBufferToBuffer(X, xRowOff * K * 4, normIn, 0, bytes);
+          cleanup.push(normIn);
+        }
+        const normed = device.createBuffer({ size: bytes, usage: S });
+        cleanup.push(normed);
+        cleanup.push(await wg.dnn.encodeRmsNorm(encoder, { rows: M, cols: K, input: normIn, gamma: normGamma, output: normed, eps: rmsEps }));
+        cleanup.push(await this.encodeQ4GateUpSwiGLU(encoder, { M, N, K, X: normed, gateQweight, gateScales, upQweight, upScales, Y, outStride, outColOff, xRowOff: 0 }));
+        return makeCompositeHandle(cleanup);
       },
     },
 
@@ -3478,6 +3573,12 @@ export function createWgNum(device, options = {}) {
         if (!isPow2(n) || n < 64 || n > 2048) {
           throw new RangeError(`encodeFft1dC2C: n must be a power of 2 in 64..2048 (got ${n})`);
         }
+        // The 4096 x 1024 four-step case needs 65,536 row transforms.
+        // Pack 16 transforms per workgroup for n === 64, and fold any larger batch across 2D workgroups.
+        const maxWgs = device.limits?.maxComputeWorkgroupsPerDimension ?? 65535;
+        if (n === 64 && batch > maxWgs) {
+          return this.encodeFft1d64Multi(encoder, { batch, input, output, inverse, scale });
+        }
         const log2n = Math.round(Math.log2(n));
         const ep = n === 1024 ? "fft_1d_1024_r4" : "fft_1d_smem";
         const pipe = await getPipeline("fft", "fft_1d_c2c", ep);
@@ -3494,8 +3595,10 @@ export function createWgNum(device, options = {}) {
             { binding: 2, resource: { buffer: output } },
           ],
         });
+        const gx = Math.min(batch, maxWgs);
+        const gy = Math.ceil(batch / gx);
         const pass = encoder.beginComputePass();
-        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(batch);
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(gx, gy, 1);
         pass.end();
         return u;
       },
@@ -3515,8 +3618,12 @@ export function createWgNum(device, options = {}) {
             { binding: 2, resource: { buffer: output } },
           ],
         });
+        const maxWgs = device.limits?.maxComputeWorkgroupsPerDimension ?? 65535;
+        const totalWgs = Math.ceil(batch / 16);
+        const gx = Math.min(totalWgs, maxWgs);
+        const gy = Math.ceil(totalWgs / gx);
         const pass = encoder.beginComputePass();
-        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(Math.ceil(batch / 16));
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(gx, gy, 1);
         pass.end();
         return u;
       },
@@ -3666,8 +3773,13 @@ export function createWgNum(device, options = {}) {
         const u3 = await this.encodeTranspose2d(encoder, { H: n2, W: n1, batch, input: output, output: scBuf, twiddleDir: dir });
         const u4 = await this.encodeFft1dC2C(encoder, { n: n2, batch: batch * n1, input: scBuf, output, inverse, scale: effScale });
         const u5 = await this.encodeTranspose2d(encoder, { H: n1, W: n2, batch, input: output, output: scBuf });
-        encoder.copyBufferToBuffer(scBuf, 0, output, 0, batch * n * 8);
         const handles = [u1, u2, u3, u4, u5];
+        const canDirectCopy = typeof output?.usage !== "number" || (output.usage & GPUBufferUsage.COPY_DST) !== 0;
+        if (canDirectCopy) {
+          encoder.copyBufferToBuffer(scBuf, 0, output, 0, batch * n * 8);
+        } else {
+          handles.push(await wg.core.encodeStreamCopy(encoder, { countVec4: (batch * n) >>> 1, src: scBuf, dst: output }));
+        }
         if (ownScratch) handles.push(scBuf);
         return makeCompositeHandle(handles);
       },
@@ -4175,7 +4287,8 @@ export function createWgNum(device, options = {}) {
         const cleanup = [];
 
         let bufA = A;
-        if (plan.needsPermA) {
+        const useTransA = plan.canTransA;
+        if (plan.needsPermA && !useTransA) {
           const nA = shapeA.reduce((a, b) => a * b, 1);
           bufA = device.createBuffer({ size: Math.max(16, nA * 4), usage: S });
           cleanup.push(bufA);
@@ -4183,7 +4296,8 @@ export function createWgNum(device, options = {}) {
         }
 
         let bufB = B;
-        if (plan.needsPermB) {
+        const useTransB = plan.canTransB;
+        if (plan.needsPermB && !useTransB) {
           const nB = shapeB.reduce((a, b) => a * b, 1);
           bufB = device.createBuffer({ size: Math.max(16, nB * 4), usage: S });
           cleanup.push(bufB);
@@ -4193,13 +4307,13 @@ export function createWgNum(device, options = {}) {
         const nC = plan.batch * plan.M * plan.N;
         if (!plan.needsPermC) {
           cleanup.push(await encodeBatchedSgemmInternal(encoder, {
-            batch: plan.batch, M: plan.M, N: plan.N, K: plan.K, A: bufA, B: bufB, C, alpha, beta,
+            batch: plan.batch, M: plan.M, N: plan.N, K: plan.K, A: bufA, B: bufB, C, transA: useTransA, transB: useTransB, alpha, beta,
           }));
         } else {
           const tmpC = device.createBuffer({ size: Math.max(16, nC * 4), usage: S });
           cleanup.push(tmpC);
           cleanup.push(await encodeBatchedSgemmInternal(encoder, {
-            batch: plan.batch, M: plan.M, N: plan.N, K: plan.K, A: bufA, B: bufB, C: tmpC, alpha, beta: 0.0,
+            batch: plan.batch, M: plan.M, N: plan.N, K: plan.K, A: bufA, B: bufB, C: tmpC, transA: useTransA, transB: useTransB, alpha, beta: 0.0,
           }));
           if (beta === 0.0) {
             cleanup.push(await this.encodePermute(encoder, { srcShape: plan.targetCShape, perm: plan.permC, src: tmpC, dst: C }));
@@ -4370,7 +4484,7 @@ export function createWgNum(device, options = {}) {
       async encodeLayerNorm(encoder, { rows, cols, input, gamma, beta, output, eps = 1e-5, rmsOnly = false }) {
         const pipe = await getPipeline("dnn", "norm_softmax", "layernorm_rows");
         const ab = new ArrayBuffer(32), dv = new DataView(ab);
-        dv.setUint32(0, rows, true); dv.setUint32(4, cols, true); dv.setUint32(8, rmsOnly ? 1 : 0, true);
+        dv.setUint32(0, rows, true); dv.setUint32(4, cols, true); dv.setUint32(8, rmsOnly ? 1 : (beta ? 0 : 2), true);
         dv.setFloat32(16, eps, true);
         const u = makeUniform(new Uint8Array(ab));
         const bg = device.createBindGroup({
@@ -4564,12 +4678,14 @@ export function createWgNum(device, options = {}) {
         if (lse) assertMinBufSize("encodeFlashAttention", "lse", lse, batchHeads * seqQ * 4);
 
         const useDecode = (seqQ === 1 && !lse && seqK > 0);
-        const ep = lse
-          ? (headDim === 32 ? "fa2_d32_lse" : headDim === 128 ? "fa2_d128_lse" : "fa2_d64_lse")
-          : useDecode
-            ? (headDim === 32 ? "fa2_d32_decode" : headDim === 128 ? "fa2_d128_decode" : "fa2_d64_decode")
-            : (headDim === 32 ? "fa2_d32" : headDim === 128 ? "fa2_d128" : "main");
-        const pipe = await getPipeline("dnn", "flash_attention", ep);
+        const useDecodeW32Sg = useDecode && headDim === 128 && hasWarp32Subgroups;
+        const pipe = useDecodeW32Sg
+          ? await getPipeline("dnn", "flash_attention_subgroups", "fa2_d128_decode_w32_sg")
+          : await getPipeline("dnn", "flash_attention", lse
+              ? (headDim === 32 ? "fa2_d32_lse" : headDim === 128 ? "fa2_d128_lse" : "fa2_d64_lse")
+              : useDecode
+                ? (headDim === 32 ? "fa2_d32_decode" : headDim === 128 ? "fa2_d128_decode" : "fa2_d64_decode")
+                : (headDim === 32 ? "fa2_d32" : headDim === 128 ? "fa2_d128" : "main"));
         const ab = new ArrayBuffer(32), dv = new DataView(ab);
         dv.setUint32(0, batchHeads, true); dv.setUint32(4, seqQ, true); dv.setUint32(8, seqK, true);
         dv.setUint32(12, causalMode, true); dv.setFloat32(16, scale, true); dv.setUint32(20, effGqa, true);
@@ -4835,6 +4951,10 @@ export function createWgNum(device, options = {}) {
 
       /** NeoX split-half 1D RoPE + Q transpose `[T,Hq,D]->[Hq,T,D]` + KV-cache scatter `[T,Hkv,D]->[Hkv,maxSeq,D]`. */
       async encodeRopeKv(encoder, { seqLen, posOffset = 0, maxSeq, numQHeads, numKvHeads, headDim, ropeTheta = 1000000.0, qIn, kIn, vIn, qOut, kCache, vCache }) {
+        if (!Number.isSafeInteger(posOffset) || posOffset < 0 || !Number.isSafeInteger(seqLen) || seqLen < 1 ||
+            !Number.isSafeInteger(maxSeq) || maxSeq > 0xffffffff || posOffset + seqLen > maxSeq) {
+          throw new RangeError("encodeRopeKv: require 0 <= posOffset and posOffset + seqLen <= maxSeq");
+        }
         const pipe = await getPipeline("dnn", "rope_kv", "rope_kv_scatter");
         const ab = new ArrayBuffer(32), dv = new DataView(ab);
         dv.setUint32(0, seqLen, true); dv.setUint32(4, posOffset, true); dv.setUint32(8, maxSeq, true);
@@ -4877,10 +4997,15 @@ export function createWgNum(device, options = {}) {
         return u;
       },
 
-      /** In-place GPU repetition penalty over a list of seen token IDs. */
+      /** Apply the repetition penalty once per distinct token ID, even with duplicate history entries. */
       async encodeApplyRepPenalty(encoder, { nSeen, vocabSize, penalty = 1.1, seenIds, logits }) {
         if (nSeen <= 0 || penalty === 1.0) return makeCompositeHandle([]);
-        const pipe = await getPipeline("dnn", "rope_kv", "apply_rep_penalty");
+        const pipe = await getPipeline("dnn", "rope_kv", "apply_rep_penalty_distinct");
+        // Fresh WebGPU buffers are zero-initialized. Keep this scratch private to one dispatch.
+        const claimed = device.createBuffer({
+          size: Math.max(1, Math.ceil(vocabSize / 32)) * 4,
+          usage: GPUBufferUsage.STORAGE,
+        });
         const ab = new ArrayBuffer(32), dv = new DataView(ab);
         dv.setUint32(0, nSeen, true); dv.setUint32(12, vocabSize, true); dv.setFloat32(24, penalty, true);
         const u = makeUniform(new Uint8Array(ab));
@@ -4890,11 +5015,12 @@ export function createWgNum(device, options = {}) {
             { binding: 0, resource: { buffer: u } },
             { binding: 1, resource: { buffer: seenIds } },
             { binding: 4, resource: { buffer: logits } },
+            { binding: 9, resource: { buffer: claimed } },
           ],
         });
         const pass = encoder.beginComputePass();
         pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(Math.ceil(nSeen / 256)); pass.end();
-        return u;
+        return makeCompositeHandle([u, claimed]);
       },
 
       /** Interleaved GPU Logit Reduction (exact global argmax + top candidates in `numBuckets * 8` bytes!). */
@@ -4920,6 +5046,10 @@ export function createWgNum(device, options = {}) {
       async encodeQkNormRopeKv(encoder, { seqLen, posOffset = 0, maxSeq, numQHeads, numKvHeads, headDim, ropeTheta = 1000000.0, rmsEps = 1e-6, qIn, kIn, vIn, qGamma, kGamma, qOut, kCache, vCache }) {
         if (headDim > 128 || (headDim & 1) !== 0) {
           throw new RangeError(`encodeQkNormRopeKv: headDim must be an even integer <= 128 (got ${headDim})`);
+        }
+        if (!Number.isSafeInteger(posOffset) || posOffset < 0 || !Number.isSafeInteger(seqLen) || seqLen < 1 ||
+            !Number.isSafeInteger(maxSeq) || maxSeq > 0xffffffff || posOffset + seqLen > maxSeq) {
+          throw new RangeError("encodeQkNormRopeKv: require 0 <= posOffset and posOffset + seqLen <= maxSeq");
         }
         const pipe = await getPipeline("dnn", "rope_kv", "qk_norm_rope_kv");
         const ab = new ArrayBuffer(32), dv = new DataView(ab);

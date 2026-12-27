@@ -188,6 +188,16 @@ describe("@suzuenhasa/wgnum SDK integrity & math helpers", () => {
     await wgHw.spatial.encodeLbvhKnn8(hw.device.createCommandEncoder(), { nPts: 1024, nQueries: 1024, nodes: {}, queries: {}, knnIdx: {}, knnD2: {} });
   });
 
+  test("Sobol32 matches all 64 Joe-Kuo 6 dimensions from cuRAND", async () => {
+    const table = buildSobol32DirectionTable(64);
+    const le = new DataView(new ArrayBuffer(64 * 32 * 4));
+    table.forEach((word, i) => le.setUint32(4 * i, word, true));
+    expect(table[24 * 32 + 2]).toBe(0x20000000);
+    const digest = await crypto.subtle.digest("SHA-256", le.buffer);
+    expect(Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, "0")).join(""))
+      .toBe("e7859e3870546b11d8387d204847023bd369691e746411bf304c8dd58411698d");
+  });
+
   test("buildSobol32DirectionTable generates exact low-discrepancy 8D QMC sequence (>10x tighter than PRNG)", () => {
     const dims = 8;
     const tbl = buildSobol32DirectionTable(dims);
@@ -495,6 +505,127 @@ describe("@suzuenhasa/wgnum SDK integrity & math helpers", () => {
         totalChecked++;
       }
     }
-    expect(totalChecked).toBeGreaterThanOrEqual(145);
+    expect(totalChecked).toBeGreaterThanOrEqual(146);
+  });
+
+  test("regression & subgroup dispatch: Warp-32/generic routing, FFT 2D grid, TRSM copy, LayerNorm modes, KV guards & einsum transB", async () => {
+    globalThis.GPUBufferUsage ??= { UNIFORM: 64, COPY_DST: 8, STORAGE: 128, COPY_SRC: 4, MAP_READ: 1 };
+    globalThis.GPUMapMode ??= { READ: 1 };
+
+    function makeMock(featuresList = [], adapterInfo = null, maxWgs = 65535) {
+      const writtenUniforms = [];
+      const dispatchedPipes = [];
+      const dispatchedGrids = [];
+      const copies = [];
+      const device = {
+        features: new Set(featuresList),
+        adapterInfo,
+        limits: { maxComputeWorkgroupsPerDimension: maxWgs, maxComputeWorkgroupStorageSize: 32768 },
+        createShaderModule: ({ label }) => ({ label }),
+        createComputePipeline: ({ label, compute }) => ({ label, entryPoint: compute.entryPoint, getBindGroupLayout: () => ({}) }),
+        createBuffer: ({ size }) => ({ size, destroy: () => {} }),
+        createBindGroup: () => ({}),
+        createCommandEncoder: () => ({
+          clearBuffer() {},
+          beginComputePass: () => ({
+            setPipeline(p) { dispatchedPipes.push(p.label); },
+            setBindGroup() {},
+            dispatchWorkgroups(x, y = 1, z = 1) { dispatchedGrids.push([x, y, z]); },
+            end() {},
+          }),
+          copyBufferToBuffer(_src, srcOff, _dst, dstOff, size) { copies.push({ srcOff, dstOff, size }); },
+          finish: () => ({}),
+        }),
+        queue: {
+          writeBuffer: (_buf, _off, data) => {
+            writtenUniforms.push(new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice());
+          },
+          submit: () => {},
+        },
+      };
+      return { device, writtenUniforms, dispatchedPipes, dispatchedGrids, copies };
+    }
+
+    const loadShaderText = async (p) => readFileSync(resolve(SHADERS_ROOT, p), "utf8");
+    const mk = (size = 1024 * 1024) => ({ size, destroy() {} });
+
+    // 1. Fixed Warp-32 subgroups (NVIDIA / Apple Silicon) -> auto-dispatches all specialized _w32_sg kernels!
+    const w32 = makeMock(["subgroups"], { subgroupMinSize: 32, subgroupMaxSize: 32 });
+    const wgW32 = createWgNum(w32.device, { loadShaderText, useFma: true });
+    const enc32 = w32.device.createCommandEncoder();
+
+    await wgW32.blas.encodeQ4Linear(enc32, { M: 1, N: 1024, K: 1024, X: mk(), qweight: mk(), scales: mk(), Y: mk() });
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:blas/q4_linear_subgroups:q4_gemv_w32_r8_sg");
+    expect(w32.dispatchedGrids.at(-1)).toEqual([128, 1, 1]);
+
+    await wgW32.blas.encodeQ4Linear(enc32, { M: 1, N: 4096, K: 1024, X: mk(), qweight: mk(), scales: mk(), Y: mk() });
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:blas/q4_linear_subgroups:q4_gemv_w32_sg");
+    expect(w32.dispatchedGrids.at(-1)).toEqual([256, 1, 1]);
+
+    await wgW32.blas.encodeQ4GateUpSwiGLU(enc32, { M: 2, N: 512, K: 1024, X: mk(), gateQweight: mk(), gateScales: mk(), upQweight: mk(), upScales: mk(), Y: mk() });
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:blas/q4_linear_subgroups:q4_gate_up_swiglu_w32_sg");
+    expect(w32.dispatchedGrids.at(-1)).toEqual([64, 2, 1]);
+
+    await wgW32.blas.encodeQ4RmsNormGateUpSwiGLU(enc32, { M: 1, N: 512, K: 1024, X: mk(), normGamma: mk(), gateQweight: mk(), gateScales: mk(), upQweight: mk(), upScales: mk(), Y: mk() });
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:blas/q4_linear_subgroups:q4_rmsnorm_gate_up_swiglu_w32_sg");
+
+    // K > 2048 automatically falls back to encodeRmsNorm + encodeQ4GateUpSwiGLU
+    w32.dispatchedPipes.length = 0;
+    (await wgW32.blas.encodeQ4RmsNormGateUpSwiGLU(enc32, { M: 1, N: 64, K: 4096, X: mk(), normGamma: mk(), gateQweight: mk(), gateScales: mk(), upQweight: mk(), upScales: mk(), Y: mk() })).destroy();
+    expect(w32.dispatchedPipes).toEqual(["wgnum:dnn/norm_softmax:layernorm_rows", "wgnum:blas/q4_linear_subgroups:q4_gate_up_swiglu_w32_sg"]);
+
+    await wgW32.dnn.encodeFlashAttention(enc32, { batchHeads: 16, numKvHeads: 8, seqQ: 1, seqK: 32, kvStride: 64, headDim: 128, causal: true, causalAlign: "lower-right", Q: mk(), K: mk(), V: mk(), O: mk() });
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:dnn/flash_attention_subgroups:fa2_d128_decode_w32_sg");
+
+    // 2. Variable / non-32 subgroups (Intel / AMD RDNA) -> routes to generic subgroup kernels, NOT _w32_sg!
+    const sgVar = makeMock(["subgroups"], { subgroupMinSize: 16, subgroupMaxSize: 32 });
+    const wgSg = createWgNum(sgVar.device, { loadShaderText, useFma: true });
+    const encSg = sgVar.device.createCommandEncoder();
+    await wgSg.blas.encodeQ4Linear(encSg, { M: 1, N: 512, K: 256, X: mk(), qweight: mk(), scales: mk(), Y: mk() });
+    expect(sgVar.dispatchedPipes.at(-1)).toBe("wgnum:blas/q4_linear_subgroups:q4_gemv_sg");
+    await wgSg.blas.encodeQ4GateUpSwiGLU(encSg, { M: 1, N: 512, K: 256, X: mk(), gateQweight: mk(), gateScales: mk(), upQweight: mk(), upScales: mk(), Y: mk() });
+    expect(sgVar.dispatchedPipes.at(-1)).toBe("wgnum:blas/q4_linear_subgroups:q4_gate_up_swiglu_sg");
+    await wgSg.dnn.encodeFlashAttention(encSg, { batchHeads: 8, seqQ: 1, seqK: 32, headDim: 128, Q: mk(), K: mk(), V: mk(), O: mk() });
+    expect(sgVar.dispatchedPipes.at(-1)).toBe("wgnum:dnn/flash_attention:fa2_d128_decode");
+
+    // 3. Large-batch FFT dispatch respects maxComputeWorkgroupsPerDimension (both n=64 multi and general 2D grid)
+    w32.dispatchedPipes.length = 0; w32.dispatchedGrids.length = 0;
+    await wgW32.fft.encodeFft1dC2C(enc32, { n: 64, batch: 65536, input: mk(), output: mk() });
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:fft/fft_1d_c2c:fft_1d_64_multi");
+    expect(w32.dispatchedGrids.at(-1)).toEqual([4096, 1, 1]);
+
+    await wgW32.fft.encodeFft1dC2C(enc32, { n: 128, batch: 70000, input: mk(), output: mk() });
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:fft/fft_1d_c2c:fft_1d_smem");
+    expect(w32.dispatchedGrids.at(-1)).toEqual([65535, 2, 1]);
+
+    // 4. LayerNorm modes: 0=with beta, 1=RMSNorm, 2=LayerNorm without beta
+    await wgW32.dnn.encodeLayerNorm(enc32, { rows: 1, cols: 4, input: mk(), gamma: mk(), beta: mk(), output: mk() });
+    expect(new DataView(w32.writtenUniforms.at(-1).buffer).getUint32(8, true)).toBe(0);
+    await wgW32.dnn.encodeLayerNorm(enc32, { rows: 1, cols: 4, input: mk(), gamma: mk(), output: mk() });
+    expect(new DataView(w32.writtenUniforms.at(-1).buffer).getUint32(8, true)).toBe(2);
+    await wgW32.dnn.encodeRmsNorm(enc32, { rows: 1, cols: 4, input: mk(), gamma: mk(), output: mk() });
+    expect(new DataView(w32.writtenUniforms.at(-1).buffer).getUint32(8, true)).toBe(1);
+
+    // 5. Tightly-sized in-place TRSM copies exact 8 bytes (not 16)
+    const rhs8 = mk(8);
+    w32.copies.length = 0;
+    (await wgW32.blas.encodeTrsm(enc32, { M: 2, N: 1, A: mk(16), B: rhs8 })).destroy();
+    expect(w32.copies.at(-1)?.size).toBe(8);
+
+    // 6. Repetition penalty dispatches race-free apply_rep_penalty_distinct
+    (await wgW32.dnn.encodeApplyRepPenalty(enc32, { nSeen: 8, vocabSize: 64, penalty: 2, seenIds: mk(), logits: mk() })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:dnn/rope_kv:apply_rep_penalty_distinct");
+
+    // 7. KV-cache boundary guards reject out-of-range appends
+    await expect(wgW32.dnn.encodeRopeKv(enc32, { seqLen: 1, posOffset: 2, maxSeq: 2, numQHeads: 2, numKvHeads: 2, headDim: 32, qIn: mk(), kIn: mk(), vIn: mk(), qOut: mk(), kCache: mk(), vCache: mk() })).rejects.toThrow(RangeError);
+    await expect(wgW32.dnn.encodeQkNormRopeKv(enc32, { seqLen: 1, posOffset: 2, maxSeq: 2, numQHeads: 2, numKvHeads: 2, headDim: 32, qIn: mk(), kIn: mk(), vIn: mk(), qGamma: mk(), kGamma: mk(), qOut: mk(), kCache: mk(), vCache: mk() })).rejects.toThrow(RangeError);
+
+    // 8. encodeEinsum("bhqd,bhkd->bhqk") uses zero-copy transB=true fast path (zero tensor_permute dispatches!)
+    w32.dispatchedPipes.length = 0;
+    const hEin = await wgW32.tensor.encodeEinsum(enc32, { expr: "bhqd,bhkd->bhqk", shapeA: [2, 3, 16, 8], shapeB: [2, 3, 16, 8], A: mk(), B: mk(), C: mk() });
+    expect(hEin.plan.canTransB).toBe(true);
+    expect(w32.dispatchedPipes).toEqual(["wgnum:tensor/batched_sgemm:main"]);
+    expect(new DataView(w32.writtenUniforms.at(-1).buffer).getUint32(28, true)).toBe(2); // transB flag bit 1!
+    hEin.destroy();
   });
 });

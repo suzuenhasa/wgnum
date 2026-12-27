@@ -84,7 +84,7 @@ export const SHADER_MANIFEST = {
     flash_attention:  { path: "dnn/flash_attention.wgsl",   entryPoints: ["main", "fa2_d32", "fa2_d64", "fa2_d128", "fa2_d32_lse", "fa2_d64_lse", "fa2_d128_lse", "fa2_d32_decode", "fa2_d64_decode", "fa2_d128_decode"] },
     flash_attention_subgroups: { path: "dnn/flash_attention_subgroups.wgsl", entryPoints: ["fa2_d128_decode_w32_sg"], optionalFeature: "subgroups" },
     dnn_training:     { path: "dnn/dnn_training.wgsl",      entryPoints: ["layernorm_backward_dx", "layernorm_backward_dgb", "swiglu_backward", "pool2d_backward", "batchnorm2d_backward_dgb", "batchnorm2d_backward_dx", "dropout_fwd_bwd", "fa2_bwd_dq", "fa2_bwd_dkv"] },
-    rope_kv:          { path: "dnn/rope_kv.wgsl",           entryPoints: ["rope_kv_scatter", "head_merge", "apply_rep_penalty", "logit_argmax_reduce", "qk_norm_rope_kv"] },
+    rope_kv:          { path: "dnn/rope_kv.wgsl",           entryPoints: ["rope_kv_scatter", "head_merge", "apply_rep_penalty", "apply_rep_penalty_distinct", "logit_argmax_reduce", "qk_norm_rope_kv"] },
   },
   graph: {
     graph_traverse:   { path: "graph/graph_traverse.wgsl",  entryPoints: ["bfs_level_step", "sssp_relax_step", "pagerank_pull_step", "pagerank_sell32_step", "cc_hook", "cc_compress", "triangle_jaccard_csr"] },

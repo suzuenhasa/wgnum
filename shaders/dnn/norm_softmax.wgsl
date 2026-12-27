@@ -13,7 +13,7 @@
 struct NormParams {
   rows: u32,
   cols: u32,
-  mode: u32,   // Softmax: 0=probs, 1=log_probs | Norm: 0=LayerNorm, 1=RMSNorm
+  mode: u32,   // Softmax: 0=probs, 1=log_probs | Norm: 0=LayerNorm, 1=RMSNorm, 2=LayerNorm without bias
   C: u32,      // channel count for BatchNorm2D
   eps: f32,
   HW: u32,     // H * W for BatchNorm2D
@@ -244,7 +244,7 @@ fn layernorm_rows(
   for (var c = tid; c < np.cols; c = c + 256u) {
     let norm = (x_in[base + c] - mean) * inv_std;
     let g = aux0[c];
-    let b = select(aux1[c], 0.0, is_rms);
+    let b = select(aux1[c], 0.0, np.mode != 0u);
     y_out[base + c] = fma(norm, g, b);
   }
 }

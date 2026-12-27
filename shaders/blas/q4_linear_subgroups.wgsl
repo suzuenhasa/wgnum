@@ -34,6 +34,7 @@ struct Q4Params {
 @group(0) @binding(7) var<storage, read> norm_gamma: array<vec4<f32>>;
 
 var<workgroup> sm_sg: array<vec4<f32>, 16>;  // 256 B (generic subgroup fallback / rmsnorm reduce)
+var<workgroup> sg_ctr: atomic<u32>;          // WGSL-spec-portable subgroup slot / warp ID counter
 var<workgroup> sm_X: array<vec4<f32>, 512>;  // 8 KB (full 2048-float X tile -> 1 barrier!)
 
 // Standard contiguous dot_word8 (for un-swizzled X)
@@ -64,8 +65,7 @@ fn dot_word8_eo(w: u32, xe: vec4<f32>, xo: vec4<f32>) -> f32 {
 fn q4_gemv_sg(
   @builtin(workgroup_id) wgid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(subgroup_invocation_id) sg_id: u32,
-  @builtin(subgroup_size) sg_size: u32
+  @builtin(subgroup_invocation_id) sg_id: u32
 ) {
   let tid = lid.x;
   let r0 = wgid.x * 4u;
@@ -116,12 +116,14 @@ fn q4_gemv_sg(
   }
 
   let s = subgroupAdd(acc);
-  let sg_idx = tid / sg_size;
-  let num_sg = (64u + sg_size - 1u) / sg_size;
-  if (sg_id == 0u && sg_idx < 16u) { sm_sg[sg_idx] = s; }
+  if (sg_id == 0u) {
+    let slot = atomicAdd(&sg_ctr, 1u);
+    if (slot < 16u) { sm_sg[slot] = s; }
+  }
   workgroupBarrier();
 
   if (tid == 0u) {
+    let num_sg = min(atomicLoad(&sg_ctr), 16u);
     var res = vec4<f32>(0.0);
     for (var i: u32 = 0u; i < num_sg; i = i + 1u) { res = res + sm_sg[i]; }
     let stride = select(qp.out_stride, qp.N, qp.out_stride == 0u);
@@ -141,8 +143,7 @@ fn q4_gemv_sg(
 fn q4_gate_up_swiglu_sg(
   @builtin(workgroup_id) wgid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
-  @builtin(subgroup_invocation_id) sg_id: u32,
-  @builtin(subgroup_size) sg_size: u32
+  @builtin(subgroup_invocation_id) sg_id: u32
 ) {
   let tid = lid.x;
   let r0 = wgid.x * 2u;
@@ -184,12 +185,14 @@ fn q4_gate_up_swiglu_sg(
   }
 
   let s = subgroupAdd(acc);
-  let sg_idx = tid / sg_size;
-  let num_sg = (64u + sg_size - 1u) / sg_size;
-  if (sg_id == 0u && sg_idx < 16u) { sm_sg[sg_idx] = s; }
+  if (sg_id == 0u) {
+    let slot = atomicAdd(&sg_ctr, 1u);
+    if (slot < 16u) { sm_sg[slot] = s; }
+  }
   workgroupBarrier();
 
   if (tid == 0u) {
+    let num_sg = min(atomicLoad(&sg_ctr), 16u);
     var res = vec4<f32>(0.0);
     for (var i: u32 = 0u; i < num_sg; i = i + 1u) { res = res + sm_sg[i]; }
     let stride = select(qp.out_stride, qp.N, qp.out_stride == 0u);
@@ -220,14 +223,16 @@ fn load_smx_eo(tid: u32, x_row_base: u32, base_v4: u32, k_vec4: u32) {
 @compute @workgroup_size(128, 1, 1)
 fn q4_gemv_w32_sg(
   @builtin(workgroup_id) wgid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(subgroup_invocation_id) lane: u32
 ) {
   let tid = lid.x;
-  let warp = tid >> 5u;
-  let lane = tid & 31u;
-  let r0 = wgid.x * 16u + warp * 4u;
   let m = wgid.y;
   if (m >= qp.M) { return; }
+  var raw_warp: u32 = 0u;
+  if (lane == 0u) { raw_warp = atomicAdd(&sg_ctr, 1u); }
+  let warp = subgroupBroadcastFirst(raw_warp);
+  let r0 = wgid.x * 16u + warp * 4u;
 
   let k_vec4 = qp.K >> 2u;
   let k_words = qp.K >> 3u;
@@ -308,14 +313,16 @@ fn q4_gemv_w32_sg(
 @compute @workgroup_size(128, 1, 1)
 fn q4_gemv_w32_r8_sg(
   @builtin(workgroup_id) wgid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(subgroup_invocation_id) lane: u32
 ) {
   let tid = lid.x;
-  let warp = tid >> 5u;
-  let lane = tid & 31u;
-  let r0 = wgid.x * 8u + warp * 2u;
   let m = wgid.y;
   if (m >= qp.M) { return; }
+  var raw_warp: u32 = 0u;
+  if (lane == 0u) { raw_warp = atomicAdd(&sg_ctr, 1u); }
+  let warp = subgroupBroadcastFirst(raw_warp);
+  let r0 = wgid.x * 8u + warp * 2u;
 
   let k_vec4 = qp.K >> 2u;
   let k_words = qp.K >> 3u;
@@ -379,14 +386,16 @@ fn q4_gemv_w32_r8_sg(
 @compute @workgroup_size(128, 1, 1)
 fn q4_gate_up_swiglu_w32_sg(
   @builtin(workgroup_id) wgid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(subgroup_invocation_id) lane: u32
 ) {
   let tid = lid.x;
-  let warp = tid >> 5u;
-  let lane = tid & 31u;
-  let r0 = wgid.x * 8u + warp * 2u;
   let m = wgid.y;
   if (m >= qp.M) { return; }
+  var raw_warp: u32 = 0u;
+  if (lane == 0u) { raw_warp = atomicAdd(&sg_ctr, 1u); }
+  let warp = subgroupBroadcastFirst(raw_warp);
+  let r0 = wgid.x * 8u + warp * 2u;
 
   let k_vec4 = qp.K >> 2u;
   let k_words = qp.K >> 3u;
@@ -456,14 +465,16 @@ fn q4_gate_up_swiglu_w32_sg(
 @compute @workgroup_size(128, 1, 1)
 fn q4_rmsnorm_gate_up_swiglu_w32_sg(
   @builtin(workgroup_id) wgid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(subgroup_invocation_id) lane: u32
 ) {
   let tid = lid.x;
-  let warp = tid >> 5u;
-  let lane = tid & 31u;
-  let r0 = wgid.x * 8u + warp * 2u;
   let m = wgid.y;
   if (m >= qp.M) { return; }
+  var raw_warp: u32 = 0u;
+  if (lane == 0u) { raw_warp = atomicAdd(&sg_ctr, 1u); }
+  let warp = subgroupBroadcastFirst(raw_warp);
+  let r0 = wgid.x * 8u + warp * 2u;
 
   let k_vec4 = qp.K >> 2u;
   let k_words = qp.K >> 3u;
@@ -484,7 +495,7 @@ fn q4_rmsnorm_gate_up_swiglu_w32_sg(
     if (l1 + 1u < k_vec4) { b1_x = X[x_row_base + l1 + 1u]; ss = ss + dot(b1_x, b1_x); }
   }
   let w_ss = subgroupAdd(ss);
-  if (lane == 0u) { sm_sg[warp] = vec4<f32>(w_ss, 0.0, 0.0, 0.0); }
+  if (lane == 0u && warp < 4u) { sm_sg[warp] = vec4<f32>(w_ss, 0.0, 0.0, 0.0); }
   workgroupBarrier();
   let tot_ss = (sm_sg[0u].x + sm_sg[1u].x) + (sm_sg[2u].x + sm_sg[3u].x);
   let inv_rms = inverseSqrt(tot_ss / f32(qp.K) + eps);

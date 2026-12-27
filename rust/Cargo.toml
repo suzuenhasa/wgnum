@@ -13,4 +13,4 @@ include = ["Cargo.toml", "Cargo.lock", "src/**/*.rs", "shaders/**/*.wgsl"]
 [dependencies]
 
 [dev-dependencies]
-naga = { version = "24", features = ["wgsl-in"] }
+naga = { version = "31", features = ["wgsl-in"] }
