@@ -518,6 +518,23 @@ export function createWgNum(device, options = {}) {
     return caps.hasFusedFma;
   }
 
+  // For shaders that linearize workgroup_id.xy, balance rows so the last
+  // row adds at most (rows - 1) idle workgroups to the whole dispatch.
+  function dispatchLinear(pass, groups) {
+    const limit = device.limits?.maxComputeWorkgroupsPerDimension ?? 65535;
+    const rows = Math.max(1, Math.ceil(groups / limit));
+    pass.dispatchWorkgroups(Math.ceil(groups / rows), rows, 1);
+  }
+
+  async function encodeFftCopy(encoder, src, dst, bytes, handles) {
+    if ((src.usage & GPUBufferUsage.COPY_SRC) && (dst.usage & GPUBufferUsage.COPY_DST)) {
+      encoder.copyBufferToBuffer(src, 0, dst, 0, bytes);
+    } else {
+      // Both FFTs always produce a whole number of vec4<f32> values.
+      handles.push(await coreApi.encodeStreamCopy(encoder, { countVec4: bytes / 16, src, dst }));
+    }
+  }
+
   // Forward reference helpers shared between namespaces
   async function encodeBatchedSgemmInternal(encoder, { batch, M, N, K, A, B, C, strideA = M * K, strideB = K * N, strideC = M * N, transA = false, transB = false, alpha = 1.0, beta = 0.0 }) {
     const pipe = await getPipeline("tensor", "batched_sgemm", "main");
@@ -1728,15 +1745,9 @@ export function createWgNum(device, options = {}) {
         const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
         const bytes = M * K * 4;
         const cleanup = [];
-        let normIn = X;
-        if (xRowOff > 0) {
-          normIn = device.createBuffer({ size: bytes, usage: S });
-          encoder.copyBufferToBuffer(X, xRowOff * K * 4, normIn, 0, bytes);
-          cleanup.push(normIn);
-        }
         const normed = device.createBuffer({ size: bytes, usage: S });
         cleanup.push(normed);
-        cleanup.push(await wg.dnn.encodeRmsNorm(encoder, { rows: M, cols: K, input: normIn, gamma: normGamma, output: normed, eps: rmsEps }));
+        cleanup.push(await wg.dnn.encodeRmsNorm(encoder, { rows: M, cols: K, input: X, xRowOff, gamma: normGamma, output: normed, eps: rmsEps }));
         cleanup.push(await this.encodeQ4GateUpSwiGLU(encoder, { M, N, K, X: normed, gateQweight, gateScales, upQweight, upScales, Y, outStride, outColOff, xRowOff: 0 }));
         return makeCompositeHandle(cleanup);
       },
@@ -3595,10 +3606,8 @@ export function createWgNum(device, options = {}) {
             { binding: 2, resource: { buffer: output } },
           ],
         });
-        const gx = Math.min(batch, maxWgs);
-        const gy = Math.ceil(batch / gx);
         const pass = encoder.beginComputePass();
-        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(gx, gy, 1);
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, batch);
         pass.end();
         return u;
       },
@@ -3618,12 +3627,8 @@ export function createWgNum(device, options = {}) {
             { binding: 2, resource: { buffer: output } },
           ],
         });
-        const maxWgs = device.limits?.maxComputeWorkgroupsPerDimension ?? 65535;
-        const totalWgs = Math.ceil(batch / 16);
-        const gx = Math.min(totalWgs, maxWgs);
-        const gy = Math.ceil(totalWgs / gx);
         const pass = encoder.beginComputePass();
-        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(gx, gy, 1);
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(batch / 16));
         pass.end();
         return u;
       },
@@ -3768,17 +3773,25 @@ export function createWgNum(device, options = {}) {
         const dir = inverse ? 1.0 : -1.0;
         const effScale = scale ?? (inverse ? 1.0 / n : 1.0);
 
-        const u1 = await this.encodeTranspose2d(encoder, { H: n1, W: n2, batch, input, output: scBuf });
-        const u2 = await this.encodeFft1dC2C(encoder, { n: n1, batch: batch * n2, input: scBuf, output, inverse, scale: 1.0 });
-        const u3 = await this.encodeTranspose2d(encoder, { H: n2, W: n1, batch, input: output, output: scBuf, twiddleDir: dir });
-        const u4 = await this.encodeFft1dC2C(encoder, { n: n2, batch: batch * n1, input: scBuf, output, inverse, scale: effScale });
-        const u5 = await this.encodeTranspose2d(encoder, { H: n1, W: n2, batch, input: output, output: scBuf });
-        const handles = [u1, u2, u3, u4, u5];
-        const canDirectCopy = typeof output?.usage !== "number" || (output.usage & GPUBufferUsage.COPY_DST) !== 0;
-        if (canDirectCopy) {
-          encoder.copyBufferToBuffer(scBuf, 0, output, 0, batch * n * 8);
+        const handles = [];
+        if (input !== output) {
+          // Out-of-place: start in `output` so the 5th pass lands directly in `output` with zero copy pass!
+          handles.push(
+            await this.encodeTranspose2d(encoder, { H: n1, W: n2, batch, input, output }),
+            await this.encodeFft1dC2C(encoder, { n: n1, batch: batch * n2, input: output, output: scBuf, inverse, scale: 1.0 }),
+            await this.encodeTranspose2d(encoder, { H: n2, W: n1, batch, input: scBuf, output, twiddleDir: dir }),
+            await this.encodeFft1dC2C(encoder, { n: n2, batch: batch * n1, input: output, output: scBuf, inverse, scale: effScale }),
+            await this.encodeTranspose2d(encoder, { H: n1, W: n2, batch, input: scBuf, output }),
+          );
         } else {
-          handles.push(await wg.core.encodeStreamCopy(encoder, { countVec4: (batch * n) >>> 1, src: scBuf, dst: output }));
+          handles.push(
+            await this.encodeTranspose2d(encoder, { H: n1, W: n2, batch, input, output: scBuf }),
+            await this.encodeFft1dC2C(encoder, { n: n1, batch: batch * n2, input: scBuf, output, inverse, scale: 1.0 }),
+            await this.encodeTranspose2d(encoder, { H: n2, W: n1, batch, input: output, output: scBuf, twiddleDir: dir }),
+            await this.encodeFft1dC2C(encoder, { n: n2, batch: batch * n1, input: scBuf, output, inverse, scale: effScale }),
+            await this.encodeTranspose2d(encoder, { H: n1, W: n2, batch, input: output, output: scBuf }),
+          );
+          await encodeFftCopy(encoder, scBuf, output, batch * n * 8, handles);
         }
         if (ownScratch) handles.push(scBuf);
         return makeCompositeHandle(handles);
@@ -3924,12 +3937,24 @@ export function createWgNum(device, options = {}) {
           throw new RangeError("encodeFft3dC2C: scratch must be distinct from input and output");
         }
         const sD = scale ?? (inverse ? 1.0 / D : 1.0);
-        const u2d = await this.encodeFft2dC2C(encoder, { H, W, batch: batch * D, input, scratch: scBuf, output, inverse });
-        const uT1 = await this.encodeTranspose2d(encoder, { H: D, W: H * W, batch, input: output, output: scBuf });
-        const u1d = await this.encodeFft1dC2C(encoder, { n: D, batch: batch * H * W, input: scBuf, output, inverse, scale: sD });
-        const uT2 = await this.encodeTranspose2d(encoder, { H: H * W, W: D, batch, input: output, output: scBuf });
-        encoder.copyBufferToBuffer(scBuf, 0, output, 0, totalBytes);
-        const handles = [u2d, uT1, u1d, uT2];
+        const handles = [];
+        if (input !== output) {
+          // Out-of-place: write 2D FFT into `scBuf` (using `output` as scratch) so final transpose lands in `output` with zero copy pass!
+          handles.push(
+            await this.encodeFft2dC2C(encoder, { H, W, batch: batch * D, input, scratch: output, output: scBuf, inverse }),
+            await this.encodeTranspose2d(encoder, { H: D, W: H * W, batch, input: scBuf, output }),
+            await this.encodeFft1dC2C(encoder, { n: D, batch: batch * H * W, input: output, output: scBuf, inverse, scale: sD }),
+            await this.encodeTranspose2d(encoder, { H: H * W, W: D, batch, input: scBuf, output }),
+          );
+        } else {
+          handles.push(
+            await this.encodeFft2dC2C(encoder, { H, W, batch: batch * D, input, scratch: scBuf, output, inverse }),
+            await this.encodeTranspose2d(encoder, { H: D, W: H * W, batch, input: output, output: scBuf }),
+            await this.encodeFft1dC2C(encoder, { n: D, batch: batch * H * W, input: scBuf, output, inverse, scale: sD }),
+            await this.encodeTranspose2d(encoder, { H: H * W, W: D, batch, input: output, output: scBuf }),
+          );
+          await encodeFftCopy(encoder, scBuf, output, totalBytes, handles);
+        }
         if (ownScratch) handles.push(scBuf);
         return makeCompositeHandle(handles);
       },
@@ -4145,7 +4170,7 @@ export function createWgNum(device, options = {}) {
 
         const pipe = await getPipeline("tensor", "permute_nd", "main");
         const ab = new ArrayBuffer(80), dv = new DataView(ab);
-        dv.setUint32(0, total, true); dv.setUint32(4, rank, true); dv.setFloat32(8, alpha, true); dv.setUint32(12, 0, true);
+        dv.setUint32(0, total, true); dv.setUint32(4, rank, true); dv.setFloat32(8, alpha, true); dv.setFloat32(12, opts.beta ?? 0, true);
         for (let i = 0; i < 8; i++) {
           dv.setUint32(16 + i * 4, i < rank ? outShape[i] : 1, true);
           dv.setUint32(48 + i * 4, i < rank ? inStrideForOut[i] : 0, true);
@@ -4161,7 +4186,7 @@ export function createWgNum(device, options = {}) {
         });
         const pass = encoder.beginComputePass();
         pass.setPipeline(pipe); pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(total / 256));
+        dispatchLinear(pass, Math.ceil(total / 256));
         pass.end();
         return u;
       },
@@ -4212,7 +4237,7 @@ export function createWgNum(device, options = {}) {
         });
         const pass = encoder.beginComputePass();
         pass.setPipeline(pipe); pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(total / 256));
+        dispatchLinear(pass, Math.ceil(total / 256));
         pass.end();
         return u;
       },
@@ -4315,18 +4340,11 @@ export function createWgNum(device, options = {}) {
           cleanup.push(await encodeBatchedSgemmInternal(encoder, {
             batch: plan.batch, M: plan.M, N: plan.N, K: plan.K, A: bufA, B: bufB, C: tmpC, transA: useTransA, transB: useTransB, alpha, beta: 0.0,
           }));
-          if (beta === 0.0) {
-            cleanup.push(await this.encodePermute(encoder, { srcShape: plan.targetCShape, perm: plan.permC, src: tmpC, dst: C }));
-          } else {
-            const permOut = device.createBuffer({ size: Math.max(16, nC * 4), usage: S });
-            const cCopy = device.createBuffer({ size: Math.max(16, nC * 4), usage: S });
-            cleanup.push(permOut, cCopy);
-            cleanup.push(await this.encodePermute(encoder, { srcShape: plan.targetCShape, perm: plan.permC, src: tmpC, dst: permOut }));
-            encoder.copyBufferToBuffer(C, 0, cCopy, 0, nC * 4);
-            cleanup.push(await this.encodeElementwise(encoder, {
-              shape: [nC], strA: [1], strB: [1], A: permOut, B: cCopy, D: C, op: 0, alpha: 1.0, beta,
-            }));
-          }
+          // The permute pass owns one output per invocation. Accumulate beta*C
+          // there without copying C or allocating two more output tensors.
+          cleanup.push(await this.encodePermute(encoder, {
+            srcShape: plan.targetCShape, perm: plan.permC, src: tmpC, dst: C, beta,
+          }));
         }
         const handle = makeCompositeHandle(cleanup);
         handle.plan = plan;
@@ -4481,10 +4499,11 @@ export function createWgNum(device, options = {}) {
         return u;
       },
 
-      async encodeLayerNorm(encoder, { rows, cols, input, gamma, beta, output, eps = 1e-5, rmsOnly = false }) {
+      async encodeLayerNorm(encoder, { rows, cols, input, gamma, beta, output, eps = 1e-5, rmsOnly = false, xRowOff = 0 }) {
         const pipe = await getPipeline("dnn", "norm_softmax", "layernorm_rows");
         const ab = new ArrayBuffer(32), dv = new DataView(ab);
         dv.setUint32(0, rows, true); dv.setUint32(4, cols, true); dv.setUint32(8, rmsOnly ? 1 : (beta ? 0 : 2), true);
+        dv.setUint32(24, xRowOff, true);
         dv.setFloat32(16, eps, true);
         const u = makeUniform(new Uint8Array(ab));
         const bg = device.createBindGroup({
@@ -4504,8 +4523,8 @@ export function createWgNum(device, options = {}) {
         return u;
       },
 
-      encodeRmsNorm(encoder, { rows, cols, input, gamma, output, eps = 1e-5 }) {
-        return this.encodeLayerNorm(encoder, { rows, cols, input, gamma, beta: gamma, output, eps, rmsOnly: true });
+      encodeRmsNorm(encoder, { rows, cols, input, gamma, output, eps = 1e-5, xRowOff = 0 }) {
+        return this.encodeLayerNorm(encoder, { rows, cols, input, gamma, beta: gamma, output, eps, rmsOnly: true, xRowOff });
       },
 
       async encodeBatchNorm2d(encoder, opts) {

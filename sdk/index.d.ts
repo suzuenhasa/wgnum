@@ -100,8 +100,8 @@ export interface DestroyableHandle {
 }
 
 export type PermuteArgs =
-  | { srcShape: number[]; perm: number[]; src: GPUBuffer; dst: GPUBuffer; alpha?: number }
-  | { dstShape: number[]; srcPermStrides: number[]; src: GPUBuffer; dst: GPUBuffer; alpha?: number };
+  | { srcShape: number[]; perm: number[]; src: GPUBuffer; dst: GPUBuffer; alpha?: number; beta?: number }
+  | { dstShape: number[]; srcPermStrides: number[]; src: GPUBuffer; dst: GPUBuffer; alpha?: number; beta?: number };
 
 export type ActivationArgs = {
   n?: number;
@@ -609,10 +609,10 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
     }): Promise<GPUBuffer>;
     encodeLayerNorm(encoder: GPUCommandEncoder, args: {
       rows: number; cols: number; input: GPUBuffer; gamma: GPUBuffer; beta?: GPUBuffer; output: GPUBuffer;
-      eps?: number; rmsOnly?: boolean;
+      eps?: number; xRowOff?: number; rmsOnly?: boolean;
     }): Promise<GPUBuffer>;
     encodeRmsNorm(encoder: GPUCommandEncoder, args: {
-      rows: number; cols: number; input: GPUBuffer; gamma: GPUBuffer; output: GPUBuffer; eps?: number;
+      rows: number; cols: number; input: GPUBuffer; gamma: GPUBuffer; output: GPUBuffer; eps?: number; xRowOff?: number;
     }): Promise<GPUBuffer>;
     encodeBatchNorm2d(encoder: GPUCommandEncoder, args: BatchNorm2dArgs): Promise<GPUBuffer>;
     encodePool2d(encoder: GPUCommandEncoder, args: {

@@ -469,9 +469,31 @@ export async function runAnisotropicRace(ctx, anisoRatio, canvas) {
     return Math.sqrt(Math.max(0, st[6] + st[7])) / bNorm;
   };
 
+  const readTrueRelRes = async () => {
+    const rdX = device.createBuffer({ size: N * 4, usage: CD | GPUBufferUsage.MAP_READ });
+    const enc = device.createCommandEncoder();
+    enc.copyBufferToBuffer(bufX, 0, rdX, 0, N * 4);
+    device.queue.submit([enc.finish()]);
+    await rdX.mapAsync(GPUMapMode.READ);
+    const xSol = new Float32Array(rdX.getMappedRange().slice(0));
+    rdX.unmap();
+    rdX.destroy();
+    let trueRes2 = 0, err2 = 0, t2 = 0;
+    for (let r = 0; r < N; r++) {
+      let ax = 0;
+      for (let k = mat.rowPtr[r]; k < mat.rowPtr[r + 1]; k++) ax += mat.vals[k] * xSol[mat.colIdx[k]];
+      const dr = bHost[r] - ax;
+      trueRes2 += dr * dr;
+      err2 += (xSol[r] - xTrue[r]) ** 2;
+      t2 += xTrue[r] * xTrue[r];
+    }
+    return { trueRelRes: Math.sqrt(trueRes2) / bNorm, relSolErr: Math.sqrt(err2 / t2) };
+  };
+
   // --- Run Race 1: Standard Jacobi-PCG ---
   const jacobiHist = [{ it: 0, rel: 1.0 }];
   let jacobiHit1e6 = null;
+  let jacobiTrue = null;
   {
     const enc = device.createCommandEncoder();
     enc.copyBufferToBuffer(bufZero, 0, bufX, 0, N * 4);
@@ -495,11 +517,13 @@ export async function runAnisotropicRace(ctx, anisoRatio, canvas) {
       jacobiHist.push({ it: step, rel });
       if (jacobiHit1e6 === null && rel < 1e-6) jacobiHit1e6 = step;
     }
+    jacobiTrue = await readTrueRelRes();
   }
 
   // --- Run Race 2: Our Deadlock-Free Level-Set IC(0)-PCG! ---
   const ic0Hist = [{ it: 0, rel: 1.0 }];
   let ic0Hit1e6 = null;
+  let ic0True = null;
   {
     const enc = device.createCommandEncoder();
     enc.copyBufferToBuffer(bufZero, 0, bufX, 0, N * 4);
@@ -526,18 +550,24 @@ export async function runAnisotropicRace(ctx, anisoRatio, canvas) {
       ic0Hist.push({ it: step, rel });
       if (ic0Hit1e6 === null && rel < 1e-6) ic0Hit1e6 = step;
     }
+    ic0True = await readTrueRelRes();
   }
 
   [bufSoff, bufSci, bufSvl, bufInvD, bufB, bufZero, bufLvlRows, bufLvlU, bufLRp, bufLCi, bufLAv,
    bufURp, bufUCi, bufL2U, bufLVals, bufUVals, bufX, bufR, bufY, bufZ, bufP, bufAp,
    bufPart, bufState, rdState, bufParSell, bufParPcg, bufParMap].forEach((b) => b.destroy());
 
-  drawRaceChart(canvas, { anisoRatio, jacobiHist, ic0Hist, lvlCounts: mat.lvlCounts, maxIters, jacobiHit1e6, ic0Hit1e6 });
+  if (canvas) drawRaceChart(canvas, { anisoRatio, jacobiHist, ic0Hist, lvlCounts: mat.lvlCounts, maxIters, jacobiHit1e6, ic0Hit1e6 });
 
   const jacEnd = jacobiHist[jacobiHist.length - 1].rel;
   const ic0End = ic0Hist[ic0Hist.length - 1].rel;
-  log(`[Anisotropic Race kx=${anisoRatio}:1 (110k 3D PDE)] Jacobi @120it=${fmtSci(jacEnd)} (hit 1e-6: ${jacobiHit1e6 ?? "STALLED"}) | IC(0)-PCG @120it=${fmtSci(ic0End)} (hit 1e-6: ${ic0Hit1e6 ?? ">120"} iters, factor=${ic0FactorMs.toFixed(1)} ms)`);
-  return { anisoRatio, unknowns: N, numLevels: mat.numLevels, ic0FactorMs, jacobiEnd: jacEnd, ic0End, jacobiHit1e6, ic0Hit1e6 };
+  log(`[Anisotropic Race kx=${anisoRatio}:1 (110k 3D PDE)] Jacobi @120it: true=${fmtSci(jacobiTrue.trueRelRes)} (rec=${fmtSci(jacEnd)}, sol=${fmtSci(jacobiTrue.relSolErr)}) | IC(0)-PCG @120it: true=${fmtSci(ic0True.trueRelRes)} (rec=${fmtSci(ic0End)}, sol=${fmtSci(ic0True.relSolErr)}, hit 1e-6=${ic0Hit1e6 ?? ">120"} it, factor=${ic0FactorMs.toFixed(1)} ms)`);
+  return {
+    anisoRatio, unknowns: N, numLevels: mat.numLevels, ic0FactorMs,
+    jacobiEnd: jacEnd, jacobiTrueRelRes: jacobiTrue.trueRelRes, jacobiRelSolErr: jacobiTrue.relSolErr,
+    ic0End, ic0TrueRelRes: ic0True.trueRelRes, ic0RelSolErr: ic0True.relSolErr,
+    jacobiHit1e6, ic0Hit1e6,
+  };
 }
 
 function drawRaceChart(canvas, { anisoRatio, jacobiHist, ic0Hist, lvlCounts, maxIters, jacobiHit1e6, ic0Hit1e6 }) {
@@ -801,7 +831,7 @@ export async function runMilestone4Suite(ctx, onProgress) {
     const bufC1 = mkBuf(new Uint32Array(N), S | CD | CS);
     const bufZero = mkBuf(new Uint32Array(N), CS | CD);
 
-    const maxRounds = 10;
+    const maxRounds = 16;
     const pBufs = [], bgs = [];
     for (let r = 0; r < maxRounds; r++) {
       const pb = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | CD });

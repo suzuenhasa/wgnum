@@ -596,7 +596,7 @@ describe("@suzuenhasa/wgnum SDK integrity & math helpers", () => {
 
     await wgW32.fft.encodeFft1dC2C(enc32, { n: 128, batch: 70000, input: mk(), output: mk() });
     expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:fft/fft_1d_c2c:fft_1d_smem");
-    expect(w32.dispatchedGrids.at(-1)).toEqual([65535, 2, 1]);
+    expect(w32.dispatchedGrids.at(-1)).toEqual([35000, 2, 1]);
 
     // 4. LayerNorm modes: 0=with beta, 1=RMSNorm, 2=LayerNorm without beta
     await wgW32.dnn.encodeLayerNorm(enc32, { rows: 1, cols: 4, input: mk(), gamma: mk(), beta: mk(), output: mk() });
@@ -627,5 +627,41 @@ describe("@suzuenhasa/wgnum SDK integrity & math helpers", () => {
     expect(w32.dispatchedPipes).toEqual(["wgnum:tensor/batched_sgemm:main"]);
     expect(new DataView(w32.writtenUniforms.at(-1).buffer).getUint32(28, true)).toBe(2); // transB flag bit 1!
     hEin.destroy();
+
+    // General tensor operations also cross the 65,535 workgroup boundary at 64^4.
+    await wgW32.tensor.encodePermute(enc32, { srcShape: [64,64,64,64], perm: [0,2,3,1], src: mk(2**26), dst: mk(2**26) });
+    expect(w32.dispatchedGrids.at(-1)).toEqual([32768, 2, 1]);
+    await wgW32.tensor.encodeElementwise(enc32, { shape: [2**24], strA: [1], strB: [1], A: mk(2**26), B: mk(2**26), D: mk(2**26) });
+    expect(w32.dispatchedGrids.at(-1)).toEqual([32768, 2, 1]);
+
+    w32.copies.length = 0;
+    w32.dispatchedPipes.length = 0;
+    (await wgW32.tensor.encodeEinsum(enc32, { expr: "km,nk->nm", shapeA: [5,3], shapeB: [7,5], A: mk(), B: mk(), C: mk(), beta: 0.5 })).destroy();
+    expect(w32.copies).toHaveLength(0);
+    expect(w32.dispatchedPipes).toEqual(["wgnum:tensor/batched_sgemm:main", "wgnum:tensor/permute_nd:main"]);
+    expect(new DataView(w32.writtenUniforms.at(-1).buffer).getFloat32(12, true)).toBe(0.5);
+
+    // Out-of-place Four-Step & 3D FFT land directly in output with ZERO copy pass; in-place uses copy/stream_copy!
+    w32.copies.length = 0;
+    w32.dispatchedPipes.length = 0;
+    (await wgW32.fft.encodeFft1dFourStep(enc32, { n: 4096, batch: 1, input: mk(), output: mk() })).destroy();
+    expect(w32.copies).toHaveLength(0);
+    expect(w32.dispatchedPipes).toHaveLength(5);
+    expect(w32.dispatchedPipes.includes("wgnum:core/stream_copy:main")).toBe(false);
+
+    w32.copies.length = 0;
+    w32.dispatchedPipes.length = 0;
+    (await wgW32.fft.encodeFft3dC2C(enc32, { D: 64, H: 64, W: 64, input: mk(), output: mk() })).destroy();
+    expect(w32.copies).toHaveLength(0);
+    expect(w32.dispatchedPipes).toHaveLength(7);
+    expect(w32.dispatchedPipes.includes("wgnum:core/stream_copy:main")).toBe(false);
+
+    // In-place Four-Step with storage-only scratch uses stream_copy cleanly (no copyBufferToBuffer)
+    const inPlaceBuf = mk();
+    w32.copies.length = 0;
+    w32.dispatchedPipes.length = 0;
+    (await wgW32.fft.encodeFft1dFourStep(enc32, { n: 4096, batch: 1, input: inPlaceBuf, output: inPlaceBuf, scratch: { size: 4096 * 8, usage: GPUBufferUsage.STORAGE, destroy() {} } })).destroy();
+    expect(w32.copies).toHaveLength(0);
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/stream_copy:main");
   });
 });

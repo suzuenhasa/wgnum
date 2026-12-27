@@ -950,19 +950,21 @@ async function runSuite() {
     [lnIn, lnG, lnOut].forEach((x) => x.destroy());
     const lnNoBetaOk = lnVals.every((v) => v === 0);
 
-    // WGS-84 polar + exact antipodal poles
-    const pA = exactBuf(Float32Array.of(90, 0, -90, 0, 90, 0));
-    const pB = exactBuf(Float32Array.of(89, 0, -89, 0, -90, 0));
-    const pOut = exactBuf(12);
+    // GeographicLib WGS84.Inverse, including exact and near antipodes.
+    const pA = exactBuf(Float32Array.of(90, 0, -90, 0, 90, 0, 0, 0, 10, 30, 0, 0, 0, 0));
+    const pB = exactBuf(Float32Array.of(89, 0, -89, 0, -90, 0, 0, 180, -10, -150, 0, 179.4, 0.1, 179.9));
+    const pOut = exactBuf(7 * 4);
     {
       const enc = device.createCommandEncoder();
-      const h = await wg.spatial.encodeWgs84VincentyKm(enc, { nPts: 3, ptsA: pA, ptsB: pB, outF32: pOut });
+      const h = await wg.spatial.encodeWgs84VincentyKm(enc, { nPts: 7, ptsA: pA, ptsB: pB, outF32: pOut });
       device.queue.submit([enc.finish()]);
       h.destroy();
     }
     const pKm = await readExact(pOut);
     [pA, pB, pOut].forEach((x) => x.destroy());
-    const polesOk = Math.abs(pKm[0] - 111.693865) < 0.01 && Math.abs(pKm[1] - 111.693865) < 0.01 && Math.abs(pKm[2] - 20003.931) < 0.05;
+    const expectedKm = [111.693865, 111.693865, 20003.931459, 20003.931459, 20003.931459, 19970.714841, 19992.082108];
+    const maxGeoErrorKm = Math.max(...expectedKm.map((v, i) => Math.abs(pKm[i] - v)));
+    const polesOk = maxGeoErrorKm < 0.05;
 
     // Sobol32 64D exact SHA-256 vs cuRAND/SciPy
     const sob = buildSobol32DirectionTable(64);
@@ -1039,7 +1041,7 @@ async function runSuite() {
     const pass = !valErr && q4EmbedOk && lnNoBetaOk && polesOk && sobolOk && repOk && trsmOk && luOk && kvOk;
     return {
       pass,
-      metric: `q4=${q4EmbedOk}, ln=${lnNoBetaOk}, poles=[${pKm[0].toFixed(2)},${pKm[2].toFixed(1)}], sob=${sobolOk}, rep=${repOk}, trsm=${trsmOk}, lu=${luOk}, kv=${kvOk}` + (valErr ? `, valErr=${valErr.message}` : ""),
+      metric: `q4=${q4EmbedOk}, ln=${lnNoBetaOk}, geoMax=${(1000 * maxGeoErrorKm).toFixed(1)}m, sob=${sobolOk}, rep=${repOk}, trsm=${trsmOk}, lu=${luOk}, kv=${kvOk}` + (valErr ? `, valErr=${valErr.message}` : ""),
     };
   });
 
@@ -1155,6 +1157,74 @@ async function runSuite() {
     return {
       pass,
       metric: `${sgTag}, q4=${eLin.toExponential(1)}, swi=${eSwi.toExponential(1)}, rmsSwi=${eRms.toExponential(1)}, dec128=${eDec.toExponential(1)}` + (valErr ? `, valErr=${valErr.message}` : ""),
+    };
+  });
+
+  // Use buffers without implicit copy permissions, as in a chain of compute passes.
+  await runCheck("Storage", "Offset RMSNorm, FFT scratch and permuted einsum with beta", async () => {
+    const owned = [];
+    const keep = (b) => { owned.push(b); return b; };
+    const store = (size, flags = 0) => keep(device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | flags }));
+    const input = (a) => {
+      const b = store(a.byteLength, GPUBufferUsage.COPY_DST);
+      device.queue.writeBuffer(b, 0, a);
+      return b;
+    };
+    const read = (b) => readBuf(device, b, Float32Array, b.size / 4);
+    device.pushErrorScope("validation");
+    let err, q4, fft1, fft3, contracted;
+    try {
+      const enc = device.createCommandEncoder();
+      // K > 2048 forces the two-pass fallback even on a 32-wide GPU.
+      const K = 2080, N = 8;
+      const X = input(new Float32Array(2 * K).fill(1, K));
+      const q = input(new Uint32Array(N * K / 8).fill(0x11111111));
+      const scales = input(new Uint32Array(N * K / 32).fill(0x3c00));
+      const Y = store(N * 4, GPUBufferUsage.COPY_SRC);
+      keep(await wg.blas.encodeQ4RmsNormGateUpSwiGLU(enc, {
+        M: 1, N, K, X, xRowOff: 1, normGamma: input(new Float32Array(K).fill(1)),
+        gateQweight: q, gateScales: scales, upQweight: q, upScales: scales, Y,
+      }));
+
+      const fft = async (is3d, inPlace = false) => {
+        const n = is3d ? 64 ** 3 : 4096;
+        const impulse = new Float32Array(n * 2);
+        impulse[0] = 1;
+        if (inPlace) {
+          const io = store(n * 8, GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
+          device.queue.writeBuffer(io, 0, impulse);
+          keep(await wg.fft.encodeFft1dFourStep(enc, { n, input: io, output: io, scratch: store(n * 8) }));
+          return io;
+        }
+        const output = store(n * 8, GPUBufferUsage.COPY_SRC);
+        const args = { input: input(impulse), output, scratch: store(n * 8) };
+        keep(await (is3d ? wg.fft.encodeFft3dC2C(enc, { D: 64, H: 64, W: 64, ...args })
+                         : wg.fft.encodeFft1dFourStep(enc, { n, ...args })));
+        return output;
+      };
+      const out1 = await fft(false), out1Ip = await fft(false, true), out3 = await fft(true);
+
+      // (2x3) times (3x2), transpose the result, accumulate 0.5 * old C.
+      const C = input(Float32Array.of(2, 4, 6, 8));
+      const dst = store(16, GPUBufferUsage.COPY_SRC);
+      keep(await wg.tensor.encodeEinsum(enc, {
+        expr: "km,nk->nm", shapeA: [3, 2], shapeB: [2, 3], beta: 0.5, C,
+        A: input(Float32Array.of(1, 4, 2, 5, 3, 6)), B: input(Float32Array.of(1, 0, 0, 0, 1, 1)),
+      }));
+      keep(await wg.core.encodeStreamCopy(enc, { countVec4: 1, src: C, dst }));
+      device.queue.submit([enc.finish()]);
+      const flat = (a) => a.every((v, i) => Math.abs(v - (1 - i % 2)) < 1e-5);
+      q4 = (await read(Y)).every((v) => Math.abs(v / (K * K) - 1 / (1 + 1e-6)) < 1e-5);
+      fft1 = flat(await read(out1)) && flat(await read(out1Ip));
+      fft3 = flat(await read(out3));
+      contracted = (await read(dst)).every((v, i) => v === [2, 6, 8, 15][i]);
+    } finally {
+      err = await device.popErrorScope();
+      owned.forEach((b) => b.destroy());
+    }
+    return {
+      pass: !err && q4 && fft1 && fft3 && contracted,
+      metric: err?.message ?? `rms=${q4}, fft1=${fft1}, fft3=${fft3}, einsum=${contracted}`,
     };
   });
 

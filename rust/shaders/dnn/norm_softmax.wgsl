@@ -17,7 +17,7 @@ struct NormParams {
   C: u32,      // channel count for BatchNorm2D
   eps: f32,
   HW: u32,     // H * W for BatchNorm2D
-  _p0: u32,
+  x_row_off: u32, // input-only row offset for layernorm_rows
   _p1: u32,
 }
 
@@ -181,6 +181,7 @@ fn layernorm_rows(
   if (row >= np.rows) { return; }
   let tid = lid.x;
   let base = row * np.cols;
+  let src_base = (row + np.x_row_off) * np.cols;
   let inv_cols = 1.0 / f32(max(np.cols, 1u));
   let is_rms = (np.mode == 1u);
 
@@ -191,7 +192,7 @@ fn layernorm_rows(
     // RMSNorm: direct single-pass mean square (zero mean subtraction)
     var s2 = 0.0;
     for (var c = tid; c < np.cols; c = c + 256u) {
-      let v = x_in[base + c];
+      let v = x_in[src_base + c];
       s2 = fma(v, v, s2);
     }
     sm_b[tid] = s2;
@@ -209,7 +210,7 @@ fn layernorm_rows(
     // on large constant offsets (e.g. 10000 +/- 1)!
     var s1 = 0.0;
     for (var c = tid; c < np.cols; c = c + 256u) {
-      s1 = s1 + x_in[base + c];
+      s1 = s1 + x_in[src_base + c];
     }
     sm_a[tid] = s1;
     workgroupBarrier();
@@ -224,7 +225,7 @@ fn layernorm_rows(
 
     var s2 = 0.0;
     for (var c = tid; c < np.cols; c = c + 256u) {
-      let d = x_in[base + c] - mean;
+      let d = x_in[src_base + c] - mean;
       s2 = fma(d, d, s2);
     }
     sm_b[tid] = s2;
@@ -242,7 +243,7 @@ fn layernorm_rows(
   let inv_std = inverseSqrt(vari + np.eps);
 
   for (var c = tid; c < np.cols; c = c + 256u) {
-    let norm = (x_in[base + c] - mean) * inv_std;
+    let norm = (x_in[src_base + c] - mean) * inv_std;
     let g = aux0[c];
     let b = select(aux1[c], 0.0, np.mode != 0u);
     y_out[base + c] = fma(norm, g, b);

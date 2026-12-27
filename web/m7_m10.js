@@ -434,12 +434,15 @@ export async function runMilestone8() {
     const tflopsDirect = (2 * B * M * N * K / (tDirect.medianMs * 1e-3)) / 1e12;
     const gotDirect = await readBuf(dOut, M * N * 4, Float32Array); // verify batch 0
 
+    // A skipped or partially written result must not inherit the SGEMM answer.
+    dOut.destroy();
+    const dEinsum = device.createBuffer({ size: B * M * N * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     const tEinsum = await timeGpuOp((enc) => wg.tensor.encodeEinsum(enc, {
-      expr: "bhqd,bhkd->bhqk", shapeA: [8, 12, 256, 64], shapeB: [8, 12, 256, 64], A: dQ, B: dK, C: dOut,
+      expr: "bhqd,bhkd->bhqk", shapeA: [8, 12, 256, 64], shapeB: [8, 12, 256, 64], A: dQ, B: dK, C: dEinsum,
     }), { runs: 12, repsPerRun: 10 });
     const tflopsEinsum = (2 * B * M * N * K / (tEinsum.medianMs * 1e-3)) / 1e12;
-    const gotEinsum = await readBuf(dOut, M * N * 4, Float32Array);
-    dQ.destroy(); dK.destroy(); dOut.destroy();
+    const gotEinsum = await readBuf(dEinsum, M * N * 4, Float32Array);
+    dQ.destroy(); dK.destroy(); dEinsum.destroy();
 
     let err2 = 0, err2E = 0, ref2 = 0;
     for (let r = 0; r < 16; r++) {

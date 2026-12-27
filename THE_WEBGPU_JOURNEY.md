@@ -70,7 +70,7 @@ flowchart LR
 - [x] **Dense & turnkey solvers:** Turnkey blocked `potrf` / `getrf` / `geqrf`, turnkey `solveCholesky` & `solveLu` with optional **`df64` iterative refinement**, thin rectangular SVD (`M ≥ N`, `N ≤ 32`), and turnkey randomized top-$K$ symmetric eigensolver (`solveSyevTopK`) & low-rank SVD (`solveSvdLowRank`).
 
 ### Milestones 3–5 — `wgSPARSE` (`cuSPARSE`) & `wgThrust` (`Thrust` / `CUB`)
-- [x] **Sparse formats & matmuls:** `CSR` (scalar & vectorized), `SELL-32` (`332 GB/s`, `1.06×` CSR cuSPARSE), `BSR 3×3` (`215 GB/s`), `CSR × Dense` `SpMM`, `SDDMM`, two-pass `CSR × CSR` **`SpGEMM`**, `COO → CSR`, and batched tridiagonal `gtsv2` (`0.40 ms`, `2.82×` cuSPARSE, with optional per-system zero-pivot `info` status).
+- [x] **Sparse formats & matmuls:** `CSR` (scalar & vectorized), `SELL-32` (`334 GB/s`, `1.07×` CSR cuSPARSE), `BSR 3×3` (`215 GB/s`), `CSR × Dense` `SpMM`, `SDDMM`, two-pass `CSR × CSR` **`SpGEMM`**, `COO → CSR`, and batched tridiagonal `gtsv2` (`0.43 ms`, `2.62×` cuSPARSE, with optional per-system zero-pivot `info` status).
 - [x] **Deadlock-free triangular & iterative solvers:** Topological level-set `SpSV`, multi-RHS `SpSM`, scale-safe `IC(0)`, non-symmetric `ILU(0)`, parallel Jones–Plassmann graph coloring (`csrcolor`), and turnkey `solvePcgJacobi`, `solvePcgIc0`, and `solveBiCGSTAB` — all verifying and reporting **fresh-SpMV true residuals** (`‖b − Ax‖ / ‖b‖`) rather than drifting recursive residuals.
 - [x] **`wgThrust` parallel primitives:** Arbitrary-`n` deadlock-free exclusive & inclusive prefix scan, `u32`/`f32`/`i32` key-value 4-bit LSD radix sort (`169 Mpairs/s`), `df64` parallel reductions (`sum`/`min`/`max`/`prod`/`sumSq`), stream compaction (`copy_if`), `unique`, `reduce_by_key`, `gather`, and `scatter`.
 
@@ -79,17 +79,17 @@ flowchart LR
 
 ### Milestones 7–10 — `wgRAND`, `wgTENSOR`, `wgDNN`, `wgGRAPH`, `wgSPATIAL`
 - [x] **`wgRAND` (`cuRAND`):** Bit-exact `Philox4x32-10` (0/12,324 bit diffs vs `curand_philox4x32_x.h`), uniform, `df64` uniform, Box–Muller normal (`241 GB/s`), log-normal, Poisson, exponential, gamma, Bernoulli, binomial, categorical, and 64D Joe–Kuo `Sobol32` QMC with Owen scrambling & inverse-normal transform.
-- [x] **`wgTENSOR` (`cuTENSOR`):** General N-D permute (`394 GB/s`), tiled 2D transpose, broadcast elementwise, `df64` mode reduction (contig & strided), strided batched GEMM (`NN`/`NT`/`TN`/`TT`), validated TTGT `einsum` planner, and 1-call `encodeEinsum` executor.
+- [x] **`wgTENSOR` (`cuTENSOR`):** General N-D permute (`382.5 GB/s`, balanced 2D grids for `>65,535` WGs, native `beta` accumulation), tiled 2D transpose, broadcast elementwise, `df64` mode reduction (contig & strided), strided batched GEMM (`NN`/`NT`/`TN`/`TT`), validated TTGT `einsum` planner, and 1-call `encodeEinsum` executor.
 - [x] **`wgDNN` (`cuDNN`):** Turnkey `encodeConv2d`, depthwise `3×3` conv, online safe Softmax/LogSoftmax (+ backward), two-pass centered LayerNorm & RMSNorm (fwd + backward), BatchNorm2D (infer + backward), MaxPool2D/AvgPool2D (fwd + race-free gather backward), activations + dual `SwiGLU` fwd/bwd, stateless Philox Dropout, and **O(N)-VRAM FlashAttention-2–style forward AND race-free backward (`dQ`, `dK`, `dV`, zero float atomics)** supporting `D ∈ {32, 64, 128}`, MHA/GQA/MQA, full / upper-left / lower-right causal masking, and `8K`-token context in `256 MiB` (where a materialized score matrix would take `8 GiB` and OOM an RTX 2070).
 - [x] **`wgGRAPH` (`cuGraph`):** Turnkey `runBfs`, `runSssp`, `runConnectedComponents`, GPU `encodeCsrTranspose`, zero-CPU-sync GPU dangling-sink `runPageRank` (CSR & `SELL-32`, exact $M^T$ transpose verified to `2.42e-7` vs FP64), triangle counting & Jaccard similarity, Label Propagation (`LPA`), parallel `k`-Core peeling, and Katz centrality.
-- [x] **`wgSPATIAL` (`cuSpatial` / LBVH):** Turnkey 1-call `buildLbvh` (Morton 3D + Radix Sort + Karras LBVH + race-free double-buffered ping-pong AABB refit with automatic full-tree depth passes), exact `k=1..8` & `k=1..32` LBVH k-NN, turnkey CSR fixed-radius neighbor lists (`queryRadiusLists`), arbitrary-dimension exact k-NN (`D = 1..128`), 2D single & multi-polygon-with-holes PIP, spherical Haversine, and ellipsoidal **WGS-84 Vincenty** geodesic distance (`0.1 m` error on NYC–London).
+- [x] **`wgSPATIAL` (`cuSpatial` / LBVH):** Turnkey 1-call `buildLbvh` (Morton 3D + Radix Sort + Karras LBVH + race-free double-buffered ping-pong AABB refit with automatic full-tree depth passes), exact `k=1..8` & `k=1..32` LBVH k-NN, turnkey CSR fixed-radius neighbor lists (`queryRadiusLists`), arbitrary-dimension exact k-NN (`D = 1..128`), 2D single & multi-polygon-with-holes PIP, spherical Haversine, and ellipsoidal **WGS-84 Vincenty** + antipodal ellipsoidal longitude bisection geodesic distance (`0.1 m` error on NYC–London; `0` pairs `> 50 m` across 31,400 GeographicLib 2.1 stress cases).
 
 ### Hardening, Portability & Packaging Blitz (Audit → Commit `b342a68`)
 - [x] **100% baseline `16 KiB` WebGPU portability:** Added `≤ 10 KiB` fallback kernels (`gesvdj_batched_16_16k`, `potrf_diag_32`, `strsm_rlt_diag_32`, `strsm_lln_unit_32`) and trimmed `qr_apply_tw.wgsl` padding so every SDK encoder runs on default-limit WebGPU devices (`16,384 B` SMEM, `8` storage buffers/stage).
 - [x] **Bug fixes caught by independent audit & live verification:** Fixed `LayerNorm` mean-cancellation (`1000 ± 1`), `Gamma`/`Exponential` parameter mapping, `SwiGLU` dual backward, `LBVH` default refit depth on degenerate 31-point trees, `PageRank` $M^T$ transpose + dangling sinks, `PCG` fresh-SpMV true residual, `gesvdj` scale-invariance & null-space completion, `df64` `DOT` Dekker fallback, missing `workgroupBarrier()` in `layernorm_backward_dx`, and rank-deficient FP32 noise amplification in `ts_orth_qr_32.wgsl`.
 - [x] **Self-contained JS/TS & Rust distribution:** `npm pack` bundles all `82` `.wgsl` files, `cargo test` validates all `82/82` WGSL shaders in `naga`, and `bun test` enforces 100% TS/JS runtime parity plus exact 64D Joe–Kuo 6 Sobol32 parity with cuRAND/SciPy.
-- [x] **1-click cross-vendor validation page (`web/verify.html`):** Runs 11 independent FP64-checked checks across all 10 pillars + strict `16 KiB` device portability and exports a shareable hardware/accuracy JSON report.
-- [x] **10 standalone browser examples (`examples/`):** 4 CPU-to-GPU tutorials + 6 interactive 3D/physics demos (spectral ocean, spectral prism/diamond ray tracer, 65K galaxy collision, volumetric clouds, 32K starling murmuration, 24K SPH liquid tank).
+- [x] **1-click cross-vendor validation page (`web/verify.html`):** Runs 14 independent FP64-checked checks across all 10 pillars + strict `16 KiB` device portability, Warp-32/generic subgroup dispatch, and storage-only buffer contracts, exporting a shareable hardware/accuracy JSON report.
+- [x] **11 standalone browser examples (`examples/`):** 4 CPU-to-GPU tutorials + 7 interactive 3D/physics/scientific demos (spectral ocean, spectral prism/diamond ray tracer, 65K galaxy collision, volumetric clouds, 32K starling murmuration, 24K SPH liquid tank, and browser Q4 LLM engine).
 
 ---
 
@@ -123,12 +123,12 @@ flowchart LR
 | **M2** | Batched SymEigen (`syevjBatched`) | `10k × 16×16` | `2.527 ms` (`cuSOLVER`) | `3.932 ms` | `64.3%` | `res = 3.4e-6`, sorted |
 | **M2** | **Batched SVD (`gesvdjBatched`)** | `10k × 16×16` | `21.457 ms` (`cuSOLVER`) | **`3.998 ms`** (p95 `4.46`) | **`536.7%`** | `recon = 3.7e-6`, `orthoU = 7.3e-7` |
 | **M2** | Dense Blocked `potrf` / `getrf` | `2048×2048` | `2.633` / `16.84 ms` | `20.77` / `113.6 ms` | `12.7%` / `14.8%` | `5.76e-8` / `4.32e-6` |
-| **M3** | **`SELL-32` `SpMV`** | `1M rows` (`6.94M` nnz) | `0.215 ms` (`313.4 GB/s`) | **`0.203 ms` (`332.3 GB/s`)** | **`106.0%`** | `0.0` diff vs CSR |
-| **M3** | `CSR × Dense` `SpMM` | `262k × 32` | `0.826 ms` (`140.3 GF`) | `0.950 ms` (`121.9 GF`) | `86.9%` | `err = 5.11e-8` |
-| **M3** | **Batched Tridiagonal (`gtsv2`)** | `100k × 64` (SoA) | `1.126 ms` (`cuSPARSE`) | **`0.399 ms`** | **`282.4%`** | `err = 8.53e-8` |
-| **M3** | 3D Poisson `Jacobi-PCG` (`120 it`) | `262,144` unknowns | — | `14.91 ms` (`0.124 ms/it`) | — | True SpMV `‖r‖/‖b‖ ≈ 1.3e-5` (sol `4.6e-7`)* |
-| **M4** | Level-Set `IC(0)` / `SpSV` / `csrcolor` | `262k` rows (`190` waves) | `0.365 ms` (`SpSV`) | `1.73 ms` / `5.72 ms` / `0.393 ms` | Zero spin-waits | `SpSV=7.2e-8`, `0` color conflicts |
-| **M4** | `BSR 3×3` SpMV / `SDDMM` | `262k–298k` | — | `215.4 GB/s` / `43.4 GF` | — | `4.98e-8` / `8.76e-8` |
+| **M3** | **`SELL-32` `SpMV`** | `1M rows` (`6.94M` nnz) | `0.215 ms` (`313.4 GB/s`) | **`0.202 ms` (`334.2 GB/s`)** | **`106.6%`** | `0.0` diff vs CSR |
+| **M3** | `CSR × Dense` `SpMM` | `262k × 32` | `0.826 ms` (`140.3 GF`) | `0.983 ms` (`117.9 GF`) | `84.1%` | `err = 5.11e-8` |
+| **M3** | **Batched Tridiagonal (`gtsv2`)** | `100k × 64` (SoA) | `1.126 ms` (`cuSPARSE`) | **`0.430 ms`** | **`262.1%`** | `err = 8.53e-8` |
+| **M3** | 3D Poisson `Jacobi-PCG` (`120 it`) | `262,144` unknowns | — | `17.86 ms` (`0.149 ms/it`) | — | True SpMV `‖r‖/‖b‖ ≈ 1.3e-5` (sol `2.93e-7`)* |
+| **M4** | Level-Set `IC(0)` / `SpSV` / `csrcolor` | `262k` rows (`190` waves) | `0.365 ms` (`SpSV`) | `1.71 ms` / `1.19 ms` / `0.383 ms` | Zero spin-waits (`30.6%` SpSV) | `SpSV=7.2e-8`, `0` conflicts, `0` uncolored (`12` colors) |
+| **M4** | `BSR 3×3` SpMV / `SDDMM` | `262k–298k` | — | `241.4 GB/s` / `44.8 GF` | — | `4.98e-8` / `8.76e-8` |
 | **M5** | Blocked QR (`geqrf`) / `BiCGSTAB` | `2048²` / `262k` (75 it) | `12.24 ms` (`geqrf`) | `171.0 ms` / `24.41 ms` | `7.2%` (`geqrf`) | `1.1e-7` / converging non-sym |
 | **M5** | Deadlock-Free Radix Sort KV (`u32`) | `4,194,304` pairs | — | `24.84 ms` (`168.9 Mpairs/s`) | — | Bit-exact (`0` errors) |
 | **M6** | **`df64` 1D C2C FFT (Zero `f64` HW)** | `1024 × 1,024` | `0.719 ms` (`cuFFT Z2Z`) | **`0.584 ms` (`89.7 GF`)** | **`123.0%`** | **`9.56e-15`** (FMA & Dekker) |
@@ -143,11 +143,11 @@ flowchart LR
 | **M7** | `Philox4x32` Uniform / Normal | `64M` `f32` (`256 MB`) | `2.536` / `2.947 ms` | **`1.049`** / **`1.114 ms`** (`2×`) | **`242%`** / **`265%`** | `μ/σ` checked on `2M` samples |
 | **M7** | `Philox4x32` Poisson($\lambda=8$) | `16M` `u32` (`64 MB`) | `2.505 ms` (`26.8 GB/s`) | **`0.508 ms` (`132.1 GB/s`, `4×`)** | **`493%`** | `μ=7.997, σ²=7.990` (`1M` val) |
 | **M7** | `Sobol32` QMC (64D + Owen ON) | `256K × 64D` (`16M`) | `0.672 ms` (unscrambled) | `0.694 ms` (`96.8 GB/s`, `6×`) | `96.8%` | 8D QMC err `3.86e-5` |
-| **M8** | 4D Permute `NCHW → NHWC` | `64⁴` (`16.8M` `f32`) | `1.759 ms` (`76.3 GB/s`, handwritten CUDA) | **`0.341 ms` (`393.8 GB/s`, `10×`)** | **`516%`** | `maxErr = 0` |
-| **M8** | 4D Mode Reduce (`df64` TwoSum) | `64⁴ → 64²` (`16.8M`) | `0.508 ms` (`132.2 GB/s`, handwritten CUDA) | `0.520 ms` (`129.0 GB/s`, `8×`) | `97.7%` | $\kappa=5\times 10^5$ err `5.69e-11` |
-| **M8** | 4D `einsum` / Batched `QKᵀ` (`transB`) | `16²×32²` / `96×256²×64` | `0.306` / `0.447 ms` (`cuBLAS`) | **`0.128`** / **`0.341 ms`** (`2.36 TF`) | **`239%`** / **`131%`** | `0` / `1.48e-7` (16×16 b0) |
+| **M8** | 4D Permute `NCHW → NHWC` | `64⁴` (`16.8M` `f32`) | `1.759 ms` (`76.3 GB/s`, handwritten CUDA) | **`0.351 ms` (`382.5 GB/s`, `10×`)** | **`501%`** | `maxErr = 0` |
+| **M8** | 4D Mode Reduce (`df64` TwoSum) | `64⁴ → 64²` (`16.8M`) | `0.508 ms` (`132.2 GB/s`, handwritten CUDA) | **`0.470 ms` (`142.9 GB/s`, `8×`)** | **`108.1%`** | $\kappa=5\times 10^5$ err `5.69e-11` |
+| **M8** | 4D `einsum` / Batched `QKᵀ` (`SGEMM` / `einsum`) | `16²×32²` / `96×256²×64` | `0.306` / `0.447 ms` (`cuBLAS`) | **`0.116`** / **`0.318` (`0.327`) ms** (`2.54` / `2.46 TF`) | **`265%`** / **`141%` (`137%`)** | `0` / `1.48e-7` & `1.48e-7` (16×16 b0) |
 | **M9** | Conv2D `3×3` / Depthwise `3×3` | `8×64→128` / `16×128 @ 56²` | `0.704` / `0.330 ms` (`cuDNN 9`*) | `1.442` (`2.57 TF`) / `0.606 ms` | `49%` / `54%` | `5.97e-7` / `2.08e-7` |
-| **M9** | Softmax / LayerNorm / MaxPool2D | `4096×1024` / `16×64 @ 56²` | `0.095` / `0.092` / `0.061 ms` (`cuDNN 9`*) | **`0.089`** / `0.184` / `0.069 ms` | **`107%`** / `50%` / `88%` | `4.4e-10` / `9.4e-8` / `0` |
+| **M9** | Softmax / LayerNorm / MaxPool2D | `4096×1024` / `16×64 @ 56²` | `0.095` / `0.092` / `0.061 ms` (PyTorch CUDA*) | **`0.089`** / `0.184` / `0.069 ms` | **`107%`** / `50%` / `88%` | `4.4e-10` / `9.4e-8` / `0` |
 | **M9** | **Causal FlashAttention-2 (`1K`)** | `4×8×1024×64` | `1.284 ms` (`MEM_EFF`*) / `5.386 ms` (`MATH`) | `2.490 ms` (`1.72 TF`, `2×`) | `52%` / `216%` | Sample `rel L2 = 2.30e-8` (6 rows h0), `32 MiB` |
 | **M9** | **Causal FlashAttention-2 (`4K`/`8K`)** | `4×8×{4096,8192}×64` | Materialized scores `2` / `8 GiB` | **`47.35`** / **`91.46 ms` (`3.01 TF`)** | O(N) VRAM | Sample `4.35e-9` / `2.14e-9` (4 rows h0), `256 MiB` @ 8K |
 | **M10** | Frontier BFS (fixed-depth / dyn) | `262K` V / `1.8M` E | `0.488 ms` / `2.69 ms` | `0.623 ms` / `50.2 ms` | `78%` / `5.4%` | `0` mismatches |
@@ -158,9 +158,9 @@ flowchart LR
 
 *\*Important qualifications:*
 - M9 cuDNN / PyTorch baselines are reproduced by [`benchmarks/cuda_oracle/oracle_m9_pytorch.py`](benchmarks/cuda_oracle/oracle_m9_pytorch.py) (PyTorch 2.10.0+cu128, cuDNN 9.10.2, `fp32`, `cudnn.benchmark=False`, `TF32=off`). On Turing (SM75), cuDNN/Flash SDPA requires SM80+, so `1K` CUDA SDPA reports both CUTLASS `EFFICIENT_ATTENTION` (`1.284 ms`) and `MATH` (`5.386 ms`). Attention accuracy checks are **sampled** against FP64 (6 query rows in head 0 for 1K; 4 query rows in head 0 for 4K/8K).
-- M8 4D permute & reduction CUDA baselines in `oracle_m7_m10.cu` are handwritten CUDA kernels rather than `cuTENSOR`. The `0.341 ms` `bhqd,bhkd->bhqk` timing uses `encodeBatchedSgemm(transB: true)`, and `encodeEinsum` now automatically routes through the same zero-copy `transB: true` path.
+- M8 4D permute & reduction CUDA baselines in `oracle_m7_m10.cu` are handwritten CUDA kernels rather than `cuTENSOR`. For `bhqd,bhkd->bhqk`, `benchmarks/webgpu_rtx2070_m7_m10.json` records both direct `encodeBatchedSgemm(transB: true)` (`0.318 ms`, `2.54 TF`) and isolated `encodeEinsum("bhqd,bhkd->bhqk")` into its own buffer (`0.327 ms`, `2.46 TF`, `rel L2 = 1.48e-7`).
 - Randomized top-$K$ symmetric eigen (`solveSyevTopK`) and rank-16 SVD (`solveSvdLowRank`) compare low-rank approximation against full dense `Ssyevd`/`Sgesvd` rather than matched randomized CUDA routines.
-- `Jacobi-PCG` recursive residual drifts below the FP32 rounding floor (`~1.3e-5` true SpMV residual; `4.6e-7` solution error); `wg.sparse.solvePcgJacobi`, `solvePcgIc0`, and `solveBiCGSTAB` now verify and report the fresh-SpMV true residual.
+- `Jacobi-PCG` recursive residual drifts below the FP32 rounding floor (`~1.3e-5` true SpMV residual; `2.93e-7` solution error); `wg.sparse.solvePcgJacobi`, `solvePcgIc0`, and `solveBiCGSTAB` now verify and report the fresh-SpMV true residual.
 - The 9 parity-blitz extension shaders (`thrust_ops`, `blas_extended`, `solver_extended`, `sparse_extended`, `fft_bluestein`, `rand_extended`, `dnn_training`, `graph_extended`, `spatial_extended`) are verified numerically across `22/22` live Chromium WebGPU FP64-checked tests (including `FA2` GQA causal backward `≤ 2.7e-7`, Bluestein prime-127 `4.3e-7`, 3D `64³` FFT `2.3e-7`, `LDLᵀ` `4.6e-8`, `SpGEMM` `3.3e-8`, `ILU(0)` `3.0e-7`, `IC(0)-PCG` `3.2e-7`, and strict `16 KiB` default-limit execution) and have not yet been individually hardware-timed against CUDA.
 
 ---

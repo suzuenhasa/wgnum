@@ -28,8 +28,8 @@ Unlike NumPy (where every call runs synchronously on CPU and allocates a new arr
 | `for i: np.linalg.eigh(A[i])` / `cusolverDnSsyevjBatched` | `wg.solver.encodeSyevjBatched16(...)` | Symmetric eigendecomposition of thousands of `16×16` matrices |
 | `scipy.sparse.linalg.eigsh(A, k=16)` (SmartPCA!) | `solver/subspace_ops_32.wgsl` + `encodeSyevj32` | BLAS-3 subspace iteration: `2048×2048` Top-16 in **24.4 ms** |
 | `sklearn.utils.extmath.randomized_svd` / `cusolverDnXgesvdr` | `solver/subspace_ops_32.wgsl` + `encodeGesvdj32` | Rank-16 SVD of `1024×1024` in **19.0 ms** (`62×` vs full `Sgesvd`) |
-| `A @ x` (SciPy CSR) / `cusparseSpMV` | `csrToSell32(...)` + `wg.sparse.encodeSpmvSell(...)` | Convert CSR → `SELL-32` once on host for **`332 GB/s`** coalesced GPU reads |
-| `for i: scipy.linalg.solve_banded(...)` / `cusparseSgtsv2StridedBatch` | `wg.sparse.encodeGtsvBatched64(...)` | Pack tridiagonal bands in **SoA** (`row * batch + sys`) for **`250,829 kSys/s`**! |
+| `A @ x` (SciPy CSR) / `cusparseSpMV` | `csrToSell32(...)` + `wg.sparse.encodeSpmvSell(...)` | Convert CSR → `SELL-32` once on host for **`334 GB/s`** coalesced GPU reads |
+| `for i: scipy.linalg.solve_banded(...)` / `cusparseSgtsv2StridedBatch` | `wg.sparse.encodeGtsvBatched64(...)` | Pack tridiagonal bands in **SoA** (`row * batch + sys`) for **`232,823 kSys/s`**! |
 | `scipy.sparse.linalg.spsolve_triangular` / `IC(0)` | `analyzeLevelSets(...)` + `sparse/spsv_levelset.wgsl` / `ic0_levelset.wgsl` | Deadlock-free topological DAG waves (safe on Apple Metal / DX12 / Vulkan!) |
 | `np.fft.fft` / `cufftExecC2C` | `wg.fft.encodeFft1dC2C(...)` | Single-pass `<= 16 KB` SMEM (`64..2048`), 5-barrier Radix-4 at `1024` |
 | `np.fft.rfft` / `irfft` / `cufftExecR2C` | `wg.fft.encodeFft1dR2C(...)` / `encodeFft1dC2R(...)` | Packs `N` reals (`<= 4096`) into `N/2` complex — **2× faster, half memory** |

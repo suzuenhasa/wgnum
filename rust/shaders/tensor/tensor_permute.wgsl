@@ -6,7 +6,7 @@ struct PermuteNdParams {
   total: u32,
   rank: u32,
   alpha: f32,
-  _p0: u32,
+  beta: f32, // optional accumulation into the original destination
   out_shape0: vec4<u32>,
   out_shape1: vec4<u32>,
   in_stride0: vec4<u32>,
@@ -31,8 +31,9 @@ fn get_u8(v0: vec4<u32>, v1: vec4<u32>, i: u32) -> u32 {
 }
 
 @compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let idx = gid.x;
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) grid: vec3<u32>) {
+  let idx = gid.y * grid.x * 256u + gid.x;
   if (idx >= pp.total) { return; }
   var rem = idx;
   var src_off: u32 = 0u;
@@ -47,5 +48,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     src_off = src_off + coord * get_u8(pp.in_stride0, pp.in_stride1, ud);
     d = d - 1;
   }
-  dst[idx] = pp.alpha * src[src_off];
+  let value = pp.alpha * src[src_off];
+  if (pp.beta == 0.0) {
+    dst[idx] = value;
+  } else {
+    dst[idx] = fma(pp.beta, dst[idx], value);
+  }
 }

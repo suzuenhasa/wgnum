@@ -28,7 +28,7 @@
       },
       "philox_uniform_64m": {
         "ms": 1.048576,
-        "gbps": 256.0,
+        "gbps": 256,
         "mean": 0.4998713319402938,
         "vari": 0.08328725347078228,
         "validationSampleCount": 2097152,
@@ -65,30 +65,33 @@
     },
     "m8_wgtensor": {
       "permute_4d_16m": {
-        "ms": 0.3407872,
-        "gbps": 393.84615384615387,
+        "ms": 0.350896,
+        "gbps": 382.50002279877793,
         "maxErr": 0,
         "repsPerRun": 10,
         "pass": true
       },
       "reduce_4d_df64": {
-        "ms": 0.520192,
-        "gbps": 129.00787401574803,
+        "ms": 0.469514,
+        "gbps": 142.93261542786797,
         "relErr": 5.687118529433512e-11,
         "repsPerRun": 8,
         "pass": true
       },
       "contract_4d": {
-        "ms": 0.1277952,
-        "tflops": 1.0502564102564103,
+        "ms": 0.11551919999999999,
+        "tflops": 1.1618651098691821,
         "relL2": 0,
         "repsPerRun": 20,
         "pass": true
       },
       "batched_qk": {
-        "ms": 0.3407872,
-        "tflops": 2.3630769230769233,
+        "ms": 0.31759839999999995,
+        "tflops": 2.535612169330828,
         "relL2": 1.475552931090172e-7,
+        "einsumMs": 0.32691519999999996,
+        "einsumTflops": 2.4633494190542384,
+        "einsumRelL2": 1.475552931090172e-7,
         "repsPerRun": 10,
         "pass": true
       }

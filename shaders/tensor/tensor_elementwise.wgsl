@@ -63,8 +63,9 @@ fn apply_act(x: f32, act: u32) -> f32 {
 }
 
 @compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let idx = gid.x;
+fn main(@builtin(global_invocation_id) gid: vec3<u32>,
+        @builtin(num_workgroups) grid: vec3<u32>) {
+  let idx = gid.y * grid.x * 256u + gid.x;
   if (idx >= ep.total) { return; }
 
   var rem = idx;

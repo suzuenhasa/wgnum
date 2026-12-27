@@ -42,7 +42,7 @@ Now all 32 lanes of a warp march down rows `r = 0..63` in lockstep, keeping thei
 
 ### Real-World Proof in `wgnum`
 - **Sentinel-2 Satellite Whittaker Smoothing (`101,000` simultaneous 64-date systems = `6.46M` values)** & **8,192-strand 3D implicit hair (`262,144` vertices)**:
-  - Our SoA `gtsv_batched_64.wgsl` hits **`250,829 kSys/s` (`0.40 ms`)** — **`2.82×` faster than NVIDIA `cuSPARSE gtsv2StridedBatch`** (`88,816 kSys/s`), with `8.5e-8` error vs FP64!
+  - Our SoA `gtsv_batched_64.wgsl` hits **`232,823 kSys/s` (`0.43 ms`)** — **`2.62×` faster than NVIDIA `cuSPARSE gtsv2StridedBatch`** (`88,816 kSys/s`), with `8.5e-8` error vs FP64!
 - **Per-pixel atmospheric retrieval / Kalman / robotics (`100,000 × 16×16` Cholesky `potrfBatched`)**:
   - Keeping 8 matrices per workgroup inside on-chip SMEM hits **`72,661 kMat/s` (`1.38 ms` sustained median)** — **`2.84×` faster than NVIDIA `cuSOLVER`**!
 - **1,000,000 `3×3` Polar Decompositions (`F = R·S`)** for FEM soft bodies:
@@ -100,7 +100,7 @@ Standard Compressed Sparse Row (`CSR`) stores nonzeros row-by-row. On a GPU, whe
 
 ### The GPU Transformation #1: Host-Once `CSR → SELL-32`
 Call `csrToSell32()` **once** when loading your mesh/graph. It groups rows into 32-row slices and interleaves column `k` across all 32 lanes so every warp read is a single coalesced 128-byte transaction!
-- **Real-World Proof:** On a 1M-row 3D PDE (`6.94M` nonzeros), `CSR SpMV` hits `184 GB/s` → **`SELL-32 SpMV` jumps to `332.3 GB/s` (`106.0%` of NVIDIA `cuSPARSE`, `117×` faster than CPU JS)** with **bit-exact `0.0` difference**!
+- **Real-World Proof:** On a 1M-row 3D PDE (`6.94M` nonzeros), `CSR SpMV` hits `184.9 GB/s` → **`SELL-32 SpMV` jumps to `334.2 GB/s` (`106.6%` of NVIDIA `cuSPARSE`, `255×` the CPU JS throughput)** with **bit-exact `0.0` difference**!
 
 ### The CPU Habit #2: Sequential Triangular Solves (`SpSV`) & Incomplete Cholesky (`IC(0)`)
 In a lower-triangular solve $L x = b$:
@@ -118,7 +118,7 @@ level[r] = 0                          if row r has no off-diagonal dependencies
 level[r] = 1 + max(level[c] for c<r)  otherwise
 ```
 Every row in the same level is **100% mathematically independent** and executes completely in parallel with **ZERO spin-waits and ZERO deadlocks across NVIDIA, AMD, Intel & Apple Metal**!
-- **Real-World Proof:** On a `262,144`-unknown 3D PDE (`64³` grid), `analyzeLevelSets()` finds `190` diagonal waves. Level-Set **`IC(0)` factors all 262k rows in `1.73 ms`** (`600 Mnnz/s`), and on a brutal **100:1 anisotropic composite PDE**, `IC(0)-PCG` plunges to **`3.98 × 10⁻¹⁸`** (hitting `1e-6` in just `16` iterations while standard Jacobi stalls!).
+- **Real-World Proof:** On a `262,144`-unknown 3D PDE (`64³` grid), `analyzeLevelSets()` finds `190` diagonal waves. Level-Set **`IC(0)` factors all 262k rows in `1.71 ms`** (`604 Mnnz/s`). In a separate 110,592-unknown `kx=100:1` anisotropic test ([M4 data](../benchmarks/webgpu_rtx2070_m4.json)), the recursive residual first fell below `1e-6` at sampled iteration 16 for IC(0) vs. 24 for Jacobi; after 120 iterations, the fresh-SpMV **true** relative residual is `6.92e-6` (`sol = 2.67e-7`, recursive `3.98e-18`) for IC(0) vs. `8.30e-6` (`sol = 2.92e-7`, recursive `8.14e-10`) for Jacobi.
 
 ---
 
@@ -150,7 +150,7 @@ During Milestone 2 benchmarking of `potrf_batched_100k` (`100,000 × 16×16` mat
   - Result: **`1.376 ms` sustained median** (`1.638 ms` p95, `1.81 ms` wall time — **`283.6%` of NVIDIA `cuSOLVER`** and **14.9× faster end-to-end!**).
 
 ### The Three Golden Rules of GPU Memory Residency
-1. **Zero CPU readbacks inside iterative solvers:** In `wgnum`'s `PCG` and `BiCGSTAB`, scalars (`alpha`, `beta`, `rho`, `omega`) stay in tiny GPU storage buffers and are computed by GPU reduction passes — all **120 PCG iterations on 262,144 unknowns execute in a single command submission in `14.91 ms` (`0.124 ms/iter`)** without ever calling `mapAsync()`!
+1. **Zero CPU readbacks inside iterative solvers:** In `wgnum`'s `PCG` and `BiCGSTAB`, scalars (`alpha`, `beta`, `rho`, `omega`) stay in tiny GPU storage buffers and are computed by GPU reduction passes — all **120 PCG iterations on 262,144 unknowns execute in a single command submission in `17.86 ms` (`0.149 ms/iter`)** without ever calling `mapAsync()`!
 2. **Use `R2C`/`C2R` for real signals:** Never pad a real time series with zeros into a complex buffer! `encodeFft1dR2C` packs `N` real floats into `N/2` complex pairs — instantly cutting memory traffic in **half** (`576 GFLOPS` / `0.218 ms` for `4096 × 1024` signals!).
 3. **Stream multi-GB datasets zero-disk with HTTP `Range` or `File.slice()`:** Browser WebGPU apps don't need to download a 4 GB dataset into RAM! For structured formats (`TGENO`, `FITS`, chunked `HDF5`/NetCDF4 on CORS-enabled buckets like NOAA GOES-19 or NASA/STScI TESS S3, or user-selected local files via `File.slice()`), fetch *only* the exact byte slices needed for the active tile/populations directly into WebGPU buffers!
 

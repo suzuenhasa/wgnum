@@ -305,10 +305,17 @@ fn wgs84_vincenty_km(@builtin(global_invocation_id) gid: vec3<u32>) {
   const WGS_F: f32 = 0.0033528106647474805; // 1 / 298.257223563
   const WGS_B: f32 = 6356.752314245;
 
-  let phi1 = f_in0[i * 2u] * DEG2RAD;
-  let lon1 = f_in0[i * 2u + 1u] * DEG2RAD;
-  let phi2 = f_in1[i * 2u] * DEG2RAD;
-  let lon2 = f_in1[i * 2u + 1u] * DEG2RAD;
+  const PI: f32 = 3.141592653589793;
+  let lat1 = f_in0[i * 2u];
+  let lat2 = f_in1[i * 2u];
+  let lon_gap = abs(f_in1[i * 2u + 1u] - f_in0[i * 2u + 1u]) % 360.0;
+  // Exact antipodes on this oblate ellipsoid share the half-meridian distance.
+  if (lat1 == -lat2 && (abs(lat1) == 90.0 || lon_gap == 180.0)) {
+    f_out0[i] = 20003.931458625448;
+    return;
+  }
+  let phi1 = lat1 * DEG2RAD;
+  let phi2 = lat2 * DEG2RAD;
 
   let cs_p1 = exact_cossin_s(phi1);
   let cs_p2 = exact_cossin_s(phi2);
@@ -319,7 +326,7 @@ fn wgs84_vincenty_km(@builtin(global_invocation_id) gid: vec3<u32>) {
   let cosU2 = unit2.x;
   let sinU1 = unit1.y;
   let sinU2 = unit2.y;
-  let L = lon2 - lon1;
+  let L = min(lon_gap, 360.0 - lon_gap) * DEG2RAD;
   var lam = L;
   var sin_sigma = 0.0;
   var cos_sigma = 0.0;
@@ -339,15 +346,6 @@ fn wgs84_vincenty_km(@builtin(global_invocation_id) gid: vec3<u32>) {
         f_out0[i] = 0.0;
         return;
       }
-      // Exact antipodal pair: for pole-to-pole use exact WGS-84 half-meridian;
-      // otherwise fall through to the spherical fallback below.
-      if (cosU1 < 1e-7 && cosU2 < 1e-7) {
-        cos2_alpha = 1.0;
-        sigma = 3.141592653589793;
-        sin_sigma = 0.0;
-        cos_2sm = 0.0;
-        converged = true;
-      }
       break;
     }
     sigma = atan2(sin_sigma, cos_sigma);
@@ -366,16 +364,54 @@ fn wgs84_vincenty_km(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   if (!converged) {
-    // Graceful spherical Vincenty fallback for nearly exact antipodal pairs
-    let cs_dl = exact_cossin_s(L);
-    let c1 = max(0.0, cs_p1.x);
-    let c2 = max(0.0, cs_p2.x);
-    let t1 = c2 * cs_dl.y;
-    let t2 = fma(c1, cs_p2.y, -cs_p1.y * c2 * cs_dl.x);
-    let num = sqrt(fma(t1, t1, t2 * t2));
-    let den = fma(cs_p1.y, cs_p2.y, c1 * c2 * cs_dl.x);
-    f_out0[i] = 6371.0088 * atan2(num, den);
-    return;
+    // Near antipodes the fixed-point iteration can oscillate. Solve the
+    // same Vincenty longitude equation in omega = pi - |lambda| instead.
+    // Evaluating small angles directly keeps the root resolvable in f32.
+    let gap = abs(180.0 - lon_gap) * DEG2RAD;
+    let lat_sum = (lat1 + lat2) * DEG2RAD;
+    let c2_limit = sinU1 * sinU1;
+    let c_limit = (WGS_F / 16.0) * c2_limit * (4.0 + WGS_F * (4.0 - 3.0 * c2_limit));
+    if (abs(lat_sum) < 1e-9 && gap <= (1.0 - c_limit) * WGS_F * PI * cosU1) {
+      // Opposite reduced latitudes, auxiliary-sphere arc exactly pi.
+      // sin(alpha) is indeterminate from the endpoints. Solve for it
+      // from gap = (1 - C) * f * pi * sin(alpha) in this limit.
+      var c = 0.0;
+      for (var j = 0u; j < 4u; j++) {
+        let sa = gap / ((1.0 - c) * WGS_F * PI);
+        cos2_alpha = max(1.0 - sa * sa, 0.0);
+        c = (WGS_F / 16.0) * cos2_alpha * (4.0 + WGS_F * (4.0 - 3.0 * cos2_alpha));
+      }
+      sigma = PI;
+      sin_sigma = 0.0;
+      cos_sigma = -1.0;
+      cos_2sm = 0.0;
+    } else {
+      // sin(U1 + U2) without cancellation between nearly opposite latitudes.
+      let r1 = length(vec2<f32>(cs_p1.x, (1.0 - WGS_F) * cs_p1.y));
+      let r2 = length(vec2<f32>(cs_p2.x, (1.0 - WGS_F) * cs_p2.y));
+      let sin_sum = (1.0 - WGS_F) * exact_cossin_s(lat_sum).y / (r1 * r2);
+      var lo = 0.0;
+      var hi = gap;
+      for (var j = 0u; j < 40u; j++) {
+        let omega = 0.5 * (lo + hi);
+        let half_cs = exact_cossin_s(0.5 * omega);
+        let omc = 2.0 * half_cs.y * half_cs.y;
+        let so = 2.0 * half_cs.x * half_cs.y;
+        let t1 = cosU2 * so;
+        let t2 = sin_sum - sinU1 * cosU2 * omc;
+        sin_sigma = sqrt(fma(t1, t1, t2 * t2));
+        cos_sigma = sinU1 * sinU2 - cosU1 * cosU2 * (1.0 - omc);
+        sigma = atan2(sin_sigma, cos_sigma);
+        let sa = cosU1 * t1 / max(sin_sigma, 1e-20);
+        cos2_alpha = max(1.0 - sa * sa, 0.0);
+        cos_2sm = clamp(cos_sigma - 2.0 * sinU1 * sinU2 / max(cos2_alpha, 1e-12), -1.0, 1.0);
+        let c = (WGS_F / 16.0) * cos2_alpha * (4.0 + WGS_F * (4.0 - 3.0 * cos2_alpha));
+        let correction = (1.0 - c) * WGS_F * sa *
+          (sigma + c * sin_sigma * (cos_2sm + c * cos_sigma * (2.0 * cos_2sm * cos_2sm - 1.0)));
+        if (abs(omega + correction - gap) < 1e-9) { break; }
+        if (omega + correction > gap) { hi = omega; } else { lo = omega; }
+      }
+    }
   }
 
   let u2 = cos2_alpha * (WGS_A * WGS_A - WGS_B * WGS_B) / (WGS_B * WGS_B);

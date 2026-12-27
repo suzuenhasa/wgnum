@@ -97,21 +97,21 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 | `wgThrust` | Radix Sort KV / Prefix Scan | `4.19M` KV / `16M` `u32` | `169 Mpairs/s` / `188 GB/s` | — | Bit-exact |
 | `wgBLAS` | Tiled `SGEMM` / `df64` GEMM | `2048²` / `1024²` | `4.41 TF` / `5.07 ms` (`424 GF`) | `5.86 TF` / `236 GF` (`DGEMM`) | `df64 rel L2 = 2.59e-14` |
 | `wgSOLVER` | Batched SVD (`gesvdj`) | `10,000 × 16×16` | `4.00 ms` | `21.46 ms` (`cuSOLVER`) | `recon = 3.7e-6` |
-| `wgSPARSE` | `SELL-32` SpMV / Batched `gtsv2` | `1M` rows / `100K × 64` | `0.203 ms` / `0.40 ms` | `0.215 ms` / `1.13 ms` | `0.0` diff / `err = 8.5e-8` |
+| `wgSPARSE` | `SELL-32` SpMV / Batched `gtsv2` | `1M` rows / `100K × 64` | `0.202 ms` / `0.43 ms` | `0.215 ms` / `1.13 ms` | `0.0` diff / `err = 8.5e-8` |
 | `wgFFT` | 2D C2C / `df64` 1D FFT | `1024²` / `1024 × 1024` | `0.282 ms` / `0.584 ms` | `0.191 ms` / `0.719 ms` (`cuFFT`) | `1.1e-6` / `9.56e-15` |
 | `wgRAND` | `Philox4x32` Normal | `64M` `f32` | `1.114 ms` (`241 GB/s`) | `2.947 ms` (`91 GB/s`, `cuRAND`) | Bit-exact `Philox` core |
-| `wgTENSOR` | 4D Permute / Batched `QKᵀ` (`transB`*) | `64⁴` / `96×256²×64` | `0.341 ms` / `0.341 ms` (`2.36 TF`) | `1.759 ms` (handwritten CUDA*) / `0.447 ms` | `maxErr = 0` / `1.48e-7` |
-| `wgDNN` | Softmax / FlashAttention-2–style fwd | `4096×1024` / `4×8×{1K,8K}×64` | `0.089 ms` / `2.49` & `91.5 ms` | `0.095 ms` (`cuDNN 9`) / `1.28 ms` (`MEM_EFF`*) | `4.4e-10` / `≤2.3e-8` (sampled*), `256 MiB` @ 8K |
+| `wgTENSOR` | 4D Permute / Batched `QKᵀ` (`einsum`*) | `64⁴` / `96×256²×64` | `0.351 ms` / `0.327 ms` (`2.46 TF`) | `1.759 ms` (handwritten CUDA*) / `0.447 ms` | `maxErr = 0` / `1.48e-7` |
+| `wgDNN` | Softmax / FlashAttention-2–style fwd | `4096×1024` / `4×8×{1K,8K}×64` | `0.089 ms` / `2.49` & `91.5 ms` | `0.095 ms` (PyTorch CUDA) / `1.28 ms` (`MEM_EFF`*) | `4.4e-10` / `≤2.3e-8` (sampled*), `256 MiB` @ 8K |
 | `wgGRAPH` | PageRank ($M^T$, 30 iters) | `262K` V / `1.8M` E | `1.922 ms` | `4.673 ms` (`cuSPARSE`) | `rel L2 = 2.42e-7` vs FP64 |
 | `wgSPATIAL` | LBVH build + exact `k=8` k-NN | `65,536` 3D pts | `1.48 ms` + `3.53 ms` | `1.72 ms` + `7.05 ms` | `100%` recall (`1,024` checks) |
 
 *Benchmark qualifications:*
 - On Turing (SM75), PyTorch 2.10 / cuDNN 9 fused SDPA requires SM80+, so the reproducible `1K` CUDA baseline ([`oracle_m9_pytorch.py`](benchmarks/cuda_oracle/oracle_m9_pytorch.py), `fp32`, `TF32=off`) runs PyTorch's CUTLASS `EFFICIENT_ATTENTION` (`1.284 ms`; PyTorch `MATH` takes `5.386 ms`). Attention accuracy values (`2.30e-8` at 1K, `4.35e-9` at 4K, `2.14e-9` at 8K) are **sampled** checks against FP64 (6 query rows in head 0 for 1K; 4 query rows in head 0 for 4K/8K). `wgnum`'s attention implementation provides FlashAttention-2–style FP32 forward, Warp-32 subgroup FlashDecoding, and race-free backward (`dQ`, `dK`, `dV`) kernels (`D ∈ {32, 64, 128}`, MHA/GQA/MQA, full / upper-left / lower-right causal, LSE; FP16/BF16 is not yet implemented).
-- The 4D permutation CUDA baseline (`1.759 ms`) is a **handwritten naive CUDA kernel** (`oracle_m7_m10.cu::permute_nchw_nhwc_kernel`), not `cuTENSOR`. The `0.341 ms` `bhqd,bhkd->bhqk` timing benchmarks `encodeBatchedSgemm(..., transB: true)` directly; `encodeEinsum` now also detects `canTransA`/`canTransB` and dispatches the same zero-copy `transB: true` path without allocating a temporary permuted `B` buffer.
+- The 4D permutation CUDA baseline (`1.759 ms`) is a **handwritten naive CUDA kernel** (`oracle_m7_m10.cu::permute_nchw_nhwc_kernel`), not `cuTENSOR`. For `bhqd,bhkd->bhqk`, [`benchmarks/webgpu_rtx2070_m7_m10.json`](benchmarks/webgpu_rtx2070_m7_m10.json) records both direct `encodeBatchedSgemm(..., transB: true)` (`0.318 ms`, `2.54 TF`) and isolated `encodeEinsum("bhqd,bhkd->bhqk")` into its own output buffer (`0.327 ms`, `2.46 TF`, `rel L2 = 1.48e-7`) via automatic zero-copy `canTransB` detection.
 - `SELL-32` SpMV benchmarks prepacked `SELL-32` (excluding packing time) against CSR `cuSPARSE`; `gtsv2` uses a structure-of-arrays no-pivot Thomas solver (requires diagonally dominant systems) vs. contiguous `gtsv2StridedBatch`.
 - Randomized top-$K$ symmetric eigensolver (`syevdx` / SmartPCA, subspace iteration + Rayleigh–Ritz) and randomized rank-16 SVD (`gesvdr`) compare rank-16 approximation times against full dense `Ssyevd`/`Sgesvd` baselines rather than matched randomized CUDA solvers.
 - `R2C / C2R` timings bracket the forward `R2C` pass (matching the CUDA `R2C` oracle); `df64` compares emulated double-float (`~48`-bit mantissa) against native `FP64` `DGEMM`/`Z2Z`; full dense factorizations (`potrf`/`getrf`/`geqrf` at `2048²`) and host-synchronized dynamic BFS are slower in WebGPU than CUDA.
-- For the 262K 3D Poisson Jacobi-PCG solve, the final true residual recomputed via fresh SpMV (`‖b − Ax‖ / ‖b‖`) plateaus around `~1.3e-5` (FP32 rounding floor; solution error `4.6e-7`), whereas the unrefreshed recursive residual reported `1.46e-9`; `wg.sparse.solvePcgJacobi` and `web/m3.js`/`m5.js` now verify and report the true recomputed residual.
+- For the 262K 3D Poisson Jacobi-PCG solve, the final true residual recomputed via fresh SpMV (`‖b − Ax‖ / ‖b‖`) plateaus around `~1.3e-5` (FP32 rounding floor; solution error `2.93e-7`), whereas the unrefreshed recursive residual reported `1.46e-9`; `wg.sparse.solvePcgJacobi` and `web/m3.js`/`m5.js` now verify and report the true recomputed residual.
 
 <details>
 <summary>Full RTX 2070 benchmark table (all 43 recorded kernels, M0–M10)</summary>
@@ -129,12 +129,12 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 | `wgSOLVER` | Top-16 SymEigen (`syevdx` / PCA) | `1024²` / `2048²` | `12.31` / `24.43 ms` | `26.60` / `99.97 ms` (full `Ssyevd`) | `lam = 1.8e-6`, `res = 1.9e-6` |
 | `wgSOLVER` | Randomized SVD (`gesvdr`) | `1024²`, rank `16` | `18.98 ms` | `1,179.6 ms` (full `Sgesvd`) | `sig = 5.1e-7`, `res = 4.6e-7` |
 | `wgSOLVER` | Dense blocked `potrf` / `getrf` / `geqrf` | `2048 × 2048` | `20.8` / `113.6` / `171.0 ms` | Faster in `cuSOLVER` | `5.8e-8` / `4.3e-6` / `1.1e-7` |
-| `wgSPARSE` | `SELL-32` SpMV | `1M` rows (`6.94M` nnz) | `0.203 ms` (`332.3 GB/s`) | `0.215 ms` (`313.4 GB/s`) | `0.0` diff vs CSR |
-| `wgSPARSE` | Batched tridiagonal (`gtsv2`) | `100,000 × 64` (SoA) | `0.40 ms` | `1.13 ms` (`cuSPARSE`) | `err = 8.5e-8` |
-| `wgSPARSE` | `CSR × Dense` `SpMM` | `262K × 32` | `0.95 ms` (`121.9 GF`) | `0.83 ms` (`140.3 GF`) | `err = 5.1e-8` |
-| `wgSPARSE` | `BSR 3×3` SpMV / `SDDMM` / `csrcolor` | `262K–298K` | `215 GB/s` / `43.4 GF` / `0.39 ms` | — | `5.0e-8` / `8.8e-8` / `0` conflicts |
-| `wgSPARSE` | Level-set `IC(0)` | `262K` rows (`190` waves) | `1.73 ms` (`600 Mnnz/s`) | — | `IC(0)-PCG` residual `3.98e-18` |
-| `wgSPARSE` | 3D Poisson `Jacobi-PCG` (`df64` dots) | `262,144` unknowns (`120` it) | `14.91 ms` (`0.124 ms/it`) | — | True SpMV `‖b−Ax‖/‖b‖ ≈ 1.3e-5` (recursive `1.46e-9`) |
+| `wgSPARSE` | `SELL-32` SpMV | `1M` rows (`6.94M` nnz) | `0.202 ms` (`334.2 GB/s`) | `0.215 ms` (`313.4 GB/s`) | `0.0` diff vs CSR |
+| `wgSPARSE` | Batched tridiagonal (`gtsv2`) | `100,000 × 64` (SoA) | `0.43 ms` | `1.13 ms` (`cuSPARSE`) | `err = 8.5e-8` |
+| `wgSPARSE` | `CSR × Dense` `SpMM` | `262K × 32` | `0.98 ms` (`117.9 GF`) | `0.83 ms` (`140.3 GF`) | `err = 5.1e-8` |
+| `wgSPARSE` | `BSR 3×3` SpMV / `SDDMM` / `csrcolor` | `262K–298K` | `241 GB/s` / `44.8 GF` / `0.38 ms` | — | `5.0e-8` / `8.8e-8` / `0` conflicts, `0` uncolored (`12` colors) |
+| `wgSPARSE` | Level-set `IC(0)` / `SpSV` | `262K` rows (`190` waves) | `1.71 ms` / `1.19 ms` (`9.6 GB/s`) | `0.365 ms` (`SpSV`) | Factor pattern `1.00e-6` / `SpSV = 7.2e-8` |
+| `wgSPARSE` | 3D Poisson `Jacobi-PCG` (`df64` dots) | `262,144` unknowns (`120` it) | `17.86 ms` (`0.149 ms/it`) | — | True SpMV `‖b−Ax‖/‖b‖ ≈ 1.3e-5` (recursive `1.46e-9`) |
 | `wgFFT` | 1D C2C FFT (four-step) | `4096 × 1,024` | `1.005 ms` (`250.4 GF`) | `833 GF` (`cuFFT`) | `err = 5.1e-7` |
 | `wgFFT` | 2D C2C FFT | `1024 × 1024` | `0.282 ms` (`372.1 GF`) | `0.191 ms` (`549.0 GF`) | Parseval `1.1e-6`, DC `6.5e-7` |
 | `wgFFT` | Fused 1D `R2C` / `C2R` | `4096 × 1,024` reals | `0.218 ms` (`576.0 GF`) | `0.097 ms` (`1,303 GF`) | `R2C = 3.8e-7`, rt `6.3e-7` |
@@ -149,15 +149,15 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 | `wgRAND` | `Philox4x32` Box-Muller Normal | `64M` `f32` (`256 MB`) | `1.114 ms` (`240.9 GB/s`, 2×) | `2.947 ms` (`91.1 GB/s`) | `μ=-0.0008`, `σ=1.0001` (`2M` val) |
 | `wgRAND` | `Philox4x32` Poisson($\lambda=8$) | `16M` `u32` (`64 MB`) | `0.508 ms` (`132.1 GB/s`, 4×) | `2.505 ms` (`26.8 GB/s`) | `μ=7.997`, `σ²=7.990` (`1M` val) |
 | `wgRAND` | `Sobol32` QMC (64D + Owen ON) | `256K × 64D` (`16M`) | `0.694 ms` (`96.8 GB/s`, 6×) | `0.672 ms` (unscrambled) | 8D QMC err `3.86e-5` |
-| `wgTENSOR` | 4D Permute `NCHW → NHWC` | `64⁴` (`16.8M` `f32`) | `0.341 ms` (`393.8 GB/s`, 10×) | `1.759 ms` (`76.3 GB/s`, handwritten CUDA) | `maxErr = 0` |
-| `wgTENSOR` | 4D Mode Reduce (`df64` TwoSum) | `64⁴ → 64²` (`16.8M`) | `0.520 ms` (`129.0 GB/s`, 8×) | `0.508 ms` (`132.2 GB/s`, handwritten CUDA) | $\kappa=5\times 10^5$ err `5.69e-11` |
-| `wgTENSOR` | 4D `einsum("ijkl,klmn->ijmn")` | `16×16×32×32` | `0.128 ms` (`1.05 TF`, 20×) | `0.306 ms` (`0.44 TF`, cuBLAS) | `rel L2 = 0` |
-| `wgTENSOR` | Batched `SGEMM(transB)` / `bhqd,bhkd->bhqk` | `96×256×256×64` | `0.341 ms` (`2.36 TF`, 10×) | `0.447 ms` (`1.80 TF`, cuBLAS) | `rel L2 = 1.48e-7` (16×16 b0) |
+| `wgTENSOR` | 4D Permute `NCHW → NHWC` | `64⁴` (`16.8M` `f32`) | `0.351 ms` (`382.5 GB/s`, 10×) | `1.759 ms` (`76.3 GB/s`, handwritten CUDA) | `maxErr = 0` |
+| `wgTENSOR` | 4D Mode Reduce (`df64` TwoSum) | `64⁴ → 64²` (`16.8M`) | `0.470 ms` (`142.9 GB/s`, 8×) | `0.508 ms` (`132.2 GB/s`, handwritten CUDA) | $\kappa=5\times 10^5$ err `5.69e-11` |
+| `wgTENSOR` | 4D `einsum("ijkl,klmn->ijmn")` | `16×16×32×32` | `0.116 ms` (`1.16 TF`, 20×) | `0.306 ms` (`0.44 TF`, cuBLAS) | `rel L2 = 0` |
+| `wgTENSOR` | Batched `QKᵀ` (`SGEMM` / `encodeEinsum`) | `96×256×256×64` | `0.318` / `0.327 ms` (`2.54` / `2.46 TF`, 10×) | `0.447 ms` (`1.80 TF`, cuBLAS) | `rel L2 = 1.48e-7` / `1.48e-7` (16×16 b0) |
 | `wgDNN` | Conv2D `3×3` + Bias + ReLU | `8×64→128 @ 56×56` | `1.442 ms` (`2.57 TF`) | `0.704 ms` (`5.26 TF`, `cuDNN 9`*) | `rel L2 = 5.97e-7` |
 | `wgDNN` | DepthwiseConv2D `3×3` | `16×128 @ 56×56` | `0.606 ms` (`84.8 GB/s`, 8×) | `0.330 ms` (`155.7 GB/s`, `cuDNN 9`*) | `maxErr = 2.08e-7` |
-| `wgDNN` | Online Safe Softmax (`vec4`) | `4096 × 1024` | `0.089 ms` (`376.5 GB/s`, 25×) | `0.095 ms` (`353.2 GB/s`, `cuDNN 9`*) | `maxErr = 4.42e-10` |
+| `wgDNN` | Online Safe Softmax (`vec4`) | `4096 × 1024` | `0.089 ms` (`376.5 GB/s`, 25×) | `0.095 ms` (`353.2 GB/s`, PyTorch CUDA*) | `maxErr = 4.42e-10` |
 | `wgDNN` | LayerNorm / RMSNorm | `4096 × 1024` | `0.184 ms` (`182.9 GB/s`, 20×) | `0.092 ms` (`364.4 GB/s`, PyTorch*) | `maxErr = 9.36e-8` |
-| `wgDNN` | MaxPool2D `2×2` (+ argmax) | `16×64 @ 56×56` | `0.069 ms` (`233.3 GB/s`, 40×) | `0.061 ms` (`265.6 GB/s`, `cuDNN 9`*) | `maxErr = 0` |
+| `wgDNN` | MaxPool2D `2×2` (+ argmax) | `16×64 @ 56×56` | `0.069 ms` (`233.3 GB/s`, 40×) | `0.061 ms` (`265.6 GB/s`, PyTorch CUDA*) | `maxErr = 0` |
 | `wgDNN` | Causal FlashAttention-2 (`1K`) | `4×8×1024×64` | `2.490 ms` (`1.72 TF`, 2×) | `1.284 ms` (`MEM_EFF`*) / `5.386 ms` (`MATH`) | Sample `rel L2 = 2.30e-8` (6 rows h0), `32 MiB` |
 | `wgDNN` | Causal FlashAttention-2 (`4K` / `8K`) | `4×8×{4096,8192}×64` | `47.35` / `91.46 ms` (`3.01 TF`) | Materialized scores `2` / `8 GiB` | Sample `rel L2 = 4.35e-9` / `2.14e-9` (4 rows h0), `256 MiB` |
 | `wgGRAPH` | Frontier BFS (fixed-depth / dynamic) | `262K` V / `1.8M` E | `0.623 ms` / `50.2 ms` | `0.488 ms` / `2.69 ms` | `0` mismatches / `262,144` V |
