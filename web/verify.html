@@ -1231,6 +1231,9 @@ async function runSuite() {
   // 15. Validate both output buffers, including the low word after division or sqrt.
   await runCheck("wgTENSOR", "Reduction precision, cancellation and dynamic range", async () => {
     const big = Math.fround(1e20), small = Math.fround(1e-25);
+    // The endpoints and every finite input below are normal FP32 values or zero.
+    const h = 2 ** 127, a = 2 ** 120;
+    // op, row, expected, prior output, alpha, beta
     const cases = [
       [0, [2 ** 24, 1, -(2 ** 24)], 1],
       [0, [1e36, 1e36], 2 * Math.fround(1e36)],
@@ -1244,6 +1247,18 @@ async function runSuite() {
       [4, [big, big], Math.hypot(big, big)],
       [4, [small, small], Math.hypot(small, small)],
       [5, [1e18, 1e18], 2 * Math.fround(1e18) ** 2],
+      [0, [h, h], h, 0, 0.5],
+      [0, [h, -h, h, -h], 0],
+      [0, [a, 2 ** -60], 1.5 * 2 ** -60, a, 1.5, -1.5],
+      [0, [2 ** 94, -(2 ** 93), -(2 ** 93), 2 ** -80], 2 ** -80],
+      [1, [h, 2 ** -118, -h], 1 / 3, 0, 2 ** 118],
+      [1, [h], h, h, 2, -1],
+      [2, [h], 0, h, 2, -2],
+      [3, [h], h, h, 2, -1],
+      [4, [h], 0, h, 2, -2],
+      [4, [0, 0], 0, 0, 1e38],
+      [5, [2 ** 64], h, h, 1, -1],
+      [5, [big, big], 2 * big ** 2 * Math.fround(1e-10), 0, 1e-10],
     ];
     const owned = [], checks = [], failures = [];
     const buf = (a) => { const b = mkBuf(device, Float32Array.from(a)); owned.push(b); return b; };
@@ -1252,23 +1267,23 @@ async function runSuite() {
     try {
       const enc = device.createCommandEncoder();
       for (const strided of [false, true]) {
-        for (const [op, x, ref, old = 0] of cases) {
+        for (const [op, x, ref, old = 0, alpha = 1, beta = old === 0 ? 0 : 1] of cases) {
           const src = buf(strided ? x.flatMap(v => [v, 91]) : x);
           const dst = buf([old]), dstDf64 = buf([old, 0]);
-          const params = { op, src, dst, dstDf64, beta: old === 0 ? 0 : 1 };
+          const params = { op, src, dst, dstDf64, alpha, beta };
           owned.push(strided
             ? await wg.tensor.encodeReduceStrided(enc, { ...params, outShape: [1], outInStride: [2 * x.length], redShape: [x.length], redInStride: [2] })
             : await wg.tensor.encodeReduceContig(enc, { ...params, mOut: 1, kRed: x.length }));
-          checks.push({ strided, op, x, ref, dst, dstDf64 });
+          checks.push({ strided, op, x, ref, old, alpha, beta, dst, dstDf64 });
         }
       }
       device.queue.submit([enc.finish()]);
-      await Promise.all(checks.map(async ({ strided, op, x, ref, dst, dstDf64 }) => {
+      await Promise.all(checks.map(async ({ strided, op, x, ref, old, alpha, beta, dst, dstDf64 }) => {
         const [[fp], [hi, lo]] = await Promise.all([
           readBuf(device, dst, Float32Array, 1), readBuf(device, dstDf64, Float32Array, 2),
         ]);
         if (!(Math.abs(hi + lo - ref) <= 1e-12 * Math.abs(ref) && fp === Math.fround(hi + lo))) {
-          failures.push({ strided, op, x, ref, fp, hi, lo });
+          failures.push({ strided, op, x, ref, old, alpha, beta, fp, hi, lo });
         }
       }));
     } finally {

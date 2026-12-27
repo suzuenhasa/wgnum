@@ -37,6 +37,7 @@ struct ReduceParams {
 @group(0) @binding(3) var<storage, read_write> dst_df64: array<vec2<f32>>;
 
 var<workgroup> sm_df: array<vec2<f32>, 256>;
+var<workgroup> sm_large: array<vec2<f32>, 256>;
 var<workgroup> sm_f: array<f32, 256>;
 
 // Use exact powers of two to bring very large or small operands into the
@@ -50,17 +51,47 @@ fn power_of_two(e: i32) -> f32 {
   return bitcast<f32>(u32(e + 127) << 23u);
 }
 
-fn scaled_product(a: vec2<f32>, s: f32, shift: i32) -> vec2<f32> {
-  if (s == 0.0 || (a.x == 0.0 && a.y == 0.0)) { return vec2<f32>(0.0); }
-  if (shift == 0 && s == 1.0) { return a; }
-  let ea = exponent_of(a.x);
+// Delay restoration of the exponent until after alpha * reduction + beta * old.
+// Either product can overflow even when the final answer is small or zero.
+struct ScaledDf {
+  value: vec2<f32>,
+  exponent: i32,
+}
+
+fn rescale(value: vec2<f32>, shift: i32) -> vec2<f32> {
+  if (shift == 0 || all(value == vec2<f32>(0.0))) { return value; }
+  let first = clamp(shift, -126, 127);
+  let second = clamp(shift - first, -126, 127);
+  return (value * power_of_two(first)) * power_of_two(second);
+}
+
+// Leave headroom for Dekker's 4097 multiplier and the normalized scalar.
+// Avoid shifting a large high word all the way to unity: its low word
+// may be a small, separately representable term needed after cancellation.
+fn product_shift(x: f32) -> i32 {
+  let e = exponent_of(x);
+  return e - clamp(e, -32, 108);
+}
+
+fn scaled_product(a: ScaledDf, s: f32) -> ScaledDf {
+  if (s == 0.0 || all(a.value == vec2<f32>(0.0))) { return ScaledDf(vec2<f32>(0.0), 0); }
+  if (s == 1.0) { return a; }
+  let ea = product_shift(a.value.x);
   let es = exponent_of(s);
-  let v = df_mul(a * power_of_two(-ea), df_from_f32(s * power_of_two(-es)));
-  let e = ea + es + shift;
-  // Split the rescaling for subnormal or out-of-range powers.
-  let hi = clamp(e, -126, 127);
-  let lo = clamp(e - hi, -126, 127);
-  return (v * power_of_two(hi)) * power_of_two(lo);
+  let mantissa = s * power_of_two(-es);
+  if (abs(mantissa) == 1.0) { return ScaledDf(a.value * mantissa, es + a.exponent); }
+  let v = df_mul(a.value * power_of_two(-ea), df_from_f32(mantissa));
+  return ScaledDf(v, ea + es + a.exponent);
+}
+
+fn scaled_add(a: ScaledDf, b: ScaledDf) -> ScaledDf {
+  if (all(a.value == vec2<f32>(0.0))) { return b; }
+  if (all(b.value == vec2<f32>(0.0))) { return a; }
+  let peak = max(exponent_of(a.value.x) + a.exponent, exponent_of(b.value.x) + b.exponent);
+  // Only remove enough high bits to make both terms and their sum safe.
+  let e = max(peak - 124, 0);
+  let v = df_add(rescale(a.value, a.exponent - e), rescale(b.value, b.exponent - e));
+  return ScaledDf(v, e);
 }
 
 fn nd_offset(index: u32, rank: u32, shape: vec4<u32>, strides: vec4<u32>) -> u32 {
@@ -91,9 +122,8 @@ fn reduce_row(row: u32, tid: u32, strided: bool) {
   let is_sq = rp.op == 4u || rp.op == 5u;
   var shift = 0;
   var factor = 1.0;
-  // Means can overflow before division, and norms before the square root.
-  // Only these modes and sum of squares need a magnitude pass. Reuse sm_f.
-  if (rp.op == 1u || is_sq) {
+  // Squared terms use a shared scale before multiplication.
+  if (is_sq) {
     var peak = 0.0;
     for (var k = tid; k < rp.k_red; k += 256u) {
       peak = max(peak, abs(source_value(base, k, strided)));
@@ -105,26 +135,30 @@ fn reduce_row(row: u32, tid: u32, strided: bool) {
       workgroupBarrier();
     }
     shift = exponent_of(sm_f[0]);
-    // For the mean, reserve room for up to 32 bits of growth while
-    // preserving small addends in rows with cancellation. Normalize once
-    // more after summation so the quotient is safe for Dekker splitting.
-    if (rp.op == 1u) { shift = min(shift, 0) + max(shift - 92, 0); }
     factor = power_of_two(-shift);
     workgroupBarrier();
   }
 
+  var large = vec2<f32>(0.0);
   var acc_df = vec2<f32>(0.0);
   var acc_f = select(-3.4028234663852886e38, 3.4028234663852886e38, rp.op == 3u);
   for (var k = tid; k < rp.k_red; k += 256u) {
     let v = source_value(base, k, strided);
     if (is_minmax) {
       acc_f = select(max(acc_f, v), min(acc_f, v), rp.op == 3u);
+    } else if (is_sq) {
+      let term = df_from_f32(v * factor);
+      acc_df = df_add(acc_df, df_mul(term, term));
+    } else if (abs(v) >= 0x1p94f) {
+      // For sum and mean, keep large terms separate. Both accumulators
+      // have 32 bits of headroom even at maximum K. Tiny terms never
+      // inherit a large row's scale when the large terms cancel.
+      large = df_add(large, df_from_f32(v * 0x1p-34f));
     } else {
-      var term = df_from_f32(v * factor);
-      if (is_sq) { term = df_mul(term, term); }
-      acc_df = df_add(acc_df, term);
+      acc_df = df_add(acc_df, df_from_f32(v));
     }
   }
+  if (rp.op <= 1u) { sm_large[tid] = large; }
   sm_df[tid] = acc_df;
   sm_f[tid] = acc_f;
   workgroupBarrier();
@@ -134,6 +168,10 @@ fn reduce_row(row: u32, tid: u32, strided: bool) {
         sm_f[tid] = select(max(sm_f[tid], sm_f[tid + stride]), min(sm_f[tid], sm_f[tid + stride]), rp.op == 3u);
       } else {
         sm_df[tid] = df_add(sm_df[tid], sm_df[tid + stride]);
+        if (rp.op <= 1u) {
+          let rhs = sm_large[tid + stride];
+          if (any(rhs != vec2<f32>(0.0))) { sm_large[tid] = df_add(sm_large[tid], rhs); }
+        }
       }
     }
     workgroupBarrier();
@@ -141,13 +179,18 @@ fn reduce_row(row: u32, tid: u32, strided: bool) {
 
   if (tid == 0u) {
     var res = sm_df[0];
+    if (rp.op <= 1u && any(sm_large[0] != vec2<f32>(0.0))) {
+      let merged = scaled_add(ScaledDf(res, 0), ScaledDf(sm_large[0], 34));
+      res = merged.value;
+      shift = merged.exponent;
+    }
     if (is_minmax) {
       res = df_from_f32(sm_f[0]);
     } else if (rp.op == 1u) {
       // Represent K exactly even beyond the 24-bit integer range of one f32.
       let count = max(rp.k_red, 1u);
       let denom = df_two_sum(f32(count & 0xffff0000u), f32(count & 65535u));
-      let e = exponent_of(res.x);
+      let e = product_shift(res.x);
       res = df_div(res * power_of_two(-e), denom);
       shift += e;
     } else if (rp.op == 4u) {
@@ -155,12 +198,13 @@ fn reduce_row(row: u32, tid: u32, strided: bool) {
     } else if (rp.op == 5u) {
       shift *= 2;
     }
-    var out_df = scaled_product(res, rp.alpha_f32, shift);
+    var total = scaled_product(ScaledDf(res, shift), rp.alpha_f32);
     if (rp.beta_f32 != 0.0) {
       let prior = dst_df64[row];
       let old = select(df_from_f32(dst[row]), prior, any(prior != vec2<f32>(0.0)));
-      out_df = df_add(out_df, scaled_product(old, rp.beta_f32, 0));
+      total = scaled_add(total, scaled_product(ScaledDf(old, 0), rp.beta_f32));
     }
+    let out_df = rescale(total.value, total.exponent);
     dst[row] = out_df.x + out_df.y;
     dst_df64[row] = out_df;
   }

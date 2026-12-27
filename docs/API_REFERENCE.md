@@ -138,7 +138,7 @@ Every shader below is validated on both Dawn/Tint and Rust `naga`, with zero cro
 | `tensor/tensor_reduce.wgsl` | `reduce_contig`, `reduce_strided_nd` | Arbitrary-axis reduction with `df64` Knuth TwoSum (2D grid for `>65,535` outputs; consistent `dst` & `dst_df64` for `beta != 0`) |
 | `tensor/batched_sgemm.wgsl` | `main` | `64×64×16` SMEM strided batched SGEMM (`transA`/`transB`, oversized grid `>65,535` batches, arbitrary shapes) |
 
-Both tensor reductions accept `op` values 0 (sum), 1 (mean), 2 (max), 3 (min), 4 (L2 norm) and 5 (sum of squares). The kernels write an FP32 result to `dst` and a high/low FP32 pair to `dstDf64`. When `beta` is nonzero, keep the buffers consistent because a nonzero pair takes precedence. Mean, L2 and sum of squares read each row twice within a single dispatch to scale the inputs before reduction. Double-float improves precision but retains FP32 exponent limits.
+Both tensor reductions accept `op` values 0 (sum), 1 (mean), 2 (max), 3 (min), 4 (L2 norm) and 5 (sum of squares). The kernels write an FP32 result to `dst` and a high/low FP32 pair to `dstDf64`. When `beta` is nonzero, keep the buffers consistent because a nonzero pair takes precedence. Sum and mean read the input once, keeping large terms in a separate scaled accumulator. L2 and sum of squares read each row twice within one dispatch to scale before squaring. The shader combines the two weighted terms before restoring their common exponent. A double-float pair still has limited precision and FP32 output range. Near the smallest normal FP32 magnitude, the low word can underflow.
 
 ### `wgDNN` (`shaders/dnn/` — 9 files)
 | Shader | Entry Points | Notes |

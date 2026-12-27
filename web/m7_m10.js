@@ -109,7 +109,7 @@ async function timeGpuOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 1 } = 
       if (d > 0 && Number.isFinite(d)) dts.push(d);
     }
     if (dts.length > 0) {
-      return { medianMs: median(dts), minMs: Math.min(...dts), wallMs, method: `timestamp-query (${repsPerRun}x)` };
+      return { samplesMs: dts, medianMs: median(dts), minMs: Math.min(...dts), wallMs, method: `timestamp-query (${repsPerRun}x)` };
     }
   }
 
@@ -128,7 +128,7 @@ async function timeGpuOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 1 } = 
     times.push((performance.now() - t0) / repsPerRun);
     toDestroy.forEach((u) => u?.destroy?.());
   }
-  return { medianMs: median(times), minMs: Math.min(...times), wallMs: median(times), method: "wall-clock" };
+  return { samplesMs: times, medianMs: median(times), minMs: Math.min(...times), wallMs: median(times), method: "wall-clock" };
 }
 
 function addRow({ milestone, name, size, wgMs, metricStr, cudaKey, refLabel = "Exact Oracle", pctOverride = null, accuracy, pass }) {
@@ -362,29 +362,69 @@ export async function runMilestone8() {
     hSrc[0] = 1e6;
     for (let k = 1; k < K - 1; k++) hSrc[k] = 1e-3;
     hSrc[K - 1] = -1e6;
-    // Exact FP64 sum of the Float32Array inputs (avoids comparing against non-representable f64 1e-3)
-    let exactRow0 = 0.0;
-    for (let k = 0; k < K; k++) exactRow0 += hSrc[k];
+    // Independent compensated FP64 references for every row. In particular,
+    // row 0 has small squared terms between two large ones.
+    const sums = new Float64Array(M), squares = new Float64Array(M);
+    for (let row = 0; row < M; row++) {
+      let sum = 0, sq = 0, carry = 0, carrySq = 0;
+      for (let k = 0; k < K; k++) {
+        const x = hSrc[row * K + k];
+        const y = x - carry, next = sum + y;
+        carry = (next - sum) - y;
+        sum = next;
+        const z = x * x - carrySq, nextSq = sq + z;
+        carrySq = (nextSq - sq) - z;
+        sq = nextSq;
+      }
+      sums[row] = sum;
+      squares[row] = sq;
+    }
 
     const dSrc = uploadBuf(hSrc);
     const dDst = device.createBuffer({ size: M * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     const dDf = device.createBuffer({ size: M * 8, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-
-    const t = await timeGpuOp((enc) => wg.tensor.encodeReduceContig(enc, { mOut: M, kRed: K, src: dSrc, dst: dDst, dstDf64: dDf, op: 0 }), { runs: 10, repsPerRun: 8 });
-    const gbps = (M * K * 4 / (t.medianMs * 1e-3)) / 1e9;
-    const gotDf = await readBuf(dDf, 32 * 8, Float32Array);
-    dSrc.destroy(); dDst.destroy(); dDf.destroy();
-    const row0Val = gotDf[0] + gotDf[1];
-    const relErr = Math.abs(row0Val - exactRow0) / exactRow0;
-    // Condition number is ~5e5 (+1e6 + sum(1e-3) - 1e6): plain f32 loses ~50%, 48-bit df64 floor is ~1e-10!
-    const pass = relErr < 1e-9;
-    m8.reduce_4d_df64 = { ms: t.medianMs, gbps, relErr, repsPerRun: 8, pass };
-    addRow({
-      milestone: "M8", name: "4D Mode Reduce (df64 TwoSum)", size: "64⁴ → 64² (16.8M)",
-      wgMs: t.medianMs, metricStr: `${gbps.toFixed(1)} GB/s`, cudaKey: "cutensor_reduce_16m",
-      accuracy: `df64 relErr=${relErr.toExponential(2)}`, pass,
-    });
-    log(`[M8] 4D df64 Reduce: ${t.medianMs.toFixed(3)} ms (${gbps.toFixed(1)} GB/s), cancellation relErr=${relErr.toExponential(2)}`);
+    const timing = { warmups: 3, runs: 10, repsPerRun: 8 };
+    const modes = [
+      [0, "Sum", "reduce_4d_df64", i => sums[i]],
+      [1, "Mean", "mean_4d_df64", i => sums[i] / K],
+      [5, "SumSq", "sumsq_4d_df64", i => squares[i]],
+      [4, "L2", "l2_4d_df64", i => Math.sqrt(squares[i])],
+    ];
+    try {
+      for (const [op, label, key, reference] of modes) {
+        const params = { mOut: M, kRed: K, src: dSrc, dst: dDst, dstDf64: dDf, op };
+        const t = await timeGpuOp(enc => wg.tensor.encodeReduceContig(enc, params), timing);
+        // Effective throughput counts each logical input once, independent of
+        // internal reads, cache reuse or the number of output words.
+        const inputBytes = hSrc.byteLength;
+        const gbps = inputBytes / (t.medianMs * 1e6);
+        const [got, pairs] = await Promise.all([
+          readBuf(dDst, M * 4, Float32Array), readBuf(dDf, M * 8, Float32Array),
+        ]);
+        let relErr = 0, maxRelErr = 0, worstRow = 0, badRows = 0;
+        for (let row = 0; row < M; row++) {
+          const value = pairs[2 * row] + pairs[2 * row + 1], ref = reference(row);
+          const err = Number.isFinite(value) ? Math.abs(value - ref) / Math.max(Math.abs(ref), 1e-30) : Infinity;
+          if (row === 0) relErr = err; // Preserve the original row-0 metric.
+          if (err > maxRelErr) { maxRelErr = err; worstRow = row; }
+          if (!(err < 1e-9 && got[row] === Math.fround(value))) badRows++;
+        }
+        const pass = badRows === 0;
+        m8[key] = {
+          op, ms: t.medianMs, gbps, inputBytes, method: t.method, samplesMs: t.samplesMs, ...timing,
+          relErr, maxRelErr, worstRow, badRows, rowsChecked: M, pass,
+        };
+        addRow({
+          milestone: "M8", name: `4D Reduce (df64 ${label})`, size: "64⁴ → 64² (16.8M)",
+          wgMs: t.medianMs, metricStr: `${gbps.toFixed(1)} GB/s input`,
+          cudaKey: op === 0 ? "cutensor_reduce_16m" : null, refLabel: "—",
+          accuracy: `max relErr=${maxRelErr.toExponential(2)} · ${M - badRows}/${M}`, pass,
+        });
+        log(`[M8] df64 ${label} ${t.medianMs.toFixed(3)} ms (${gbps.toFixed(1)} GB/s input, ${t.method}), max relErr=${maxRelErr.toExponential(2)}, bad rows=${badRows}`);
+      }
+    } finally {
+      dSrc.destroy(); dDst.destroy(); dDf.destroy();
+    }
   }
 
   // 8.3 General 4D Einstein Contraction "ijkl,klmn->ijmn" [16,16,32,32] x [32,32,16,16]
