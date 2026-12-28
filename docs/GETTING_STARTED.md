@@ -1,6 +1,6 @@
 # Getting Started with `wgnum`
 
-> **Zero-dependency, cross-vendor GPU numerics** (`wgBLAS` · `wgSOLVER` · `wgSPARSE` · `wgFFT` · `wgThrust` · `df64`) running from the **exact same 52 pure-WGSL shaders** in WebGPU browsers (Chrome, Edge, Safari/Firefox WebGPU) and native Rust `wgpu` (NVIDIA, AMD, Intel, Apple Silicon).
+> **Zero-dependency, cross-vendor GPU numerics** (`wgThrust` · `wgBLAS` · `wgSOLVER` · `wgSPARSE` · `wgFFT` · `wgRAND` · `wgTENSOR` · `wgDNN` · `wgGRAPH` · `wgSPATIAL` · `df64`) running from the **exact same 82 pure-WGSL shaders** in WebGPU browsers (Chrome, Edge, Safari/Firefox WebGPU, Android Chrome Vulkan) and native Rust `wgpu` (NVIDIA, Apple Silicon, ARM, AMD, Intel).
 
 If you are coming from **NumPy, SciPy, MATLAB, R, or Fortran** and want to understand *how* to reshape CPU scientific workloads so they fly on a GPU, read **[Thinking in GPU: A Scientist's Guide](THINKING_IN_GPU.md)** right alongside this page!
 
@@ -156,7 +156,7 @@ u.destroy();
 *Use cases: Genetics admixture dating (`DATES`), audio/RF spectrograms, astronomy periodograms, fast 1D convolution.*
 
 ```js
-const n = 4096;       // real samples per signal (power of 2, 64..4096)
+const n = 4096;       // real samples per signal (power of 2, 128..4096)
 const batch = 1024;   // 1,024 independent signals simultaneously!
 const realData = new Float32Array(n * batch);
 for (let i = 0; i < realData.length; i++) realData[i] = Math.sin(i * 0.05);
@@ -212,7 +212,7 @@ u.destroy();
 
 ## 4. Native Rust `wgpu` Quickstart
 
-The `rust/` crate embeds the **exact same 52 `.wgsl` files** via `include_str!` with zero runtime dependencies, plus matching host helpers (`f64_to_df64`, `build_df64_fft_twiddles`, `csr_to_sell32`, `analyze_level_sets`):
+The `rust/` crate embeds the **exact same 82 `.wgsl` files** via `include_str!` with zero runtime dependencies, plus matching host helpers (`f64_to_df64`, `build_df64_fft_twiddles`, `build_sobol32_direction_table`, `parse_einsum_plan`, `csr_to_sell32`, `analyze_level_sets`):
 
 ```toml
 # Cargo.toml
@@ -243,10 +243,12 @@ let sell = csr_to_sell32(rows, &row_ptr, &col_idx, &vals);
 let schedule = analyze_level_sets(rows, &lower_row_ptr, &lower_col_idx);
 ```
 
-Run the built-in `naga` validator test suite at any time to confirm all 52 `.wgsl` shaders parse and validate cleanly:
+Run the built-in `naga` validator test suite at any time to confirm all 82 `.wgsl` shaders parse and validate cleanly:
 ```bash
 cd rust && cargo test
 ```
+
+And to verify or fuzz your live WebGPU hardware directly in the browser, run `bun run web/server.ts` and open `/verify.html` (15-test FP64 verification), `/fuzz.html` (live 10-pillar property-based fuzzer & automatic shrinker), or `/bench.html` (complete M0–M11 hardware benchmark suite with Mobile-Safe mode).
 
 ---
 

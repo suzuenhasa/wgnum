@@ -31,6 +31,13 @@ Complete lookup reference for the **Browser/Bun JS/TS SDK (`sdk/`)**, **Native R
   - `wg.getSource(relPath)` / `wg.getModule(group, name)` / `wg.getPipeline(group, name, entryPoint)`
   - **`wg.detectDf64Capabilities()`**: Runs `core/df64_canary.wgsl` once per device (cached) and returns `{ hasFusedFma, hasGuardedTwoSum, dekkerFallbackSafe, source }`. Automatically selects Dekker splitting on unfused-FMA backends (e.g. SwiftShader) whenever `useFma` is omitted.
 
+### Property-Based Testing & Automatic Shrinking (`@suzuenhasa/wgnum/propcheck`)
+Zero-dependency property-checking module ([`sdk/propcheck.js`](../sdk/propcheck.js), typed in [`sdk/propcheck.d.ts`](../sdk/propcheck.d.ts)) powering both `sdk/propcheck.test.js` (Bun) and the live browser GPU fuzzer at `/fuzz.html`:
+- **`createRng(seed)`**: Deterministic `mulberry32` 32-bit seeded PRNG (`u32`, `f64`, `int`, `bool`, `pick`).
+- **`gen`**: Composable generators with automatic shrinking — `constant`, `bool`, `int`, `oneOf`, `f32`, `extremeF32`, `array`, `f32Array`, `permutation`, `record`, `tuple`, `chain`.
+- **`checkProperty({ name, gen, prop, trials, seed, maxShrinks, onProgress })`** / **`assertProperty(opts)`**: Sync or async property runner that automatically delta-shrinks any failing input down to a minimal seed-reproducible counterexample.
+- **Browser Test & Benchmark Harnesses (`web/`):** `/verify.html` (15-test cross-vendor verification), `/fuzz.html` (10-pillar live GPU property fuzzer with 106-bit compensated Neumaier FP64 oracles & shrinker demo), `/bench.html` (unified M0–M11 hardware benchmark suite with auto-detected Mobile-Safe pacing mode).
+
 ### High-Level Compute Encoders & Turnkey Orchestrators (160+ methods across 10 namespaces)
 Every encoder writes its uniform buffer(s), encodes compute passes onto your `GPUCommandEncoder`, and returns a handle with `.destroy()` to release created uniform/scratch buffers after queue submission. High-level `solve*` / `run*` / `spgemmCsr` / `queryRadiusLists` methods orchestrate multi-pass GPU workflows end-to-end.
 

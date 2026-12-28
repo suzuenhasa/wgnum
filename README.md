@@ -34,7 +34,8 @@ Host helpers included in both `sdk/` and `rust/`: `f64ToDf64` / `packDf64Array` 
 ## Design notes
 
 - **No cross-workgroup spin-waits:** WebGPU does not guarantee forward progress across workgroups. Scan, radix sort, triangular solves (`SpSV`, `IC(0)`), graph coloring, and LBVH AABB refit use multi-pass, topological level-set, or double-buffered wavefront schedules so they do not deadlock across vendors.
-- **Emulated extended precision (`df64`):** WebGPU lacks native `f64` compute. `df64` pairs two `f32` values (`~48`-bit mantissa, `~14` decimal digits) with runtime-uniform anti-reassociation guards. On first `df64` use, the SDK runs a small FMA canary (`detectDf64Capabilities()`) and automatically falls back to Veltkamp–Dekker splitting on backends that do not fuse `fma` (such as SwiftShader).
+- **Emulated extended precision (`df64`):** WebGPU lacks native `f64` compute. `df64` pairs two `f32` values (`~48`-bit mantissa, `~14` decimal digits) using an integer-domain XOR anti-reassociation barrier (`bitcast<f32>(bitcast<u32>(x) ^ zmask)`) and hoisted `use_fma` loops — hardened against both Apple Metal `-ffast-math` TwoSum folding and ARM Mali Vulkan FMA codegen quirks. On first `df64` use, the SDK runs a small FMA canary (`detectDf64Capabilities()`) and automatically falls back to Veltkamp–Dekker splitting on backends that do not fuse `fma` (such as SwiftShader).
+- **Property-based testing & automatic shrinking:** `@suzuenhasa/wgnum/propcheck` (`sdk/propcheck.js`) provides seeded randomized generators with automatic delta-shrinking for both Bun host tests (`sdk/propcheck.test.js`) and live 10-pillar WebGPU kernel fuzzing (`web/fuzz.html`).
 - **Single WGSL source of truth:** All `82` `.wgsl` files in `shaders/` are packaged into both `@suzuenhasa/wgnum` (`sdk/`) and the standalone `wgnum` Rust crate (`rust/`), with automated tests asserting byte-for-byte parity (`naga` validates all 82 shaders; `core::strip_enable_subgroups` bridges upstream `gfx-rs/wgpu#5555` for the 2 optional `enable subgroups;` modules).
 - **100% baseline `16 KiB` WebGPU portability:** Every SDK encoder runs within WebGPU's guaranteed `16,384`-byte workgroup storage and `8`-storage-buffer-per-stage limits. Where wider `64`-column panel shaders exist for desktop throughput (`gesvdj_batched_16`, `potrf_diag_64`, `strsm_rlt_diag`, `strsm_lln_unit_64`), the SDK automatically routes default-limit devices to dedicated `≤ 10 KiB` equivalents (`gesvdj_batched_16_16k`, `potrf_diag_32`, `strsm_rlt_diag_32`, `strsm_lln_unit_32`).
 
@@ -90,6 +91,19 @@ let fft_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
 let sell = csr_to_sell32(rows, &row_ptr, &col_idx, &vals);
 let sched = analyze_level_sets(rows, &l_row_ptr, &l_col_idx);
 ```
+
+## Cross-Vendor Hardware Verification
+
+All archived verification & complete M0–M11 benchmark JSONs live in [`benchmarks/`](benchmarks/):
+
+| GPU / Backend | Subgroups | `/verify.html` | `/bench.html` (M0–M11) | GPU Errors | Archived Reports |
+|---|---|---|---|---:|---|
+| **NVIDIA RTX 2070** (Dawn / DX12, Windows) | 32-wide (`warp32_subgroups`) | **15 / 15 PASS** | **76 / 76 PASS** (`33.7 s`) | `0` | [`verify`](benchmarks/webgpu_rtx2070_verify.json) · [`complete`](benchmarks/webgpu_rtx2070_complete.json) |
+| **Apple M5 Pro** (Metal, macOS VM) | 32-wide (`warp32_subgroups`) | **15 / 15 PASS** | **76 / 76 PASS** (`21.1 s`) | `0` | [`verify`](benchmarks/webgpu_apple_m5_pro_vm_verify.json) · [`complete`](benchmarks/webgpu_apple_m5_pro_vm_complete.json) |
+| **ARM Valhall** (Vulkan, Android) | 16-wide (`generic_subgroups`) | **15 / 15 PASS** | **74 / 74 PASS** (`78.2 s`, `mobile-safe`) | `0` | [`verify`](benchmarks/webgpu_arm_valhall_android_verify.json) · [`complete`](benchmarks/webgpu_arm_valhall_android_complete.json) |
+| **Chromium SwiftShader** (CPU Vulkan) | 4-wide (Dekker fallback) | **15 / 15 PASS** | Functional verification | `0` | Independent CI / review runs |
+
+*Independent reports on **AMD Radeon** and **Intel Arc / iGPU** hardware are welcome via Issues or PRs!*
 
 ## Benchmarks (RTX 2070)
 
@@ -192,9 +206,9 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 ├── THE_WEBGPU_JOURNEY.md   # Full M0–M10 benchmark tables and notes
 ├── docs/                   # Guides, API reference, and module parity specs
 ├── shaders/                # 82 pure-WGSL shaders (core, blas, solver, sparse, fft, rand, tensor, dnn, graph, spatial, demos)
-├── sdk/                    # Zero-dependency JS/TS SDK and tests
+├── sdk/                    # Zero-dependency JS/TS SDK, propcheck fuzzer, and Bun tests
 ├── rust/                   # Native Rust wgpu crate sharing ../shaders + naga validation tests
 ├── examples/               # 11 standalone runnable HTML/JS examples
-├── web/                    # Local Bun server and interactive benchmark/demo pages
-└── benchmarks/             # CUDA oracle benchmarks and recorded RTX 2070 WebGPU JSON outputs
+├── web/                    # Local Bun server, /bench.html, /verify.html, /fuzz.html, and demos
+└── benchmarks/             # CUDA oracles & archived RTX 2070, Apple M5 Pro, and ARM Valhall JSON reports
 ```
