@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="icon" href="data:," />
+  <title>wgnum — WebGPU Property-Based Fuzzer &amp; Automatic Shrinker</title>
+  <style>
+    :root {
+      --bg: #0b1020; --card: #121a30; --border: #243154;
+      --fg: #e7eefc; --muted: #93a4c7; --accent: #38bdf8;
+      --ok: #34d399; --fail: #fb7185; --warn: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 24px; background: var(--bg); color: var(--fg);
+      font: 14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    .wrap { max-width: 1180px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 24px; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); margin: 0 0 16px; }
+    .nav { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 14px; font-size: 13px; }
+    .nav a { color: var(--accent); text-decoration: none; font-weight: 600; }
+    .nav a:hover { text-decoration: underline; }
+    .bar {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+      margin-bottom: 16px; background: var(--card); border: 1px solid var(--border);
+      border-radius: 10px; padding: 12px;
+    }
+    button {
+      background: var(--accent); color: #061322; border: 0; border-radius: 8px;
+      padding: 9px 15px; font-weight: 700; cursor: pointer; font-size: 13px;
+    }
+    button.sec { background: #1c2847; color: var(--fg); border: 1px solid var(--border); }
+    button.warn { background: #3b2610; color: var(--warn); border: 1px solid #6b4518; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    label.ctrl { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+    input[type="number"], input[type="text"] {
+      background: #080d1a; color: var(--fg); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 8px; font: 13px ui-monospace, SFMono-Regular, Menlo, monospace;
+      width: 110px;
+    }
+    input#inp-trials { width: 68px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+    }
+    .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .v { font-size: 17px; font-weight: 700; margin-top: 4px; word-break: break-word; }
+    .ok { color: var(--ok); } .fail { color: var(--fail); } .warn-txt { color: var(--warn); }
+    .checks {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+      gap: 8px; margin-bottom: 16px;
+    }
+    .chk-item {
+      display: flex; align-items: center; gap: 8px; background: var(--card);
+      border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px;
+      font-size: 12px; cursor: pointer;
+    }
+    .chk-item code { color: var(--accent); font-weight: 700; }
+    table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+    th, td { padding: 9px 11px; border-bottom: 1px solid var(--border); text-align: left; font-size: 13px; vertical-align: top; }
+    th { background: #16213c; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
+    tr:last-child td { border-bottom: 0; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #c7ddff; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-weight: 700; font-size: 11px; }
+    .pill.pass { background: rgba(52,211,153,.15); color: var(--ok); }
+    .pill.fail { background: rgba(251,113,133,.15); color: var(--fail); }
+    .pill.run  { background: rgba(56,189,248,.15); color: var(--accent); }
+    .shrink-box {
+      margin-top: 6px; padding: 8px; background: #080d1a; border: 1px solid #4c1d2e;
+      border-radius: 6px; font: 11.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: #fecdd3;
+      white-space: pre-wrap; word-break: break-word;
+    }
+    pre#jsonOut {
+      background: #080d1a; border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px; max-height: 280px; overflow: auto; font-size: 12px; color: #b7c9ea;
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>wgnum — WebGPU Property-Based Fuzzer &amp; Automatic Shrinker</h1>
+  <p class="sub">
+    Adversarially fuzzes live WebGPU shaders across randomized irregular shapes, strides, permutations, and extreme IEEE-754 magnitudes against FP64 CPU oracles — automatically shrinking any failure to a minimal deterministic counterexample.
+  </p>
+
+  <div class="nav">
+    <a href="/bench.html">⚡ Complete M0–M11 Benchmark</a>
+    <a href="/verify.html">✅ 15-Test Cross-Vendor Verification</a>
+    <a href="/">🏟️ Live Arena</a>
+  </div>
+
+  <div class="bar">
+    <button id="btnRun">▶ Run Property Fuzzer</button>
+    <button id="btnFaultDemo" class="warn" title="Deliberately injects a bug into SGEMM alpha scaling to demonstrate automatic delta-shrinking on your GPU">🧪 Shrinker Fault-Injection Demo</button>
+    <button id="btnNewSeed" class="sec" title="Pick a fresh random seed">🎲 Random Seed</button>
+    <label class="ctrl">Seed: <input id="inp-seed" type="number" value="20261228" /></label>
+    <label class="ctrl">Trials/prop: <input id="inp-trials" type="number" min="1" max="200" value="12" /></label>
+    <label class="ctrl"><input id="chk-mobile-safe" type="checkbox" /> 📱 Mobile-Safe</label>
+    <button id="btnCopy" class="sec" disabled>📋 Copy JSON</button>
+    <button id="btnDownload" class="sec" disabled>⬇ Download JSON</button>
+  </div>
+
+  <div class="checks" id="propGrid"></div>
+
+  <div class="grid">
+    <div class="card"><div class="k">GPU Adapter</div><div class="v" id="hwAdapter">—</div></div>
+    <div class="card"><div class="k">df64 Canary / Subgroups</div><div class="v" id="hwCanary">—</div></div>
+    <div class="card"><div class="k">Status / Progress</div><div class="v" id="hwStatus">Ready</div></div>
+    <div class="card"><div class="k">GPU Errors / Result</div><div class="v" id="hwResult">—</div></div>
+  </div>
+
+  <table>
+    <thead>
+      <tr><th>Pillar</th><th>Property</th><th>Trials / Metric &amp; Minimal Counterexample</th><th>Time</th><th>Status</th></tr>
+    </thead>
+    <tbody id="tbody"></tbody>
+  </table>
+
+  <h3 style="margin:18px 0 8px;font-size:14px;color:var(--muted);">Reproducible JSON Report</h3>
+  <pre id="jsonOut">Click "Run Property Fuzzer" to fuzz all 10 WebGPU pillars directly on your GPU.</pre>
+</div>
+
+<script type="module" src="/fuzz.js"></script>
+</body>
+</html>

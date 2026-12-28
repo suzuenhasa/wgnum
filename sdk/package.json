@@ -11,16 +11,22 @@
       "import": "./index.js"
     },
     "./manifest": "./manifest.js",
+    "./propcheck": {
+      "types": "./propcheck.d.ts",
+      "import": "./propcheck.js"
+    },
     "./shaders/*": "./shaders/*"
   },
   "files": [
     "index.js",
     "index.d.ts",
     "manifest.js",
+    "propcheck.js",
+    "propcheck.d.ts",
     "shaders/**/*.wgsl"
   ],
   "scripts": {
-    "test": "bun test ./sdk.test.js",
+    "test": "bun test ./sdk.test.js ./propcheck.test.js",
     "prepack": "node ./scripts/sync_shaders.mjs copy",
     "postpack": "node ./scripts/sync_shaders.mjs clean"
   },

@@ -1,5 +1,8 @@
 # `wgnum`
 
+> [!WARNING]
+> **Still very early (`v0.2.x` — active development):** APIs and shader internals may change, and WebGPU shader compiler behavior varies across GPU vendors and drivers. If you hit a bug, numerical discrepancy, or driver quirk on your hardware, please [report it in Issues](https://github.com/suzuenhasa/wgnum/issues) (attaching the JSON export from `/verify.html`, `/fuzz.html`, or `/bench.html` helps hugely!) or open a PR!
+
 A zero-dependency WebGPU numerical computing library written in pure WGSL (`82` shaders), with a browser/Bun JavaScript & TypeScript SDK (`sdk/`) and a native Rust `wgpu` crate (`rust/`) sharing the same shader source.
 
 Built by `@suzuenhasa`.
@@ -8,7 +11,7 @@ Built by `@suzuenhasa`.
 
 `wgnum` provides reusable GPU compute kernels for numerical linear algebra, dense and sparse solvers, FFTs, random number generation, tensor operations, neural network primitives, graph algorithms, spatial indexing, and emulated double-precision (`df64`) arithmetic. It is designed for browser applications and native `wgpu` programs that need local GPU computation across vendors without requiring CUDA or a remote compute server.
 
-The library implements partial equivalents of NVIDIA's CUDA math ecosystem. Kernels are verified against FP64 CPU references or CUDA baselines on an RTX 2070 (Dawn/DX12), statically validated with Rust `naga`, and functionally tested on Chromium SwiftShader. Performance numbers are hardware- and driver-dependent and have not yet been benchmarked across AMD, Intel, or Apple Silicon GPUs.
+The library implements partial equivalents of NVIDIA's CUDA math ecosystem. Kernels are verified against FP64 CPU references or CUDA baselines on **NVIDIA RTX 2070 (Dawn/DX12)**, **Apple M5 Pro (Metal)**, **ARM Valhall (Vulkan, Android)**, and **Chromium SwiftShader**, and statically validated with Rust `naga`. Performance numbers are hardware- and driver-dependent; independent AMD and Intel GPU verification reports are very welcome!
 
 ## Modules
 
@@ -41,7 +44,9 @@ Host helpers included in both `sdk/` and `rust/`: `f64ToDf64` / `packDf64Array` 
 ```bash
 bun run web/server.ts
 ```
-- `http://localhost:8787/verify.html` — **1-click cross-vendor verification page**: runs independent FP64-checked tests across all 10 pillars + strict `16 KiB` baseline device portability and exports a shareable JSON hardware/accuracy report
+- `http://localhost:8787/verify.html` — **1-click cross-vendor verification page**: runs 15 independent FP64-checked tests across all 10 pillars + strict `16 KiB` baseline device portability and exports a shareable JSON hardware/accuracy report
+- `http://localhost:8787/fuzz.html` — **live WebGPU property-based fuzzer & automatic shrinker**: fuzzes all 10 pillars with randomized irregular shapes, strides, and extreme IEEE-754 magnitudes against 106-bit compensated FP64 oracles, shrinking any failure to a minimal seed-reproducible counterexample
+- `http://localhost:8787/bench.html` — **complete M0–M11 hardware benchmark suite** (with auto-detected Mobile-Safe pacing mode) and shareable JSON export
 - `http://localhost:8787/examples/` — 11 standalone HTML examples (4 CPU-to-GPU tutorials and 7 interactive 3D/physics demos: spectral ocean, spectral prism/diamond ray tracer, 65K galaxy collision, volumetric clouds, 32K starling murmuration, 24K SPH liquid tank, and 131K Drucker–Prager wet sandcastle & crashing ocean surf)
 - `http://localhost:8787/` — M0–M6 interactive demos and benchmark suite
 - `http://localhost:8787/m7_m10.html` — M7–M10 verification and benchmark suite
