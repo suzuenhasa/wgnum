@@ -1,0 +1,160 @@
+{
+  "tool": "@suzuenhasa/wgnum cross-vendor verification",
+  "timestamp": "2026-12-28T15:49:55.238Z",
+  "userAgent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36",
+  "adapter": {
+    "vendor": "arm",
+    "architecture": "valhall",
+    "device": "unknown",
+    "description": "unknown",
+    "features": [
+      "timestamp-query",
+      "shader-f16",
+      "subgroups",
+      "float32-filterable"
+    ],
+    "limits": {
+      "maxComputeWorkgroupStorageSize": 32768,
+      "maxStorageBuffersPerShaderStage": 16,
+      "maxBufferSize": 4294967292
+    },
+    "df64Canary": {
+      "hasFusedFma": true,
+      "hasGuardedTwoSum": true,
+      "dekkerFallbackSafe": true,
+      "fmaProdLo": 5.960464477539063e-8,
+      "dekkerProdLo": 5.960464477539063e-8,
+      "source": "gpu-canary"
+    }
+  },
+  "summary": {
+    "passed": 15,
+    "total": 15,
+    "allPass": true,
+    "totalMs": 11164.6
+  },
+  "results": [
+    {
+      "pillar": "wgThrust",
+      "name": "Arbitrary-N Scan, F32 Radix Sort KV, Unique & Reduce-by-Key",
+      "pass": true,
+      "ms": 558.5,
+      "metric": "scanDiff=0, sortErr=0, uniqueOk=true, rbk=[6,30,4]",
+      "details": {}
+    },
+    {
+      "pillar": "wgBLAS",
+      "name": "df64 GEMM (1e-15), df64 DOT Cancellation, TRSM & Complex CGEMM",
+      "pass": true,
+      "ms": 484.9,
+      "metric": "df64=3.46e-15, dotErr=0.0e+0, trsm=8.1e-8, cgemm=8.29e-8",
+      "details": {}
+    },
+    {
+      "pillar": "wgSOLVER",
+      "name": "Indefinite LDL^T (2x2 Pivots), Turnkey LU+df64 Refine & Rank-Deficient Thin SVD",
+      "pass": true,
+      "ms": 1353.7,
+      "metric": "ldlt=4.4e-8, lu=2.5e-8, thinSVD=2.2e-7, orthoU=1.5e-7, orthoV=1.8e-7",
+      "details": {}
+    },
+    {
+      "pillar": "wgSPARSE",
+      "name": "Non-Symmetric BiCGSTAB, Unlimited CSR SpGEMM (>64 cols) & Checked gtsv2",
+      "pass": true,
+      "ms": 1222.8,
+      "metric": "BiCGSTAB=4.9e-7, SpGEMM=3.3e-8, wide80=80/100, gtsv=[0,1]",
+      "details": {}
+    },
+    {
+      "pillar": "wgFFT",
+      "name": "Bluestein Prime-127 & 70001, Four-Step 4096 & df64 1024 (1e-15)",
+      "pass": true,
+      "ms": 833,
+      "metric": "p127=3.5e-7, p70001=3.0e-7, 4096=6.3e-8, df64=6.0e-14",
+      "details": {}
+    },
+    {
+      "pillar": "wgRAND",
+      "name": "Bit-Exact Philox4x32-10, Gamma, Binomial & Categorical",
+      "pass": true,
+      "ms": 402.1,
+      "metric": "bitDiffs=0, gam=6.016, bin=4.009, cat0=0 (0)",
+      "details": {}
+    },
+    {
+      "pillar": "wgTENSOR",
+      "name": "Turnkey TTGT einsum(\"bhqd,bhkd->bhqk\")",
+      "pass": true,
+      "ms": 260.5,
+      "metric": "relL2=5.60e-8",
+      "details": {}
+    },
+    {
+      "pillar": "wgDNN",
+      "name": "FlashAttention-2 Fwd+Bwd (GQA, Causal) & LayerNorm Backward",
+      "pass": true,
+      "ms": 823.2,
+      "metric": "O=6.3e-8, dQ=1.9e-7, dK=2.4e-7, dV=1.4e-7, lnBwd=1.7e-5",
+      "details": {}
+    },
+    {
+      "pillar": "wgGRAPH",
+      "name": "GPU CSR Transpose & Zero-Sync Dangling-Sink PageRank",
+      "pass": true,
+      "ms": 267,
+      "metric": "rank=[0.35088, 0.64912] (exact 0.35088/0.64912)",
+      "details": {}
+    },
+    {
+      "pillar": "wgSPATIAL",
+      "name": "LBVH (31-pt), Radius CSR Lists, 6D k-NN, Multi-Polygon & WGS-84",
+      "pass": true,
+      "ms": 609.1,
+      "metric": "radEdges=89, 6Ddiff=0, holeOk=true, NYC-LON=5585.23km",
+      "details": {}
+    },
+    {
+      "pillar": "Portability",
+      "name": "Strict Baseline 16 KiB Device (SVD16 + Cholesky + FA2 D128 + LN Bwd)",
+      "pass": true,
+      "ms": 1642.1,
+      "metric": "lim=16384B, svd16=1.8e-8, chol40=3.8e-8, fa128=9.4e-8, lnBwd=ok",
+      "details": {}
+    },
+    {
+      "pillar": "Regressions",
+      "name": "9 Adversarial Cases (Q4 Embed, LN, Poles, Sobol64, RepPen, 4Kx1K FFT, TRSM, 1e-32 LU, KV)",
+      "pass": true,
+      "ms": 744.3,
+      "metric": "q4=true, ln=true, geoMax=0.2m, sob=true, rep=true, trsm=true, lu=true, kv=true",
+      "details": {}
+    },
+    {
+      "pillar": "LLM/Subgroups",
+      "name": "Q4 Linear, Fused RMSNorm+Gate+Up+SwiGLU & D=128 FlashDecoding",
+      "pass": true,
+      "ms": 362.3,
+      "metric": "sg[16..16], q4=1.1e-7, swi=2.2e-7, rmsSwi=2.2e-7, dec128=1.2e-7",
+      "details": {}
+    },
+    {
+      "pillar": "Storage",
+      "name": "Offset RMSNorm, FFT scratch and permuted einsum with beta",
+      "pass": true,
+      "ms": 421.9,
+      "metric": "rms=true, fft1=true, fft3=true, einsum=true",
+      "details": {}
+    },
+    {
+      "pillar": "wgTENSOR",
+      "name": "Reduction precision, cancellation and dynamic range",
+      "pass": true,
+      "ms": 455.6,
+      "metric": "48/48 reductions",
+      "details": {
+        "failures": []
+      }
+    }
+  ]
+}

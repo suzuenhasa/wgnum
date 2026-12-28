@@ -44,38 +44,42 @@ var<workgroup> sm_u1: array<u32, 64>;
 var<workgroup> sm_scalar_f: f32;
 
 // ---------------- df64 helpers (with runtime FMA / Veltkamp-Dekker fallback) ----------------
-fn keep_s(x: f32, z0: f32) -> f32 {
-  return bitcast<f32>(bitcast<u32>(x) ^ (bitcast<u32>(z0) & 0x7fffffffu));
+var<private> _zm_sv: u32 = 0u;
+
+fn keep_s(x: f32) -> f32 {
+  return bitcast<f32>(bitcast<u32>(x) ^ _zm_sv);
 }
 
-fn two_sum_s(a: f32, b: f32, z0: f32) -> vec2<f32> {
-  let s = keep_s(a + b, z0);
-  let bb = keep_s(s - a, z0);
-  let e = keep_s(a - keep_s(s - bb, z0), z0) + keep_s(b - bb, z0);
+fn two_sum_s(a: f32, b: f32) -> vec2<f32> {
+  let s = keep_s(a + b);
+  let bb = keep_s(s - a);
+  let e = keep_s(a - keep_s(s - bb)) + keep_s(b - bb);
   return vec2<f32>(s, e);
 }
 
-fn two_prod_s(a: f32, b: f32, z0: f32, use_fma: u32) -> vec2<f32> {
-  let p = keep_s(a * b, z0);
-  if (use_fma != 0u) {
-    return vec2<f32>(p, fma(a, b, -p));
-  }
+fn two_prod_s_fma(a: f32, b: f32) -> vec2<f32> {
+  let p = keep_s(a * b);
+  return vec2<f32>(p, fma(a, b, -p));
+}
+
+fn two_prod_s_dekker(a: f32, b: f32) -> vec2<f32> {
+  let p = keep_s(a * b);
   const SPLIT: f32 = 4097.0;
-  let ca = keep_s(SPLIT * a, z0);
-  let ahi = keep_s(ca - keep_s(ca - a, z0), z0);
-  let alo = keep_s(a - ahi, z0);
-  let cb = keep_s(SPLIT * b, z0);
-  let bhi = keep_s(cb - keep_s(cb - b, z0), z0);
-  let blo = keep_s(b - bhi, z0);
-  let e = keep_s(keep_s(keep_s(ahi * bhi - p, z0) + ahi * blo, z0) + alo * bhi, z0) + alo * blo;
+  let ca = keep_s(SPLIT * a);
+  let ahi = keep_s(ca - keep_s(ca - a));
+  let alo = keep_s(a - ahi);
+  let cb = keep_s(SPLIT * b);
+  let bhi = keep_s(cb - keep_s(cb - b));
+  let blo = keep_s(b - bhi);
+  let e = keep_s(keep_s(keep_s(ahi * bhi - p) + ahi * blo) + alo * bhi) + alo * blo;
   return vec2<f32>(p, e);
 }
 
-fn df_add_s(a: vec2<f32>, b: vec2<f32>, z0: f32) -> vec2<f32> {
-  let s = two_sum_s(a.x, b.x, z0);
-  let t = two_sum_s(a.y, b.y, z0);
-  let c = two_sum_s(s.x, s.y + t.x, z0);
-  return two_sum_s(c.x, c.y + t.y, z0);
+fn df_add_s(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+  let s = two_sum_s(a.x, b.x);
+  let t = two_sum_s(a.y, b.y);
+  let c = two_sum_s(s.x, s.y + t.x);
+  return two_sum_s(c.x, c.y + t.y);
 }
 
 // ============================================================================
@@ -359,13 +363,20 @@ fn refine_residual_df64(@builtin(global_invocation_id) gid: vec3<u32>) {
   let ldX = sp.p4;
   let ldB = sp.p5;
   let use_fma = sp.p6;
-  let z0 = sp.f0;
+  _zm_sv = bitcast<u32>(sp.f0) & 0x7fffffffu;
 
   var acc = vec2<f32>(in2[r * ldB + c], 0.0);
   let a_off = r * ldA;
-  for (var k = 0u; k < N; k = k + 1u) {
-    let prod = two_prod_s(-in0[a_off + k], in1[k * ldX + c], z0, use_fma);
-    acc = df_add_s(acc, prod, z0);
+  if (use_fma != 0u) {
+    for (var k = 0u; k < N; k = k + 1u) {
+      let prod = two_prod_s_fma(-in0[a_off + k], in1[k * ldX + c]);
+      acc = df_add_s(acc, prod);
+    }
+  } else {
+    for (var k = 0u; k < N; k = k + 1u) {
+      let prod = two_prod_s_dekker(-in0[a_off + k], in1[k * ldX + c]);
+      acc = df_add_s(acc, prod);
+    }
   }
   out0[r * nrhs + c] = acc.x + acc.y;
 }

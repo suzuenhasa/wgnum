@@ -38,13 +38,16 @@ function passDesc(sTs, eTs) {
 
 // Bracketed GPU hardware timestamp timer (beats 65.5 us DX12 quantization cleanly!)
 async function timeBracketed(device, hasTimestamp, { label, recordOnce, reps = 1, warmups = 3, runs = 8 }) {
-  const isHeavy = reps <= 1 || label.includes("syevdx");
+  const mob = Boolean(globalThis.__wgnumMobileSafe);
+  if (mob) { warmups = 1; runs = Math.min(runs, 3); reps = 1; }
+  const isHeavy = mob || reps <= 1 || label.includes("syevdx");
   if (isHeavy) {
     for (let w = 0; w < warmups; w++) {
       const enc = device.createCommandEncoder({ label: `${label}-w${w}` });
       for (let k = 0; k < reps; k++) recordOnce(enc, null, null);
       device.queue.submit([enc.finish()]);
       await device.queue.onSubmittedWorkDone();
+      if (mob) await new Promise((r) => setTimeout(r, 16));
     }
   } else {
     const warmReps = Math.min(96, Math.max(warmups * reps, reps * 4));
@@ -60,6 +63,7 @@ async function timeBracketed(device, hasTimestamp, { label, recordOnce, reps = 1
     const rdBuf = device.createBuffer({ size: runs * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
 
     const t0 = performance.now();
+    let yieldMs = 0;
     if (isHeavy) {
       for (let r = 0; r < runs; r++) {
         const enc = device.createCommandEncoder({ label: `${label}-r${r}` });
@@ -74,6 +78,7 @@ async function timeBracketed(device, hasTimestamp, { label, recordOnce, reps = 1
         }
         device.queue.submit([enc.finish()]);
         if (reps <= 1) await device.queue.onSubmittedWorkDone();
+        if (mob) { const yt = performance.now(); await new Promise((res) => setTimeout(res, 16)); yieldMs += performance.now() - yt; }
       }
     } else {
       const enc = device.createCommandEncoder({ label: `${label}-timed` });
@@ -89,7 +94,7 @@ async function timeBracketed(device, hasTimestamp, { label, recordOnce, reps = 1
       device.queue.submit([enc.finish()]);
     }
     await device.queue.onSubmittedWorkDone();
-    const wallTot = performance.now() - t0;
+    const wallTot = Math.max(0, performance.now() - t0 - yieldMs);
 
     await rdBuf.mapAsync(GPUMapMode.READ);
     const ts = new BigUint64Array(rdBuf.getMappedRange().slice(0));
@@ -116,6 +121,7 @@ async function timeBracketed(device, hasTimestamp, { label, recordOnce, reps = 1
       device.queue.submit([enc.finish()]);
       await device.queue.onSubmittedWorkDone();
       msArr.push((performance.now() - t0) / reps);
+      if (mob) await new Promise((r) => setTimeout(r, 16));
     }
     const sorted = [...msArr].sort((a, b) => a - b);
     return { method: "wall-clock", medianMs: median(msArr), minMs: sorted[0], p95Ms: sorted[sorted.length - 1], wallMsPerRep: median(msArr) };

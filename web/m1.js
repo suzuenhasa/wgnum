@@ -43,12 +43,15 @@ function f64ToDf64(x) {
 // Bracketed GPU timer: wraps `innerReps` dispatches inside ONE timestamp start/end pair
 // to divide Chrome's 65.5 us privacy quantization by `innerReps`!
 async function timeBracketed(device, hasTimestamp, { label, recordPasses, warmups = 3, bursts = 5, innerReps = 5 }) {
+  const mob = Boolean(globalThis.__wgnumMobileSafe);
+  if (mob) { warmups = 1; bursts = Math.min(bursts, 3); innerReps = Math.min(innerReps, 2); }
   // Warmup
   {
     const enc = device.createCommandEncoder({ label: `${label}-warm` });
     for (let i = 0; i < warmups; i++) recordPasses(enc, null, null);
     device.queue.submit([enc.finish()]);
     await device.queue.onSubmittedWorkDone();
+    if (mob) await new Promise((r) => setTimeout(r, 16));
   }
 
   if (hasTimestamp) {
@@ -63,6 +66,7 @@ async function timeBracketed(device, hasTimestamp, { label, recordPasses, warmup
     });
 
     const t0 = performance.now();
+    let yieldMs = 0;
     for (let b = 0; b < bursts; b++) {
       const enc = device.createCommandEncoder({ label: `${label}-b${b}` });
       for (let r = 0; r < innerReps; r++) {
@@ -75,9 +79,10 @@ async function timeBracketed(device, hasTimestamp, { label, recordPasses, warmup
         enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, bursts * 16);
       }
       device.queue.submit([enc.finish()]);
+      if (mob) { await device.queue.onSubmittedWorkDone(); const yt = performance.now(); await new Promise((res) => setTimeout(res, 16)); yieldMs += performance.now() - yt; }
     }
     await device.queue.onSubmittedWorkDone();
-    const wallTotal = performance.now() - t0;
+    const wallTotal = Math.max(0, performance.now() - t0 - yieldMs);
 
     await readBuf.mapAsync(GPUMapMode.READ);
     const ts = new BigUint64Array(readBuf.getMappedRange().slice(0));
@@ -106,6 +111,7 @@ async function timeBracketed(device, hasTimestamp, { label, recordPasses, warmup
       device.queue.submit([enc.finish()]);
       await device.queue.onSubmittedWorkDone();
       perRepMs.push((performance.now() - t0) / innerReps);
+      if (mob) await new Promise((r) => setTimeout(r, 16));
     }
     return {
       method: "wall-clock",

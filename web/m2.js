@@ -43,9 +43,11 @@ function passDesc(sTs, eTs) {
 
 // Exact timestamp timer supporting restore-before-each-run (crucial for in-place potrf/getrf!)
 async function timeSolverRuns(device, hasTimestamp, { label, restore, recordOnce, warmups = 2, runs = 6 }) {
+  const mob = Boolean(globalThis.__wgnumMobileSafe);
+  if (mob) { warmups = 1; runs = Math.min(runs, 3); }
   // Only batch continuous multi-pass encoders on fast batched solvers; large single-matrix
-  // 1024/2048 Cholesky/LU solves drain per run to avoid TDR and avoid over-warming 30-120 ms solves.
-  const drainPerRun = !label.includes("batched");
+  // 1024/2048 Cholesky/LU solves (and mobile-safe mode) drain per run to stay smooth & TDR-safe.
+  const drainPerRun = mob || !label.includes("batched");
   if (drainPerRun) {
     for (let w = 0; w < warmups; w++) {
       const enc = device.createCommandEncoder({ label: `${label}-w${w}` });
@@ -53,6 +55,7 @@ async function timeSolverRuns(device, hasTimestamp, { label, restore, recordOnce
       recordOnce(enc, null, null);
       device.queue.submit([enc.finish()]);
       await device.queue.onSubmittedWorkDone();
+      if (mob) await new Promise((res) => setTimeout(res, 16));
     }
   } else {
     // Submit continuous back-to-back warmup passes in ONE encoder so GPU clocks boost into P0,
@@ -73,6 +76,7 @@ async function timeSolverRuns(device, hasTimestamp, { label, restore, recordOnce
     const rdBuf = device.createBuffer({ size: runs * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
 
     const t0 = performance.now();
+    let yieldMs = 0;
     if (drainPerRun) {
       for (let r = 0; r < runs; r++) {
         const enc = device.createCommandEncoder({ label: `${label}-r${r}` });
@@ -84,6 +88,7 @@ async function timeSolverRuns(device, hasTimestamp, { label, restore, recordOnce
         }
         device.queue.submit([enc.finish()]);
         await device.queue.onSubmittedWorkDone();
+        if (mob) { const yt = performance.now(); await new Promise((res) => setTimeout(res, 16)); yieldMs += performance.now() - yt; }
       }
     } else {
       // Single continuous timed encoder immediately behind warmup -> 100% GPU duty cycle in P0!
@@ -97,7 +102,7 @@ async function timeSolverRuns(device, hasTimestamp, { label, restore, recordOnce
       device.queue.submit([enc.finish()]);
       await device.queue.onSubmittedWorkDone();
     }
-    const wallTot = performance.now() - t0;
+    const wallTot = Math.max(0, performance.now() - t0 - yieldMs);
 
     await rdBuf.mapAsync(GPUMapMode.READ);
     const ts = new BigUint64Array(rdBuf.getMappedRange().slice(0));
@@ -124,6 +129,7 @@ async function timeSolverRuns(device, hasTimestamp, { label, restore, recordOnce
       device.queue.submit([enc.finish()]);
       await device.queue.onSubmittedWorkDone();
       msArr.push(performance.now() - t0);
+      if (mob) await new Promise((r) => setTimeout(r, 16));
     }
     const sorted = [...msArr].sort((a, b) => a - b);
     const p95Ms = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];

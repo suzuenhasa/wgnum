@@ -140,6 +140,8 @@ async function readBuf(gpuBuf, byteLength, TypedArrayCtor, offset = 0) {
 }
 
 async function timeComputeDispatch({ label, pipeline, bindGroup, workgroupsX, warmups = 5, runs = 25 }) {
+  const mob = Boolean(globalThis.__wgnumMobileSafe);
+  if (mob) { warmups = Math.min(warmups, 3); runs = Math.min(runs, 6); }
   {
     const enc = device.createCommandEncoder({ label: `${label}-warmup` });
     for (let i = 0; i < warmups; i++) {
@@ -151,6 +153,7 @@ async function timeComputeDispatch({ label, pipeline, bindGroup, workgroupsX, wa
     }
     device.queue.submit([enc.finish()]);
     await device.queue.onSubmittedWorkDone();
+    if (mob) await new Promise((r) => setTimeout(r, 16));
   }
   if (hasTimestamp) {
     const qCount = runs * 2;
@@ -204,6 +207,7 @@ async function timeComputeDispatch({ label, pipeline, bindGroup, workgroupsX, wa
     device.queue.submit([enc.finish()]);
     await device.queue.onSubmittedWorkDone();
     msList.push(performance.now() - t0);
+    if (mob) await new Promise((r) => setTimeout(r, 16));
   }
   return {
     method: "wall-clock",
@@ -215,9 +219,11 @@ async function timeComputeDispatch({ label, pipeline, bindGroup, workgroupsX, wa
 }
 
 async function timeBracketedOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 8 } = {}) {
+  const mob = Boolean(globalThis.__wgnumMobileSafe);
+  if (mob) { warmups = 1; runs = Math.min(runs, 3); repsPerRun = 1; }
   // For fast ops (repsPerRun > 1): submit ONE continuous back-to-back warmup encoder
   // directly into ONE single continuous timed encoder (zero CPU/GPU idle gaps -> locks P0 clocks!).
-  // For heavy ops (repsPerRun <= 1): drain per submission to stay safely below WDDM/Metal TDR.
+  // For heavy ops / mobile-safe (repsPerRun <= 1): drain per submission to keep UI responsive & TDR-safe.
   const toDestroy = [];
   const track = (u) => {
     if (Array.isArray(u)) toDestroy.push(...u);
@@ -230,6 +236,7 @@ async function timeBracketedOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 
       device.queue.submit([enc.finish()]);
       await device.queue.onSubmittedWorkDone();
       while (toDestroy.length) toDestroy.pop()?.destroy?.();
+      if (mob) await new Promise((r) => setTimeout(r, 16));
     }
   } else {
     // 2-stage adaptive warmup: probe 32 reps, then sustain >= 150 ms in ONE continuous burst
@@ -258,6 +265,7 @@ async function timeBracketedOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 
     const resBuf = device.createBuffer({ size: qCount * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
     const rdBuf = device.createBuffer({ size: qCount * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     const wall0 = performance.now();
+    let yieldMs = 0;
     if (repsPerRun <= 1) {
       for (let r = 0; r < runs; r++) {
         const enc = device.createCommandEncoder();
@@ -272,6 +280,7 @@ async function timeBracketedOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 
         }
         device.queue.submit([enc.finish()]);
         await device.queue.onSubmittedWorkDone();
+        if (mob) { const yt = performance.now(); await new Promise((res) => setTimeout(res, 16)); yieldMs += performance.now() - yt; }
       }
     } else {
       const enc = device.createCommandEncoder();
@@ -287,7 +296,7 @@ async function timeBracketedOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 
       device.queue.submit([enc.finish()]);
     }
     await device.queue.onSubmittedWorkDone();
-    const wallMsPerRep = (performance.now() - wall0) / (runs * repsPerRun);
+    const wallMsPerRep = Math.max(0, performance.now() - wall0 - yieldMs) / (runs * repsPerRun);
     await rdBuf.mapAsync(GPUMapMode.READ);
     const ts = new BigUint64Array(rdBuf.getMappedRange().slice(0));
     rdBuf.unmap();
@@ -313,6 +322,7 @@ async function timeBracketedOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 
     await device.queue.onSubmittedWorkDone();
     times.push((performance.now() - t0) / repsPerRun);
     while (toDestroy.length) toDestroy.pop()?.destroy?.();
+    if (mob) await new Promise((r) => setTimeout(r, 16));
   }
   return { samplesMs: times, medianMs: median(times), minMs: Math.min(...times), method: "wall-clock" };
 }
@@ -918,6 +928,12 @@ async function runCompleteSuite() {
   $("card-errors").className = "s";
   document.querySelectorAll(".ms-item").forEach((el) => el.classList.remove("running", "done", "fail"));
 
+  const mobileSafe = Boolean($("chk-mobile-safe")?.checked);
+  globalThis.__wgnumMobileSafe = mobileSafe;
+  if (mobileSafe) {
+    log("[MODE] Mobile-Safe Pacing enabled (1 warmup, <=3 runs, UI frame yields — identical problem sizes & full accuracy verification).");
+  }
+
   const tStart = performance.now();
   const milestones = {};
   const milestoneErrors = {};
@@ -958,9 +974,9 @@ async function runCompleteSuite() {
       milestoneErrors[id] = e?.message || String(e);
       log(`❌ [${id.toUpperCase()}] Failed: ${e?.stack || e?.message || e}`);
     }
-    // Yield 1 UI paint frame without sleeping long enough to let GPU drop into P8 idle clocks
+    // Yield UI paint frames (longer cooldown in Mobile-Safe mode so Android compositor stays smooth)
     try { if (!deviceLostFlag) await device.queue.onSubmittedWorkDone(); } catch {}
-    await new Promise((r) => setTimeout(r, 4));
+    await new Promise((r) => setTimeout(r, mobileSafe ? 80 : 4));
   };
 
   for (let i = 0; i < selected.length; i++) {
@@ -1058,6 +1074,7 @@ async function runCompleteSuite() {
     durationSec,
     environment: {
       label: $("hw-label").value.trim() || null,
+      profile: mobileSafe ? "mobile-safe" : "desktop",
       userAgent: navigator.userAgent,
       platform: navigator.userAgentData?.platform || navigator.platform || "",
       hardwareConcurrency: navigator.hardwareConcurrency ?? null,
@@ -1182,6 +1199,18 @@ async function init() {
     };
 
     const qp = new URLSearchParams(window.location.search);
+    const modeParam = qp.get("mode");
+    const autoMobile = modeParam === "mobile"
+      ? true
+      : modeParam === "desktop"
+        ? false
+        : (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || Boolean(window.matchMedia?.("(pointer: coarse)")?.matches));
+    if ($("chk-mobile-safe")) $("chk-mobile-safe").checked = autoMobile;
+    if (autoMobile && !qp.has("only")) {
+      const m9l = document.querySelector('#ms-grid input[value="m9_long"]');
+      if (m9l) m9l.checked = false;
+      statusLine.textContent = "Mobile device detected → Mobile-Safe Pacing enabled & M9-L (FA2 4K/8K) unchecked by default. Tap Run to start!";
+    }
     if (qp.has("label")) $("hw-label").value = qp.get("label");
     if (qp.has("only")) {
       const want = new Set(qp.get("only").split(",").map((s) => s.trim()));

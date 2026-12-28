@@ -33,37 +33,44 @@ struct ThrustParams {
 
 var<workgroup> sm_df: array<vec2<f32>, 256>;
 var<workgroup> sm_f: array<f32, 256>;
+var<private> _zm_th: u32 = 0u;
 
-fn keep_t(x: f32, z0: f32) -> f32 {
-    return bitcast<f32>(bitcast<u32>(x) ^ (bitcast<u32>(z0) & 0x7fffffffu));
+fn keep_t(x: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(x) ^ _zm_th);
 }
 
-fn df_add_t(a: vec2<f32>, b: vec2<f32>, z0: f32) -> vec2<f32> {
-    let s = keep_t(a.x + b.x, z0);
-    let v = keep_t(s - a.x, z0);
-    let e = keep_t(a.x - keep_t(s - v, z0), z0) + keep_t(b.x - v, z0);
-    let lo = keep_t(a.y + b.y, z0) + e;
-    let hi = keep_t(s + lo, z0);
-    return vec2<f32>(hi, keep_t(lo - keep_t(hi - s, z0), z0));
+fn df_add_t(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let s = keep_t(a.x + b.x);
+    let v = keep_t(s - a.x);
+    let e = keep_t(a.x - keep_t(s - v)) + keep_t(b.x - v);
+    let lo = keep_t(a.y + b.y) + e;
+    let hi = keep_t(s + lo);
+    return vec2<f32>(hi, keep_t(lo - keep_t(hi - s)));
 }
 
-fn df_sq_add_t(a: f32, acc: vec2<f32>, z0: f32, uf: u32) -> vec2<f32> {
-    let pr = keep_t(a * a, z0);
-    var pe: f32;
-    if (uf != 0u) {
-        pe = fma(a, a, -pr);
-    } else {
-        let ca = keep_t(4097.0 * a, z0);
-        let a_hi = keep_t(ca - keep_t(ca - a, z0), z0);
-        let a_lo = keep_t(a - a_hi, z0);
-        pe = keep_t(keep_t(keep_t(a_hi * a_hi - pr, z0) + a_hi * a_lo, z0) + a_lo * a_hi, z0) + a_lo * a_lo;
-    }
-    let s = keep_t(acc.x + pr, z0);
-    let v = keep_t(s - acc.x, z0);
-    let e = keep_t(acc.x - keep_t(s - v, z0), z0) + keep_t(pr - v, z0);
-    let lo = keep_t(acc.y + pe, z0) + e;
-    let hi = keep_t(s + lo, z0);
-    return vec2<f32>(hi, keep_t(lo - keep_t(hi - s, z0), z0));
+fn df_sq_add_fast(a: f32, acc: vec2<f32>) -> vec2<f32> {
+    let pr = keep_t(a * a);
+    let pe = fma(a, a, -pr);
+    let s = keep_t(acc.x + pr);
+    let v = keep_t(s - acc.x);
+    let e = keep_t(acc.x - keep_t(s - v)) + keep_t(pr - v);
+    let lo = keep_t(acc.y + pe) + e;
+    let hi = keep_t(s + lo);
+    return vec2<f32>(hi, keep_t(lo - keep_t(hi - s)));
+}
+
+fn df_sq_add_dekker(a: f32, acc: vec2<f32>) -> vec2<f32> {
+    let pr = keep_t(a * a);
+    let ca = keep_t(4097.0 * a);
+    let a_hi = keep_t(ca - keep_t(ca - a));
+    let a_lo = keep_t(a - a_hi);
+    let pe = keep_t(keep_t(keep_t(a_hi * a_hi - pr) + a_hi * a_lo) + a_lo * a_hi) + a_lo * a_lo;
+    let s = keep_t(acc.x + pr);
+    let v = keep_t(s - acc.x);
+    let e = keep_t(acc.x - keep_t(s - v)) + keep_t(pr - v);
+    let lo = keep_t(acc.y + pe) + e;
+    let hi = keep_t(s + lo);
+    return vec2<f32>(hi, keep_t(lo - keep_t(hi - s)));
 }
 
 // 1. Generic parallel reduction (df64 Sum/SumSq or Min/Max/Prod)
@@ -75,7 +82,7 @@ fn reduce_f32_pass1(
 ) {
     let n = tp.n;
     let op = tp.op;
-    let z0 = tp.df_zero;
+    _zm_th = bitcast<u32>(tp.df_zero) & 0x7fffffffu;
     let uf = tp.use_fma;
     let stride = nwg.x * 256u;
 
@@ -87,21 +94,39 @@ fn reduce_f32_pass1(
     );
 
     var i = wgid.x * 256u + lid.x;
-    loop {
-        if (i >= n) { break; }
-        let v = in_f32[i];
-        if (op == 0u) {
-            acc_df = df_add_t(acc_df, vec2<f32>(v, 0.0), z0);
-        } else if (op == 4u) {
-            acc_df = df_sq_add_t(v, acc_df, z0, uf);
-        } else if (op == 1u) {
-            acc_f = min(acc_f, v);
-        } else if (op == 2u) {
-            acc_f = max(acc_f, v);
+    if (op == 4u) {
+        if (uf != 0u) {
+            loop {
+                if (i >= n) { break; }
+                acc_df = df_sq_add_fast(in_f32[i], acc_df);
+                i = i + stride;
+            }
         } else {
-            acc_f = acc_f * v;
+            loop {
+                if (i >= n) { break; }
+                acc_df = df_sq_add_dekker(in_f32[i], acc_df);
+                i = i + stride;
+            }
         }
-        i = i + stride;
+    } else if (op == 0u) {
+        loop {
+            if (i >= n) { break; }
+            acc_df = df_add_t(acc_df, vec2<f32>(in_f32[i], 0.0));
+            i = i + stride;
+        }
+    } else {
+        loop {
+            if (i >= n) { break; }
+            let v = in_f32[i];
+            if (op == 1u) {
+                acc_f = min(acc_f, v);
+            } else if (op == 2u) {
+                acc_f = max(acc_f, v);
+            } else {
+                acc_f = acc_f * v;
+            }
+            i = i + stride;
+        }
     }
 
     sm_df[lid.x] = acc_df;
@@ -111,7 +136,7 @@ fn reduce_f32_pass1(
     for (var s = 128u; s > 0u; s = s >> 1u) {
         if (lid.x < s) {
             if (op == 0u || op == 4u) {
-                sm_df[lid.x] = df_add_t(sm_df[lid.x], sm_df[lid.x + s], z0);
+                sm_df[lid.x] = df_add_t(sm_df[lid.x], sm_df[lid.x + s]);
             } else if (op == 1u) {
                 sm_f[lid.x] = min(sm_f[lid.x], sm_f[lid.x + s]);
             } else if (op == 2u) {
@@ -244,12 +269,12 @@ fn reduce_by_key_seg(@builtin(global_invocation_id) gid: vec3<u32>) {
     let key = in_u32[i];
     if (i > 0u && in_u32[i - 1u] == key) { return; }
     let seg_id = aux_u32[i];
-    let z0 = tp.df_zero;
+    _zm_th = bitcast<u32>(tp.df_zero) & 0x7fffffffu;
     var acc = vec2<f32>(0.0, 0.0);
     var j = i;
     loop {
         if (j >= n || in_u32[j] != key) { break; }
-        acc = df_add_t(acc, vec2<f32>(in_f32[j], 0.0), z0);
+        acc = df_add_t(acc, vec2<f32>(in_f32[j], 0.0));
         j = j + 1u;
     }
     out_u32[seg_id] = key;

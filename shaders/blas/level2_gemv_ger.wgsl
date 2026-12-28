@@ -35,40 +35,47 @@ struct Blas2Params {
 var<workgroup> sm_f: array<f32, 256>;
 var<workgroup> sm_u: array<u32, 256>;
 var<workgroup> sm_df: array<vec2<f32>, 256>;
+var<private> _zm_l2: u32 = 0u;
 
-fn keep_l2(x: f32, z0: f32) -> f32 {
-    return bitcast<f32>(bitcast<u32>(x) ^ (bitcast<u32>(z0) & 0x7fffffffu));
+fn keep_l2(x: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(x) ^ _zm_l2);
 }
 
-fn df_add_l2(a: vec2<f32>, b: vec2<f32>, z0: f32) -> vec2<f32> {
-    let s = keep_l2(a.x + b.x, z0);
-    let v = keep_l2(s - a.x, z0);
-    let e = keep_l2(a.x - keep_l2(s - v, z0), z0) + keep_l2(b.x - v, z0);
-    let lo = keep_l2(a.y + b.y, z0) + e;
-    let hi = keep_l2(s + lo, z0);
-    return vec2<f32>(hi, keep_l2(lo - keep_l2(hi - s, z0), z0));
+fn df_add_l2(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let s = keep_l2(a.x + b.x);
+    let v = keep_l2(s - a.x);
+    let e = keep_l2(a.x - keep_l2(s - v)) + keep_l2(b.x - v);
+    let lo = keep_l2(a.y + b.y) + e;
+    let hi = keep_l2(s + lo);
+    return vec2<f32>(hi, keep_l2(lo - keep_l2(hi - s)));
 }
 
-fn df_fma_l2(a: f32, b: f32, acc: vec2<f32>, z0: f32, use_fma: u32) -> vec2<f32> {
-    let pr = keep_l2(a * b, z0);
-    var pe: f32;
-    if (use_fma != 0u) {
-        pe = fma(a, b, -pr);
-    } else {
-        let ca = keep_l2(4097.0 * a, z0);
-        let a_hi = keep_l2(ca - keep_l2(ca - a, z0), z0);
-        let a_lo = keep_l2(a - a_hi, z0);
-        let cb = keep_l2(4097.0 * b, z0);
-        let b_hi = keep_l2(cb - keep_l2(cb - b, z0), z0);
-        let b_lo = keep_l2(b - b_hi, z0);
-        pe = keep_l2(keep_l2(keep_l2(a_hi * b_hi - pr, z0) + a_hi * b_lo, z0) + a_lo * b_hi, z0) + a_lo * b_lo;
-    }
-    let s = keep_l2(acc.x + pr, z0);
-    let v = keep_l2(s - acc.x, z0);
-    let e = keep_l2(acc.x - keep_l2(s - v, z0), z0) + keep_l2(pr - v, z0);
-    let lo = keep_l2(acc.y + pe, z0) + e;
-    let hi = keep_l2(s + lo, z0);
-    return vec2<f32>(hi, keep_l2(lo - keep_l2(hi - s, z0), z0));
+fn df_fma_l2_fast(a: f32, b: f32, acc: vec2<f32>) -> vec2<f32> {
+    let pr = keep_l2(a * b);
+    let pe = fma(a, b, -pr);
+    let s = keep_l2(acc.x + pr);
+    let v = keep_l2(s - acc.x);
+    let e = keep_l2(acc.x - keep_l2(s - v)) + keep_l2(pr - v);
+    let lo = keep_l2(acc.y + pe) + e;
+    let hi = keep_l2(s + lo);
+    return vec2<f32>(hi, keep_l2(lo - keep_l2(hi - s)));
+}
+
+fn df_fma_l2_dekker(a: f32, b: f32, acc: vec2<f32>) -> vec2<f32> {
+    let pr = keep_l2(a * b);
+    let ca = keep_l2(4097.0 * a);
+    let a_hi = keep_l2(ca - keep_l2(ca - a));
+    let a_lo = keep_l2(a - a_hi);
+    let cb = keep_l2(4097.0 * b);
+    let b_hi = keep_l2(cb - keep_l2(cb - b));
+    let b_lo = keep_l2(b - b_hi);
+    let pe = keep_l2(keep_l2(keep_l2(a_hi * b_hi - pr) + a_hi * b_lo) + a_lo * b_hi) + a_lo * b_lo;
+    let s = keep_l2(acc.x + pr);
+    let v = keep_l2(s - acc.x);
+    let e = keep_l2(acc.x - keep_l2(s - v)) + keep_l2(pr - v);
+    let lo = keep_l2(acc.y + pe) + e;
+    let hi = keep_l2(s + lo);
+    return vec2<f32>(hi, keep_l2(lo - keep_l2(hi - s)));
 }
 
 // 1. GEMV No-Trans: y[M] = alpha * A[M x N] * x[N] + beta * y[M]
@@ -171,27 +178,40 @@ fn nrm2_asum_pass1(
 ) {
     let n = p.M;
     let stride = num_wg.x * 256u;
-    let z0 = p.df_zero;
-    let uf = p.use_fma;
+    _zm_l2 = bitcast<u32>(p.df_zero) & 0x7fffffffu;
     var acc = vec2<f32>(0.0, 0.0);
 
     var i = wgid.x * 256u + lid.x;
-    loop {
-        if (i >= n) { break; }
-        let v = X[i];
-        if (p.mode == 0u) {
-            acc = df_fma_l2(v, v, acc, z0, uf);
+    if (p.mode == 0u) {
+        if (p.use_fma != 0u) {
+            loop {
+                if (i >= n) { break; }
+                let v = X[i];
+                acc = df_fma_l2_fast(v, v, acc);
+                i = i + stride;
+            }
         } else {
-            acc = df_add_l2(acc, vec2<f32>(abs(v), 0.0), z0);
+            loop {
+                if (i >= n) { break; }
+                let v = X[i];
+                acc = df_fma_l2_dekker(v, v, acc);
+                i = i + stride;
+            }
         }
-        i = i + stride;
+    } else {
+        loop {
+            if (i >= n) { break; }
+            let v = X[i];
+            acc = df_add_l2(acc, vec2<f32>(abs(v), 0.0));
+            i = i + stride;
+        }
     }
 
     sm_df[lid.x] = acc;
     workgroupBarrier();
     for (var s = 128u; s > 0u; s = s >> 1u) {
         if (lid.x < s) {
-            sm_df[lid.x] = df_add_l2(sm_df[lid.x], sm_df[lid.x + s], z0);
+            sm_df[lid.x] = df_add_l2(sm_df[lid.x], sm_df[lid.x + s]);
         }
         workgroupBarrier();
     }

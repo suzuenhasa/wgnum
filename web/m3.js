@@ -37,11 +37,14 @@ function passDesc(sTs, eTs) {
 }
 
 async function timeBracketed(device, hasTimestamp, { label, recordPasses, warmups = 3, bursts = 5, innerReps = 10 }) {
+  const mob = Boolean(globalThis.__wgnumMobileSafe);
+  if (mob) { warmups = 1; bursts = Math.min(bursts, 3); innerReps = Math.min(innerReps, 2); }
   {
     const enc = device.createCommandEncoder({ label: `${label}-warm` });
     for (let i = 0; i < warmups; i++) recordPasses(enc, null, null);
     device.queue.submit([enc.finish()]);
     await device.queue.onSubmittedWorkDone();
+    if (mob) await new Promise((r) => setTimeout(r, 16));
   }
 
   if (hasTimestamp) {
@@ -49,6 +52,7 @@ async function timeBracketed(device, hasTimestamp, { label, recordPasses, warmup
     const resBuf = device.createBuffer({ size: bursts * 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
     const rdBuf = device.createBuffer({ size: bursts * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     const t0 = performance.now();
+    let yieldMs = 0;
     for (let b = 0; b < bursts; b++) {
       const enc = device.createCommandEncoder({ label: `${label}-b${b}` });
       for (let r = 0; r < innerReps; r++) {
@@ -63,9 +67,10 @@ async function timeBracketed(device, hasTimestamp, { label, recordPasses, warmup
         enc.copyBufferToBuffer(resBuf, 0, rdBuf, 0, bursts * 16);
       }
       device.queue.submit([enc.finish()]);
+      if (mob) { await device.queue.onSubmittedWorkDone(); const yt = performance.now(); await new Promise((res) => setTimeout(res, 16)); yieldMs += performance.now() - yt; }
     }
     await device.queue.onSubmittedWorkDone();
-    const wallTot = performance.now() - t0;
+    const wallTot = Math.max(0, performance.now() - t0 - yieldMs);
 
     await rdBuf.mapAsync(GPUMapMode.READ);
     const ts = new BigUint64Array(rdBuf.getMappedRange().slice(0));
@@ -84,6 +89,7 @@ async function timeBracketed(device, hasTimestamp, { label, recordPasses, warmup
       device.queue.submit([enc.finish()]);
       await device.queue.onSubmittedWorkDone();
       perRep.push((performance.now() - t0) / innerReps);
+      if (mob) await new Promise((r) => setTimeout(r, 16));
     }
     return { method: "wall-clock", medianMs: median(perRep), minMs: Math.min(...perRep), wallMsPerRep: median(perRep) };
   }

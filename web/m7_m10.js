@@ -81,16 +81,19 @@ async function readBuf(gpuBuf, byteLength, TypedArrayCtor, offset = 0) {
 
 // Bracketed timestamp-query micro-timer (matches M1-M6 methodology!)
 async function timeGpuOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 1 } = {}) {
-  const isHeavy = repsPerRun <= 1;
+  const mob = Boolean(globalThis.__wgnumMobileSafe);
+  if (mob) { warmups = 1; runs = Math.min(runs, 3); repsPerRun = 1; }
+  const isHeavy = mob || repsPerRun <= 1;
   if (isHeavy) {
-    // Heavy ops (e.g. FA2 4K/8K): drain each warmup & run to avoid WDDM/Metal TDR timeouts
-    for (let w = 0; w < Math.max(warmups, 2); w++) {
+    // Heavy ops (e.g. FA2 4K/8K) & mobile-safe mode: drain each warmup & run
+    for (let w = 0; w < (mob ? 1 : Math.max(warmups, 2)); w++) {
       const enc = device.createCommandEncoder();
       const u = await encodeFn(enc);
       device.queue.submit([enc.finish()]);
       await device.queue.onSubmittedWorkDone();
       if (Array.isArray(u)) u.forEach((b) => b?.destroy?.());
       else u?.destroy?.();
+      if (mob) await new Promise((r) => setTimeout(r, 16));
     }
   } else {
     // Fast ops: submit ONE continuous back-to-back warmup encoder so GPU clocks boost into P0,
@@ -115,6 +118,7 @@ async function timeGpuOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 1 } = 
     const rdBuf = device.createBuffer({ size: qCount * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
 
     const wall0 = performance.now();
+    let yieldMs = 0;
     const toDestroy = [];
     if (isHeavy) {
       for (let r = 0; r < runs; r++) {
@@ -132,6 +136,7 @@ async function timeGpuOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 1 } = 
         }
         device.queue.submit([enc.finish()]);
         await device.queue.onSubmittedWorkDone();
+        if (mob) { const yt = performance.now(); await new Promise((res) => setTimeout(res, 16)); yieldMs += performance.now() - yt; }
       }
     } else {
       // Single continuous timed command encoder -> 100% GPU duty cycle, zero inter-submit P-state jitter!
@@ -152,7 +157,7 @@ async function timeGpuOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 1 } = 
       device.queue.submit([enc.finish()]);
       await device.queue.onSubmittedWorkDone();
     }
-    const wallMs = (performance.now() - wall0) / (runs * repsPerRun);
+    const wallMs = Math.max(0, performance.now() - wall0 - yieldMs) / (runs * repsPerRun);
 
     await rdBuf.mapAsync(GPUMapMode.READ);
     const ts = new BigUint64Array(rdBuf.getMappedRange().slice(0));
@@ -184,6 +189,7 @@ async function timeGpuOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 1 } = 
     await device.queue.onSubmittedWorkDone();
     times.push((performance.now() - t0) / repsPerRun);
     toDestroy.forEach((u) => u?.destroy?.());
+    if (mob) await new Promise((r) => setTimeout(r, 16));
   }
   return { samplesMs: times, medianMs: median(times), minMs: Math.min(...times), wallMs: median(times), method: "wall-clock" };
 }

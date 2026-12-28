@@ -34,40 +34,47 @@ struct PcgParams {
 
 var<workgroup> s_a: array<vec2<f32>, 256>;
 var<workgroup> s_b: array<vec2<f32>, 256>;
+var<private> _zm_pcg: u32 = 0u;
 
-fn keep_pcg(x: f32, z0: f32) -> f32 {
-    return bitcast<f32>(bitcast<u32>(x) ^ (bitcast<u32>(z0) & 0x7fffffffu));
+fn keep_pcg(x: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(x) ^ _zm_pcg);
 }
 
-fn df_add_pcg(a: vec2<f32>, b: vec2<f32>, z0: f32) -> vec2<f32> {
-    let s = keep_pcg(a.x + b.x, z0);
-    let v = keep_pcg(s - a.x, z0);
-    let e = keep_pcg(a.x - keep_pcg(s - v, z0), z0) + keep_pcg(b.x - v, z0);
-    let lo = keep_pcg(a.y + b.y, z0) + e;
-    let hi = keep_pcg(s + lo, z0);
-    return vec2<f32>(hi, keep_pcg(lo - keep_pcg(hi - s, z0), z0));
+fn df_add_pcg(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let s = keep_pcg(a.x + b.x);
+    let v = keep_pcg(s - a.x);
+    let e = keep_pcg(a.x - keep_pcg(s - v)) + keep_pcg(b.x - v);
+    let lo = keep_pcg(a.y + b.y) + e;
+    let hi = keep_pcg(s + lo);
+    return vec2<f32>(hi, keep_pcg(lo - keep_pcg(hi - s)));
 }
 
-fn df_fma_pcg(a: f32, b: f32, acc: vec2<f32>, z0: f32) -> vec2<f32> {
-    let pr = keep_pcg(a * b, z0);
-    var pe: f32;
-    if (params.use_fma != 0u) {
-        pe = fma(a, b, -pr);
-    } else {
-        let ca = keep_pcg(4097.0 * a, z0);
-        let a_hi = keep_pcg(ca - keep_pcg(ca - a, z0), z0);
-        let a_lo = keep_pcg(a - a_hi, z0);
-        let cb = keep_pcg(4097.0 * b, z0);
-        let b_hi = keep_pcg(cb - keep_pcg(cb - b, z0), z0);
-        let b_lo = keep_pcg(b - b_hi, z0);
-        pe = keep_pcg(keep_pcg(keep_pcg(a_hi * b_hi - pr, z0) + a_hi * b_lo, z0) + a_lo * b_hi, z0) + a_lo * b_lo;
-    }
-    let s = keep_pcg(acc.x + pr, z0);
-    let v = keep_pcg(s - acc.x, z0);
-    let e = keep_pcg(acc.x - keep_pcg(s - v, z0), z0) + keep_pcg(pr - v, z0);
-    let lo = keep_pcg(acc.y + pe, z0) + e;
-    let hi = keep_pcg(s + lo, z0);
-    return vec2<f32>(hi, keep_pcg(lo - keep_pcg(hi - s, z0), z0));
+fn df_fma_pcg_fast(a: f32, b: f32, acc: vec2<f32>) -> vec2<f32> {
+    let pr = keep_pcg(a * b);
+    let pe = fma(a, b, -pr);
+    let s = keep_pcg(acc.x + pr);
+    let v = keep_pcg(s - acc.x);
+    let e = keep_pcg(acc.x - keep_pcg(s - v)) + keep_pcg(pr - v);
+    let lo = keep_pcg(acc.y + pe) + e;
+    let hi = keep_pcg(s + lo);
+    return vec2<f32>(hi, keep_pcg(lo - keep_pcg(hi - s)));
+}
+
+fn df_fma_pcg_dekker(a: f32, b: f32, acc: vec2<f32>) -> vec2<f32> {
+    let pr = keep_pcg(a * b);
+    let ca = keep_pcg(4097.0 * a);
+    let a_hi = keep_pcg(ca - keep_pcg(ca - a));
+    let a_lo = keep_pcg(a - a_hi);
+    let cb = keep_pcg(4097.0 * b);
+    let b_hi = keep_pcg(cb - keep_pcg(cb - b));
+    let b_lo = keep_pcg(b - b_hi);
+    let pe = keep_pcg(keep_pcg(keep_pcg(a_hi * b_hi - pr) + a_hi * b_lo) + a_lo * b_hi) + a_lo * b_lo;
+    let s = keep_pcg(acc.x + pr);
+    let v = keep_pcg(s - acc.x);
+    let e = keep_pcg(acc.x - keep_pcg(s - v)) + keep_pcg(pr - v);
+    let lo = keep_pcg(acc.y + pe) + e;
+    let hi = keep_pcg(s + lo);
+    return vec2<f32>(hi, keep_pcg(lo - keep_pcg(hi - s)));
 }
 
 // Step A: Init PCG: z = inv_diag * r, p = z, partials = (r.z, r.r) in exact df64!
@@ -78,29 +85,42 @@ fn pcg_init(
     @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
     let n = params.n;
-    let z0 = params.df_zero;
+    _zm_pcg = bitcast<u32>(params.df_zero) & 0x7fffffffu;
     let stride = num_wg.x * 256u;
     var rz = vec2<f32>(0.0);
     var rr = vec2<f32>(0.0);
 
     var i = wg_id.x * 256u + lid.x;
-    loop {
-        if (i >= n) { break; }
-        let ri = r[i];
-        let zi = ri * inv_diag[i];
-        z[i] = zi;
-        p[i] = zi;
-        rz = df_fma_pcg(ri, zi, rz, z0);
-        rr = df_fma_pcg(ri, ri, rr, z0);
-        i = i + stride;
+    if (params.use_fma != 0u) {
+        loop {
+            if (i >= n) { break; }
+            let ri = r[i];
+            let zi = ri * inv_diag[i];
+            z[i] = zi;
+            p[i] = zi;
+            rz = df_fma_pcg_fast(ri, zi, rz);
+            rr = df_fma_pcg_fast(ri, ri, rr);
+            i = i + stride;
+        }
+    } else {
+        loop {
+            if (i >= n) { break; }
+            let ri = r[i];
+            let zi = ri * inv_diag[i];
+            z[i] = zi;
+            p[i] = zi;
+            rz = df_fma_pcg_dekker(ri, zi, rz);
+            rr = df_fma_pcg_dekker(ri, ri, rr);
+            i = i + stride;
+        }
     }
     s_a[lid.x] = rz;
     s_b[lid.x] = rr;
     workgroupBarrier();
     for (var s = 128u; s > 0u; s = s >> 1u) {
         if (lid.x < s) {
-            s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s], z0);
-            s_b[lid.x] = df_add_pcg(s_b[lid.x], s_b[lid.x + s], z0);
+            s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s]);
+            s_b[lid.x] = df_add_pcg(s_b[lid.x], s_b[lid.x + s]);
         }
         workgroupBarrier();
     }
@@ -111,7 +131,7 @@ fn pcg_init(
 
 @compute @workgroup_size(256)
 fn pcg_reduce_init(@builtin(local_invocation_id) lid: vec3<u32>) {
-    let z0 = params.df_zero;
+    _zm_pcg = bitcast<u32>(params.df_zero) & 0x7fffffffu;
     let cnt = params.wg_count;
     var rz = vec2<f32>(0.0);
     var rr = vec2<f32>(0.0);
@@ -119,16 +139,16 @@ fn pcg_reduce_init(@builtin(local_invocation_id) lid: vec3<u32>) {
     loop {
         if (i >= cnt) { break; }
         let pv = partials[i];
-        rz = df_add_pcg(rz, vec2<f32>(pv.x, pv.y), z0);
-        rr = df_add_pcg(rr, vec2<f32>(pv.z, pv.w), z0);
+        rz = df_add_pcg(rz, vec2<f32>(pv.x, pv.y));
+        rr = df_add_pcg(rr, vec2<f32>(pv.z, pv.w));
         i = i + 256u;
     }
     s_a[lid.x] = rz; s_b[lid.x] = rr;
     workgroupBarrier();
     for (var s = 128u; s > 0u; s = s >> 1u) {
         if (lid.x < s) {
-            s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s], z0);
-            s_b[lid.x] = df_add_pcg(s_b[lid.x], s_b[lid.x + s], z0);
+            s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s]);
+            s_b[lid.x] = df_add_pcg(s_b[lid.x], s_b[lid.x + s]);
         }
         workgroupBarrier();
     }
@@ -147,19 +167,27 @@ fn pcg_dot_pap(
     @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
     let n = params.n;
-    let z0 = params.df_zero;
+    _zm_pcg = bitcast<u32>(params.df_zero) & 0x7fffffffu;
     let stride = num_wg.x * 256u;
     var pap = vec2<f32>(0.0);
     var i = wg_id.x * 256u + lid.x;
-    loop {
-        if (i >= n) { break; }
-        pap = df_fma_pcg(p[i], Ap[i], pap, z0);
-        i = i + stride;
+    if (params.use_fma != 0u) {
+        loop {
+            if (i >= n) { break; }
+            pap = df_fma_pcg_fast(p[i], Ap[i], pap);
+            i = i + stride;
+        }
+    } else {
+        loop {
+            if (i >= n) { break; }
+            pap = df_fma_pcg_dekker(p[i], Ap[i], pap);
+            i = i + stride;
+        }
     }
     s_a[lid.x] = pap;
     workgroupBarrier();
     for (var s = 128u; s > 0u; s = s >> 1u) {
-        if (lid.x < s) { s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s], z0); }
+        if (lid.x < s) { s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s]); }
         workgroupBarrier();
     }
     if (lid.x == 0u) {
@@ -169,20 +197,20 @@ fn pcg_dot_pap(
 
 @compute @workgroup_size(256)
 fn pcg_reduce_pap(@builtin(local_invocation_id) lid: vec3<u32>) {
-    let z0 = params.df_zero;
+    _zm_pcg = bitcast<u32>(params.df_zero) & 0x7fffffffu;
     let cnt = params.wg_count;
     var pap = vec2<f32>(0.0);
     var i = lid.x;
     loop {
         if (i >= cnt) { break; }
         let pv = partials[i];
-        pap = df_add_pcg(pap, vec2<f32>(pv.x, pv.y), z0);
+        pap = df_add_pcg(pap, vec2<f32>(pv.x, pv.y));
         i = i + 256u;
     }
     s_a[lid.x] = pap;
     workgroupBarrier();
     for (var s = 128u; s > 0u; s = s >> 1u) {
-        if (lid.x < s) { s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s], z0); }
+        if (lid.x < s) { s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s]); }
         workgroupBarrier();
     }
     if (lid.x == 0u) {
@@ -190,7 +218,11 @@ fn pcg_reduce_pap(@builtin(local_invocation_id) lid: vec3<u32>) {
         let rz_val = state[0].x + state[0].y;
         state[2] = s_a[0];
         state[1] = state[0]; // save rz_prev = rz_curr
-        let alpha = select(0.0, rz_val / pap_val, abs(pap_val) > 1e-30);
+        var alpha = 0.0;
+        if (abs(pap_val) > 1e-30 && abs(rz_val) > 1e-35) {
+            let cand = rz_val / pap_val;
+            if (abs(cand) < 1e12) { alpha = cand; }
+        }
         state[4] = vec2<f32>(alpha, 0.0);
     }
 }
@@ -203,31 +235,46 @@ fn pcg_update_xr_dot(
     @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
     let n = params.n;
-    let z0 = params.df_zero;
+    _zm_pcg = bitcast<u32>(params.df_zero) & 0x7fffffffu;
     let stride = num_wg.x * 256u;
     let alpha = state[4].x;
     var rz = vec2<f32>(0.0);
     var rr = vec2<f32>(0.0);
 
     var i = wg_id.x * 256u + lid.x;
-    loop {
-        if (i >= n) { break; }
-        let pi = p[i];
-        x[i] = fma(alpha, pi, x[i]);
-        let ri = fma(-alpha, Ap[i], r[i]);
-        r[i] = ri;
-        let zi = ri * inv_diag[i];
-        z[i] = zi;
-        rz = df_fma_pcg(ri, zi, rz, z0);
-        rr = df_fma_pcg(ri, ri, rr, z0);
-        i = i + stride;
+    if (params.use_fma != 0u) {
+        loop {
+            if (i >= n) { break; }
+            let pi = p[i];
+            x[i] = fma(alpha, pi, x[i]);
+            let ri = fma(-alpha, Ap[i], r[i]);
+            r[i] = ri;
+            let zi = ri * inv_diag[i];
+            z[i] = zi;
+            rz = df_fma_pcg_fast(ri, zi, rz);
+            rr = df_fma_pcg_fast(ri, ri, rr);
+            i = i + stride;
+        }
+    } else {
+        loop {
+            if (i >= n) { break; }
+            let pi = p[i];
+            x[i] = fma(alpha, pi, x[i]);
+            let ri = fma(-alpha, Ap[i], r[i]);
+            r[i] = ri;
+            let zi = ri * inv_diag[i];
+            z[i] = zi;
+            rz = df_fma_pcg_dekker(ri, zi, rz);
+            rr = df_fma_pcg_dekker(ri, ri, rr);
+            i = i + stride;
+        }
     }
     s_a[lid.x] = rz; s_b[lid.x] = rr;
     workgroupBarrier();
     for (var s = 128u; s > 0u; s = s >> 1u) {
         if (lid.x < s) {
-            s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s], z0);
-            s_b[lid.x] = df_add_pcg(s_b[lid.x], s_b[lid.x + s], z0);
+            s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s]);
+            s_b[lid.x] = df_add_pcg(s_b[lid.x], s_b[lid.x + s]);
         }
         workgroupBarrier();
     }
@@ -238,7 +285,7 @@ fn pcg_update_xr_dot(
 
 @compute @workgroup_size(256)
 fn pcg_reduce_rz_beta(@builtin(local_invocation_id) lid: vec3<u32>) {
-    let z0 = params.df_zero;
+    _zm_pcg = bitcast<u32>(params.df_zero) & 0x7fffffffu;
     let cnt = params.wg_count;
     var rz = vec2<f32>(0.0);
     var rr = vec2<f32>(0.0);
@@ -246,16 +293,16 @@ fn pcg_reduce_rz_beta(@builtin(local_invocation_id) lid: vec3<u32>) {
     loop {
         if (i >= cnt) { break; }
         let pv = partials[i];
-        rz = df_add_pcg(rz, vec2<f32>(pv.x, pv.y), z0);
-        rr = df_add_pcg(rr, vec2<f32>(pv.z, pv.w), z0);
+        rz = df_add_pcg(rz, vec2<f32>(pv.x, pv.y));
+        rr = df_add_pcg(rr, vec2<f32>(pv.z, pv.w));
         i = i + 256u;
     }
     s_a[lid.x] = rz; s_b[lid.x] = rr;
     workgroupBarrier();
     for (var s = 128u; s > 0u; s = s >> 1u) {
         if (lid.x < s) {
-            s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s], z0);
-            s_b[lid.x] = df_add_pcg(s_b[lid.x], s_b[lid.x + s], z0);
+            s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s]);
+            s_b[lid.x] = df_add_pcg(s_b[lid.x], s_b[lid.x + s]);
         }
         workgroupBarrier();
     }
@@ -264,7 +311,11 @@ fn pcg_reduce_rz_beta(@builtin(local_invocation_id) lid: vec3<u32>) {
         let rz_old = state[1].x + state[1].y;
         state[0] = s_a[0];
         state[3] = s_b[0];
-        let beta = select(0.0, rz_new / rz_old, abs(rz_old) > 1e-30);
+        var beta = 0.0;
+        if (abs(rz_old) > 1e-30 && abs(rz_new) > 1e-35) {
+            let cand = rz_new / rz_old;
+            if (abs(cand) < 1e12) { beta = cand; }
+        }
         state[5] = vec2<f32>(beta, 0.0);
     }
 }
@@ -313,24 +364,34 @@ fn pcg_dot_rz_rr_only(
     @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
     let n = params.n;
-    let z0 = params.df_zero;
+    _zm_pcg = bitcast<u32>(params.df_zero) & 0x7fffffffu;
     let stride = num_wg.x * 256u;
     var rz = vec2<f32>(0.0);
     var rr = vec2<f32>(0.0);
     var i = wg_id.x * 256u + lid.x;
-    loop {
-        if (i >= n) { break; }
-        let ri = r[i];
-        rz = df_fma_pcg(ri, z[i], rz, z0);
-        rr = df_fma_pcg(ri, ri, rr, z0);
-        i = i + stride;
+    if (params.use_fma != 0u) {
+        loop {
+            if (i >= n) { break; }
+            let ri = r[i];
+            rz = df_fma_pcg_fast(ri, z[i], rz);
+            rr = df_fma_pcg_fast(ri, ri, rr);
+            i = i + stride;
+        }
+    } else {
+        loop {
+            if (i >= n) { break; }
+            let ri = r[i];
+            rz = df_fma_pcg_dekker(ri, z[i], rz);
+            rr = df_fma_pcg_dekker(ri, ri, rr);
+            i = i + stride;
+        }
     }
     s_a[lid.x] = rz; s_b[lid.x] = rr;
     workgroupBarrier();
     for (var s = 128u; s > 0u; s = s >> 1u) {
         if (lid.x < s) {
-            s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s], z0);
-            s_b[lid.x] = df_add_pcg(s_b[lid.x], s_b[lid.x + s], z0);
+            s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s]);
+            s_b[lid.x] = df_add_pcg(s_b[lid.x], s_b[lid.x + s]);
         }
         workgroupBarrier();
     }
@@ -347,26 +408,38 @@ fn pcg_init_from_z(
     @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
     let n = params.n;
-    let z0 = params.df_zero;
+    _zm_pcg = bitcast<u32>(params.df_zero) & 0x7fffffffu;
     let stride = num_wg.x * 256u;
     var rz = vec2<f32>(0.0);
     var rr = vec2<f32>(0.0);
     var i = wg_id.x * 256u + lid.x;
-    loop {
-        if (i >= n) { break; }
-        let ri = r[i];
-        let zi = z[i];
-        p[i] = zi;
-        rz = df_fma_pcg(ri, zi, rz, z0);
-        rr = df_fma_pcg(ri, ri, rr, z0);
-        i = i + stride;
+    if (params.use_fma != 0u) {
+        loop {
+            if (i >= n) { break; }
+            let ri = r[i];
+            let zi = z[i];
+            p[i] = zi;
+            rz = df_fma_pcg_fast(ri, zi, rz);
+            rr = df_fma_pcg_fast(ri, ri, rr);
+            i = i + stride;
+        }
+    } else {
+        loop {
+            if (i >= n) { break; }
+            let ri = r[i];
+            let zi = z[i];
+            p[i] = zi;
+            rz = df_fma_pcg_dekker(ri, zi, rz);
+            rr = df_fma_pcg_dekker(ri, ri, rr);
+            i = i + stride;
+        }
     }
     s_a[lid.x] = rz; s_b[lid.x] = rr;
     workgroupBarrier();
     for (var s = 128u; s > 0u; s = s >> 1u) {
         if (lid.x < s) {
-            s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s], z0);
-            s_b[lid.x] = df_add_pcg(s_b[lid.x], s_b[lid.x + s], z0);
+            s_a[lid.x] = df_add_pcg(s_a[lid.x], s_a[lid.x + s]);
+            s_b[lid.x] = df_add_pcg(s_b[lid.x], s_b[lid.x + s]);
         }
         workgroupBarrier();
     }
