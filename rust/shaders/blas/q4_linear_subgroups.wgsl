@@ -482,17 +482,19 @@ fn q4_rmsnorm_gate_up_swiglu_w32_sg(
   let x_row_base = (qp.x_row_off + m) * k_vec4;
   let eps = bitcast<f32>(qp.eps_bits);
 
-  // Load X & compute RMS sum-of-squares in parallel across 128 threads (K <= 2048)
+  // Pass 1: Compute RMS sum-of-squares in a tight 2-pair loop (zero vec4s live across barrier,
+  // avoiding DXC/PTX register spilling on Turing/Ampere!).
   var ss: f32 = 0.0;
-  var a0_x = vec4<f32>(0.0); var b0_x = vec4<f32>(0.0);
-  var a1_x = vec4<f32>(0.0); var b1_x = vec4<f32>(0.0);
-  {
-    let l0 = tid * 2u;
-    if (l0 < k_vec4) { a0_x = X[x_row_base + l0]; ss = ss + dot(a0_x, a0_x); }
-    if (l0 + 1u < k_vec4) { b0_x = X[x_row_base + l0 + 1u]; ss = ss + dot(b0_x, b0_x); }
-    let l1 = (128u + tid) * 2u;
-    if (l1 < k_vec4) { a1_x = X[x_row_base + l1]; ss = ss + dot(a1_x, a1_x); }
-    if (l1 + 1u < k_vec4) { b1_x = X[x_row_base + l1 + 1u]; ss = ss + dot(b1_x, b1_x); }
+  for (var p: u32 = 0u; p < 2u; p = p + 1u) {
+    let loc = (p * 128u + tid) * 2u;
+    if (loc < k_vec4) {
+      let a = X[x_row_base + loc];
+      ss = ss + dot(a, a);
+    }
+    if (loc + 1u < k_vec4) {
+      let b = X[x_row_base + loc + 1u];
+      ss = ss + dot(b, b);
+    }
   }
   let w_ss = subgroupAdd(ss);
   if (lane == 0u && warp < 4u) { sm_sg[warp] = vec4<f32>(w_ss, 0.0, 0.0, 0.0); }
@@ -500,23 +502,17 @@ fn q4_rmsnorm_gate_up_swiglu_w32_sg(
   let tot_ss = (sm_sg[0u].x + sm_sg[1u].x) + (sm_sg[2u].x + sm_sg[3u].x);
   let inv_rms = inverseSqrt(tot_ss / f32(qp.K) + eps);
 
-  // Apply gamma & write pre-swizzled (even, odd) into 8 KB sm_X
-  {
-    let l0 = tid * 2u;
-    let ga0 = select(vec4<f32>(0.0), norm_gamma[min(l0, k_vec4 - 1u)], l0 < k_vec4);
-    let gb0 = select(vec4<f32>(0.0), norm_gamma[min(l0 + 1u, k_vec4 - 1u)], l0 + 1u < k_vec4);
-    let na0 = a0_x * inv_rms * ga0;
-    let nb0 = b0_x * inv_rms * gb0;
-    sm_X[l0 + 0u] = vec4<f32>(na0.x, na0.z, nb0.x, nb0.z);
-    sm_X[l0 + 1u] = vec4<f32>(na0.y, na0.w, nb0.y, nb0.w);
-
-    let l1 = (128u + tid) * 2u;
-    let ga1 = select(vec4<f32>(0.0), norm_gamma[min(l1, k_vec4 - 1u)], l1 < k_vec4);
-    let gb1 = select(vec4<f32>(0.0), norm_gamma[min(l1 + 1u, k_vec4 - 1u)], l1 + 1u < k_vec4);
-    let na1 = a1_x * inv_rms * ga1;
-    let nb1 = b1_x * inv_rms * gb1;
-    sm_X[l1 + 0u] = vec4<f32>(na1.x, na1.z, nb1.x, nb1.z);
-    sm_X[l1 + 1u] = vec4<f32>(na1.y, na1.w, nb1.y, nb1.w);
+  // Pass 2: Re-read L1/L2-hot X (<= 8 KB), apply inv_rms * gamma, and write pre-swizzled 8 KB sm_X
+  for (var p: u32 = 0u; p < 2u; p = p + 1u) {
+    let loc = (p * 128u + tid) * 2u;
+    let in0 = loc < k_vec4;
+    let in1 = (loc + 1u) < k_vec4;
+    let c0 = min(loc, k_vec4 - 1u);
+    let c1 = min(loc + 1u, k_vec4 - 1u);
+    let na = select(vec4<f32>(0.0), (X[x_row_base + c0] * inv_rms) * norm_gamma[c0], in0);
+    let nb = select(vec4<f32>(0.0), (X[x_row_base + c1] * inv_rms) * norm_gamma[c1], in1);
+    sm_X[loc + 0u] = vec4<f32>(na.x, na.z, nb.x, nb.z);
+    sm_X[loc + 1u] = vec4<f32>(na.y, na.w, nb.y, nb.w);
   }
   workgroupBarrier();
 

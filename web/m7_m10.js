@@ -18,7 +18,11 @@ const $ = (id) => document.getElementById(id);
 const logEl = $("log");
 const tblBody = $("bench-body");
 
+let customLogFn = null;
+let customOnRowFn = null;
+
 function log(msg) {
+  if (customLogFn) { customLogFn(msg); return; }
   const ts = new Date().toLocaleTimeString();
   if (logEl) {
     logEl.textContent += `[${ts}] ${msg}\n`;
@@ -38,6 +42,23 @@ let wg = null;
 let hasTimestamp = false;
 let oracleMap = new Map();
 const report = { timestamp: new Date().toISOString(), milestones: {} };
+
+/** Inject an existing WebGPU runtime so external suites (e.g. /bench.html) can run M7-M10 cleanly. */
+export function configureM7M10Runtime({ device: dev, wg: wgInst, hasTimestamp: hasTs, oracleMap: oMap, logFn, onRowFn }) {
+  device = dev;
+  wg = wgInst;
+  hasTimestamp = Boolean(hasTs);
+  if (oMap) oracleMap = oMap;
+  customLogFn = logFn || null;
+  customOnRowFn = onRowFn || null;
+  report.timestamp = new Date().toISOString();
+  report.milestones = {};
+  delete report.m8Run;
+}
+
+export function getM7M10Report() {
+  return report;
+}
 
 // ---------------- Reusable GPU Buffer & Timestamp-Query Helpers ----------------
 function uploadBuf(typedArr, usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST) {
@@ -60,13 +81,31 @@ async function readBuf(gpuBuf, byteLength, TypedArrayCtor, offset = 0) {
 
 // Bracketed timestamp-query micro-timer (matches M1-M6 methodology!)
 async function timeGpuOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 1 } = {}) {
-  for (let w = 0; w < warmups; w++) {
-    const enc = device.createCommandEncoder();
-    const unis = await encodeFn(enc);
-    device.queue.submit([enc.finish()]);
+  const isHeavy = repsPerRun <= 1;
+  if (isHeavy) {
+    // Heavy ops (e.g. FA2 4K/8K): drain each warmup & run to avoid WDDM/Metal TDR timeouts
+    for (let w = 0; w < Math.max(warmups, 2); w++) {
+      const enc = device.createCommandEncoder();
+      const u = await encodeFn(enc);
+      device.queue.submit([enc.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      if (Array.isArray(u)) u.forEach((b) => b?.destroy?.());
+      else u?.destroy?.();
+    }
+  } else {
+    // Fast ops: submit ONE continuous back-to-back warmup encoder so GPU clocks boost into P0,
+    // then drain once & release warmup uniforms BEFORE starting the timed encoder.
+    const warmReps = Math.min(96, Math.max(warmups * repsPerRun, repsPerRun * 4));
+    const encW = device.createCommandEncoder();
+    const warmCleanup = [];
+    for (let k = 0; k < warmReps; k++) {
+      const u = await encodeFn(encW);
+      if (Array.isArray(u)) warmCleanup.push(...u);
+      else if (u) warmCleanup.push(u);
+    }
+    device.queue.submit([encW.finish()]);
     await device.queue.onSubmittedWorkDone();
-    if (Array.isArray(unis)) unis.forEach((u) => u?.destroy?.());
-    else unis?.destroy?.();
+    while (warmCleanup.length) warmCleanup.pop()?.destroy?.();
   }
 
   if (hasTimestamp) {
@@ -77,24 +116,42 @@ async function timeGpuOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 1 } = 
 
     const wall0 = performance.now();
     const toDestroy = [];
-    for (let r = 0; r < runs; r++) {
-      const enc = device.createCommandEncoder();
-      const tp0 = enc.beginComputePass({ timestampWrites: { querySet: qs, beginningOfPassWriteIndex: r * 2 } });
-      tp0.end();
-      for (let k = 0; k < repsPerRun; k++) {
+    if (isHeavy) {
+      for (let r = 0; r < runs; r++) {
+        const enc = device.createCommandEncoder();
+        const tp0 = enc.beginComputePass({ timestampWrites: { querySet: qs, beginningOfPassWriteIndex: r * 2 } });
+        tp0.end();
         const u = await encodeFn(enc);
         if (Array.isArray(u)) toDestroy.push(...u);
         else if (u) toDestroy.push(u);
+        const tp1 = enc.beginComputePass({ timestampWrites: { querySet: qs, endOfPassWriteIndex: r * 2 + 1 } });
+        tp1.end();
+        if (r === runs - 1) {
+          enc.resolveQuerySet(qs, 0, qCount, resBuf, 0);
+          enc.copyBufferToBuffer(resBuf, 0, rdBuf, 0, qCount * 8);
+        }
+        device.queue.submit([enc.finish()]);
+        await device.queue.onSubmittedWorkDone();
       }
-      const tp1 = enc.beginComputePass({ timestampWrites: { querySet: qs, endOfPassWriteIndex: r * 2 + 1 } });
-      tp1.end();
-      if (r === runs - 1) {
-        enc.resolveQuerySet(qs, 0, qCount, resBuf, 0);
-        enc.copyBufferToBuffer(resBuf, 0, rdBuf, 0, qCount * 8);
+    } else {
+      // Single continuous timed command encoder -> 100% GPU duty cycle, zero inter-submit P-state jitter!
+      const enc = device.createCommandEncoder();
+      for (let r = 0; r < runs; r++) {
+        const tp0 = enc.beginComputePass({ timestampWrites: { querySet: qs, beginningOfPassWriteIndex: r * 2 } });
+        tp0.end();
+        for (let k = 0; k < repsPerRun; k++) {
+          const u = await encodeFn(enc);
+          if (Array.isArray(u)) toDestroy.push(...u);
+          else if (u) toDestroy.push(u);
+        }
+        const tp1 = enc.beginComputePass({ timestampWrites: { querySet: qs, endOfPassWriteIndex: r * 2 + 1 } });
+        tp1.end();
       }
+      enc.resolveQuerySet(qs, 0, qCount, resBuf, 0);
+      enc.copyBufferToBuffer(resBuf, 0, rdBuf, 0, qCount * 8);
       device.queue.submit([enc.finish()]);
+      await device.queue.onSubmittedWorkDone();
     }
-    await device.queue.onSubmittedWorkDone();
     const wallMs = (performance.now() - wall0) / (runs * repsPerRun);
 
     await rdBuf.mapAsync(GPUMapMode.READ);
@@ -133,6 +190,11 @@ async function timeGpuOp(encodeFn, { warmups = 3, runs = 10, repsPerRun = 1 } = 
 
 function addRow({ milestone, name, size, wgMs, metricStr, cudaKey, refLabel = "Exact Oracle", pctOverride = null, accuracy, pass }) {
   const ora = cudaKey ? oracleMap.get(cudaKey) : null;
+  if (customOnRowFn) {
+    customOnRowFn({ milestone, name, size, wgMs, metricStr, cudaKey, refLabel, pctOverride, accuracy, pass, ora });
+    return;
+  }
+  if (!tblBody) return;
   let pctHtml = pctOverride ? `<span class="good">${pctOverride}</span>` : "—";
   let cudaStr = ora ? `${ora.ms.toFixed(3)} ms (${ora.metric.toFixed(1)} ${ora.unit})` : refLabel;
   if (ora && wgMs > 0) {
@@ -1443,4 +1505,6 @@ async function init() {
   }
 }
 
-init();
+if ($("btn-run-all")) {
+  init();
+}

@@ -566,10 +566,11 @@ export async function runMilestone1Suite(ctx, onProgress) {
     device.queue.writeBuffer(bufA, 0, Adf);
     device.queue.writeBuffer(bufB, 0, Bdf);
 
+    const useFma = ctx.useFma === false ? 0 : 1;
     const pb = new ArrayBuffer(32);
     const dv = new DataView(pb);
     dv.setUint32(0, N, true); dv.setUint32(4, N, true); dv.setUint32(8, N, true);
-    dv.setUint32(12, 1, true); // use_fma = 1 (verified true fused FMA!)
+    dv.setUint32(12, useFma, true); // auto-selected via df64 hardware canary!
     dv.setFloat32(16, 0.0, true); dv.setFloat32(20, 1.0, true);
     device.queue.writeBuffer(bufP, 0, pb);
 
@@ -630,7 +631,7 @@ export async function runMilestone1Suite(ctx, onProgress) {
 
     const cudaDgemm = oracleMap.get("cublas_dgemm_1024");
     const pctOfCudaDgemm = cudaDgemm ? (gflops / cudaDgemm.metric) * 100 : null;
-    report.df64_gemm_1024 = { gflops, pctOfCudaDgemm, relL2, hiOnlyRelL2, ...timing };
+    report.df64_gemm_1024 = { gflops, pctOfCudaDgemm, relL2, hiOnlyRelL2, usedFma: Boolean(useFma), ...timing };
     log(`[DF64-GEMM 1024] ${gflops.toFixed(1)} GFLOPS (${timing.medianMs.toFixed(2)} ms) -> ${pctOfCudaDgemm?.toFixed(1)}% of native cuBLAS DGEMM (${cudaDgemm?.metric.toFixed(1)} GFLOPS)! rel_L2=${fmtSci(relL2)} (vs f32-hi ${fmtSci(hiOnlyRelL2)})`);
   }
 

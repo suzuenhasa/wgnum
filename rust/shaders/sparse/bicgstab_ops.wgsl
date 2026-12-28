@@ -30,35 +30,39 @@ struct BicgParams {
 var<workgroup> sa: array<vec2<f32>, 256>;
 var<workgroup> sb: array<vec2<f32>, 256>;
 
+fn keep_b(x: f32, z0: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(x) ^ (bitcast<u32>(z0) & 0x7fffffffu));
+}
+
 fn df_add_b(a: vec2<f32>, b: vec2<f32>, z0: f32) -> vec2<f32> {
-    let sm = (a.x + b.x) + z0;
-    let vv = sm - a.x;
-    let e = (a.x - (sm - vv)) + (b.x - vv);
-    let lo = (a.y + b.y) + e;
-    let hi = (sm + lo) + z0;
-    return vec2<f32>(hi, lo - (hi - sm));
+    let sm = keep_b(a.x + b.x, z0);
+    let vv = keep_b(sm - a.x, z0);
+    let e = keep_b(a.x - keep_b(sm - vv, z0), z0) + keep_b(b.x - vv, z0);
+    let lo = keep_b(a.y + b.y, z0) + e;
+    let hi = keep_b(sm + lo, z0);
+    return vec2<f32>(hi, keep_b(lo - keep_b(hi - sm, z0), z0));
 }
 
 fn df_fma_b(a: f32, b: f32, acc: vec2<f32>, z0: f32) -> vec2<f32> {
-    let pr = a * b;
+    let pr = keep_b(a * b, z0);
     var pe: f32;
     if (params.use_fma != 0u) {
         pe = fma(a, b, -pr);
     } else {
-        let ca = (4097.0 * a) + z0;
-        let a_hi = ca - (ca - a);
-        let a_lo = a - a_hi;
-        let cb = (4097.0 * b) + z0;
-        let b_hi = cb - (cb - b);
-        let b_lo = b - b_hi;
-        pe = (((a_hi * b_hi - pr) + a_hi * b_lo) + a_lo * b_hi) + a_lo * b_lo;
+        let ca = keep_b(4097.0 * a, z0);
+        let a_hi = keep_b(ca - keep_b(ca - a, z0), z0);
+        let a_lo = keep_b(a - a_hi, z0);
+        let cb = keep_b(4097.0 * b, z0);
+        let b_hi = keep_b(cb - keep_b(cb - b, z0), z0);
+        let b_lo = keep_b(b - b_hi, z0);
+        pe = keep_b(keep_b(keep_b(a_hi * b_hi - pr, z0) + a_hi * b_lo, z0) + a_lo * b_hi, z0) + a_lo * b_lo;
     }
-    let sm = (acc.x + pr) + z0;
-    let vv = sm - acc.x;
-    let e = (acc.x - (sm - vv)) + (pr - vv);
-    let lo = (acc.y + pe) + e;
-    let hi = (sm + lo) + z0;
-    return vec2<f32>(hi, lo - (hi - sm));
+    let sm = keep_b(acc.x + pr, z0);
+    let vv = keep_b(sm - acc.x, z0);
+    let e = keep_b(acc.x - keep_b(sm - vv, z0), z0) + keep_b(pr - vv, z0);
+    let lo = keep_b(acc.y + pe, z0) + e;
+    let hi = keep_b(sm + lo, z0);
+    return vec2<f32>(hi, keep_b(lo - keep_b(hi - sm, z0), z0));
 }
 
 // 1. Dot(r0, r) -> partials (for rho_curr)

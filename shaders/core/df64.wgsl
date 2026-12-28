@@ -15,15 +15,18 @@
 
 var<private> _df_zero: f32 = 0.0;
 var<private> _df_one: f32 = 1.0;
+var<private> _df_zmask: u32 = 0u;
 
 fn df_init(runtime_zero: f32, runtime_one: f32) {
     _df_zero = runtime_zero;
     _df_one = runtime_one;
+    _df_zmask = bitcast<u32>(runtime_zero) & 0x7fffffffu;
 }
 
-// Runtime-guarded barrier that prevents compile-time algebraic reassociation.
+// Integer-domain runtime barrier: blocks FP -ffast-math algebraic reassociation
+// across Metal/MSL, DXC, SPIR-V, and Tint while preserving every IEEE-754 bit verbatim!
 fn df_keep(x: f32) -> f32 {
-    return x * _df_one + _df_zero;
+    return bitcast<f32>(bitcast<u32>(x) ^ _df_zmask);
 }
 
 fn df_from_f32(x: f32) -> vec2<f32> {

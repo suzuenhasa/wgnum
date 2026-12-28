@@ -60,8 +60,8 @@ async function timeRuns(device, hasTimestamp, { label, restore, recordOnce, warm
         enc.copyBufferToBuffer(resBuf, 0, rdBuf, 0, runs * 16);
       }
       device.queue.submit([enc.finish()]);
+      await device.queue.onSubmittedWorkDone();
     }
-    await device.queue.onSubmittedWorkDone();
     const wallTot = performance.now() - t0;
     await rdBuf.mapAsync(GPUMapMode.READ);
     const ts = new BigUint64Array(rdBuf.getMappedRange().slice(0));

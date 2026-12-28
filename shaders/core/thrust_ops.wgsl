@@ -34,32 +34,36 @@ struct ThrustParams {
 var<workgroup> sm_df: array<vec2<f32>, 256>;
 var<workgroup> sm_f: array<f32, 256>;
 
+fn keep_t(x: f32, z0: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(x) ^ (bitcast<u32>(z0) & 0x7fffffffu));
+}
+
 fn df_add_t(a: vec2<f32>, b: vec2<f32>, z0: f32) -> vec2<f32> {
-    let s = (a.x + b.x) + z0;
-    let v = s - a.x;
-    let e = (a.x - (s - v)) + (b.x - v);
-    let lo = (a.y + b.y) + e;
-    let hi = (s + lo) + z0;
-    return vec2<f32>(hi, lo - (hi - s));
+    let s = keep_t(a.x + b.x, z0);
+    let v = keep_t(s - a.x, z0);
+    let e = keep_t(a.x - keep_t(s - v, z0), z0) + keep_t(b.x - v, z0);
+    let lo = keep_t(a.y + b.y, z0) + e;
+    let hi = keep_t(s + lo, z0);
+    return vec2<f32>(hi, keep_t(lo - keep_t(hi - s, z0), z0));
 }
 
 fn df_sq_add_t(a: f32, acc: vec2<f32>, z0: f32, uf: u32) -> vec2<f32> {
-    let pr = a * a;
+    let pr = keep_t(a * a, z0);
     var pe: f32;
     if (uf != 0u) {
         pe = fma(a, a, -pr);
     } else {
-        let ca = (4097.0 * a) + z0;
-        let a_hi = ca - (ca - a);
-        let a_lo = a - a_hi;
-        pe = (((a_hi * a_hi - pr) + a_hi * a_lo) + a_lo * a_hi) + a_lo * a_lo;
+        let ca = keep_t(4097.0 * a, z0);
+        let a_hi = keep_t(ca - keep_t(ca - a, z0), z0);
+        let a_lo = keep_t(a - a_hi, z0);
+        pe = keep_t(keep_t(keep_t(a_hi * a_hi - pr, z0) + a_hi * a_lo, z0) + a_lo * a_hi, z0) + a_lo * a_lo;
     }
-    let s = (acc.x + pr) + z0;
-    let v = s - acc.x;
-    let e = (acc.x - (s - v)) + (pr - v);
-    let lo = (acc.y + pe) + e;
-    let hi = (s + lo) + z0;
-    return vec2<f32>(hi, lo - (hi - s));
+    let s = keep_t(acc.x + pr, z0);
+    let v = keep_t(s - acc.x, z0);
+    let e = keep_t(acc.x - keep_t(s - v, z0), z0) + keep_t(pr - v, z0);
+    let lo = keep_t(acc.y + pe, z0) + e;
+    let hi = keep_t(s + lo, z0);
+    return vec2<f32>(hi, keep_t(lo - keep_t(hi - s, z0), z0));
 }
 
 // 1. Generic parallel reduction (df64 Sum/SumSq or Min/Max/Prod)

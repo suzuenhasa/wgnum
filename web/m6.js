@@ -38,12 +38,21 @@ function passDesc(sTs, eTs) {
 
 // Bracketed GPU hardware timestamp timer (beats 65.5 us DX12 quantization cleanly!)
 async function timeBracketed(device, hasTimestamp, { label, recordOnce, reps = 1, warmups = 3, runs = 8 }) {
-  for (let w = 0; w < warmups; w++) {
-    const enc = device.createCommandEncoder({ label: `${label}-w${w}` });
-    for (let k = 0; k < reps; k++) recordOnce(enc, null, null);
-    device.queue.submit([enc.finish()]);
+  const isHeavy = reps <= 1 || label.includes("syevdx");
+  if (isHeavy) {
+    for (let w = 0; w < warmups; w++) {
+      const enc = device.createCommandEncoder({ label: `${label}-w${w}` });
+      for (let k = 0; k < reps; k++) recordOnce(enc, null, null);
+      device.queue.submit([enc.finish()]);
+      await device.queue.onSubmittedWorkDone();
+    }
+  } else {
+    const warmReps = Math.min(96, Math.max(warmups * reps, reps * 4));
+    const encW = device.createCommandEncoder({ label: `${label}-warmup` });
+    for (let k = 0; k < warmReps; k++) recordOnce(encW, null, null);
+    device.queue.submit([encW.finish()]);
+    await device.queue.onSubmittedWorkDone();
   }
-  await device.queue.onSubmittedWorkDone();
 
   if (hasTimestamp) {
     const qs = device.createQuerySet({ type: "timestamp", count: runs * 2 });
@@ -51,17 +60,32 @@ async function timeBracketed(device, hasTimestamp, { label, recordOnce, reps = 1
     const rdBuf = device.createBuffer({ size: runs * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
 
     const t0 = performance.now();
-    for (let r = 0; r < runs; r++) {
-      const enc = device.createCommandEncoder({ label: `${label}-r${r}` });
-      for (let k = 0; k < reps; k++) {
-        const sTs = k === 0 ? { querySet: qs, idx: r * 2 } : null;
-        const eTs = k === reps - 1 ? { querySet: qs, idx: r * 2 + 1 } : null;
-        recordOnce(enc, sTs, eTs);
+    if (isHeavy) {
+      for (let r = 0; r < runs; r++) {
+        const enc = device.createCommandEncoder({ label: `${label}-r${r}` });
+        for (let k = 0; k < reps; k++) {
+          const sTs = k === 0 ? { querySet: qs, idx: r * 2 } : null;
+          const eTs = k === reps - 1 ? { querySet: qs, idx: r * 2 + 1 } : null;
+          recordOnce(enc, sTs, eTs);
+        }
+        if (r === runs - 1) {
+          enc.resolveQuerySet(qs, 0, runs * 2, resBuf, 0);
+          enc.copyBufferToBuffer(resBuf, 0, rdBuf, 0, runs * 16);
+        }
+        device.queue.submit([enc.finish()]);
+        if (reps <= 1) await device.queue.onSubmittedWorkDone();
       }
-      if (r === runs - 1) {
-        enc.resolveQuerySet(qs, 0, runs * 2, resBuf, 0);
-        enc.copyBufferToBuffer(resBuf, 0, rdBuf, 0, runs * 16);
+    } else {
+      const enc = device.createCommandEncoder({ label: `${label}-timed` });
+      for (let r = 0; r < runs; r++) {
+        for (let k = 0; k < reps; k++) {
+          const sTs = k === 0 ? { querySet: qs, idx: r * 2 } : null;
+          const eTs = k === reps - 1 ? { querySet: qs, idx: r * 2 + 1 } : null;
+          recordOnce(enc, sTs, eTs);
+        }
       }
+      enc.resolveQuerySet(qs, 0, runs * 2, resBuf, 0);
+      enc.copyBufferToBuffer(resBuf, 0, rdBuf, 0, runs * 16);
       device.queue.submit([enc.finish()]);
     }
     await device.queue.onSubmittedWorkDone();
@@ -1469,7 +1493,7 @@ export async function runMilestone6Suite(ctx, onProgress) {
     };
 
     const timing = await timeBracketed(device, hasTimestamp, {
-      label: "gesvdr_1024_r16", reps: 3, warmups: 2, runs: 8, recordOnce: runGesvdr,
+      label: "gesvdr_1024_r16", reps: 1, warmups: 2, runs: 6, recordOnce: runGesvdr,
     });
 
     const rdS = device.createBuffer({ size: P * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });

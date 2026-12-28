@@ -32,6 +32,8 @@ var<workgroup> rot_c: array<f32, 16>;
 var<workgroup> rot_s: array<f32, 16>;
 var<workgroup> svals: array<f32, 32>;
 var<workgroup> sperm: array<u32, 32>;
+var<workgroup> tmp_w: array<f32, 32>;
+var<workgroup> wg_rank: u32;
 
 @compute @workgroup_size(32)
 fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
@@ -179,44 +181,86 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
     workgroupBarrier();
 
-    // 6. Orthonormal null-space completion in U strictly inside R^{n_act} for rank-deficient matrices
-    if (lane == 0u && mat_scale > 0.0 && svals[n_act - 1u] <= rank_tol) {
-        var rank: u32 = 0u;
-        for (var k = 0u; k < n_act; k = k + 1u) {
-            if (svals[k] > rank_tol) { rank = k + 1u; }
+    // 6. Parallel 32-lane orthonormal null-space completion in U strictly inside R^{n_act}
+    //    (Zero local array spills! Uses exact pigeonhole argmin basis vector + 2-pass DGKS
+    //    with workgroupUniformLoad so every workgroupBarrier stays in strictly uniform flow.)
+    if (lane == 0u) {
+        if (mat_scale > 0.0 && svals[n_act - 1u] <= rank_tol) {
+            var r_cnt: u32 = 0u;
+            for (var k = 0u; k < n_act; k = k + 1u) {
+                if (svals[k] > rank_tol) { r_cnt = k + 1u; }
+            }
+            wg_rank = r_cnt;
+        } else {
+            wg_rank = n_act;
         }
-        for (var k = rank; k < n_act; k = k + 1u) {
-            let dst_col = sperm[k];
-            var best_w: array<f32, 32>;
-            var best_nrm = -1.0;
-            for (var b = 0u; b < n_act; b = b + 1u) {
-                var w: array<f32, 32>;
-                for (var r = 0u; r < n_act; r = r + 1u) { w[r] = select(0.0, 1.0, r == b); }
-                for (var pass_i = 0u; pass_i < 2u; pass_i = pass_i + 1u) {
-                    for (var j = 0u; j < k; j = j + 1u) {
-                        let q_col = sperm[j];
-                        var dot_qw = 0.0;
-                        for (var r = 0u; r < n_act; r = r + 1u) { dot_qw = fma(As[r * 33u + q_col], w[r], dot_qw); }
-                        for (var r = 0u; r < n_act; r = r + 1u) { w[r] = fma(-dot_qw, As[r * 33u + q_col], w[r]); }
-                    }
-                }
-                var n2_w = 0.0;
-                for (var r = 0u; r < n_act; r = r + 1u) { n2_w = fma(w[r], w[r], n2_w); }
-                let nrm = sqrt(n2_w);
-                if (nrm > best_nrm) {
-                    best_nrm = nrm;
-                    best_w = w;
-                    if (nrm > 0.5) { break; }
+    }
+    let u_rank = workgroupUniformLoad(&wg_rank);
+    for (var k = u_rank; k < n_act; k = k + 1u) {
+        // Find pivot row b* = argmin_{0 <= r < n_act} sum_{j < k} U[r, j]^2 in parallel
+        var row_sq: f32 = 1e30;
+        if (lane < n_act) {
+            var sq: f32 = 0.0;
+            for (var j = 0u; j < k; j = j + 1u) {
+                let qv = As[lane * 33u + sperm[j]];
+                sq = fma(qv, qv, sq);
+            }
+            row_sq = sq;
+        }
+        tmp_w[lane] = row_sq;
+        workgroupBarrier();
+
+        if (lane == 0u) {
+            var best_b = 0u;
+            var best_v = tmp_w[0u];
+            for (var b = 1u; b < n_act; b = b + 1u) {
+                if (tmp_w[b] < best_v) {
+                    best_v = tmp_w[b];
+                    best_b = b;
                 }
             }
-            let inv_n = select(0.0, 1.0 / best_nrm, best_nrm > 1e-12);
-            for (var r = 0u; r < n_act; r = r + 1u) {
-                As[r * 33u + dst_col] = best_w[r] * inv_n;
-            }
-            for (var r = n_act; r < 32u; r = r + 1u) {
-                As[r * 33u + dst_col] = 0.0;
+            rot_p[0u] = best_b;
+        }
+        workgroupBarrier();
+
+        let b_star = rot_p[0u];
+        var w_l: f32 = select(0.0, 1.0, lane == b_star && lane < n_act);
+
+        // Twice-iterated DGKS Gram-Schmidt across all 32 lanes in parallel
+        for (var pass_i = 0u; pass_i < 2u; pass_i = pass_i + 1u) {
+            for (var j = 0u; j < k; j = j + 1u) {
+                let q_l = select(0.0, As[lane * 33u + sperm[j]], lane < n_act);
+                tmp_w[lane] = q_l * w_l;
+                workgroupBarrier();
+                if (lane < 16u) { tmp_w[lane] = tmp_w[lane] + tmp_w[lane + 16u]; }
+                workgroupBarrier();
+                if (lane < 8u)  { tmp_w[lane] = tmp_w[lane] + tmp_w[lane + 8u]; }
+                workgroupBarrier();
+                if (lane < 4u)  { tmp_w[lane] = tmp_w[lane] + tmp_w[lane + 4u]; }
+                workgroupBarrier();
+                if (lane < 2u)  { tmp_w[lane] = tmp_w[lane] + tmp_w[lane + 2u]; }
+                workgroupBarrier();
+                let dot_qw = tmp_w[0u] + tmp_w[1u];
+                w_l = fma(-dot_qw, q_l, w_l);
+                workgroupBarrier();
             }
         }
+
+        tmp_w[lane] = w_l * w_l;
+        workgroupBarrier();
+        if (lane < 16u) { tmp_w[lane] = tmp_w[lane] + tmp_w[lane + 16u]; }
+        workgroupBarrier();
+        if (lane < 8u)  { tmp_w[lane] = tmp_w[lane] + tmp_w[lane + 8u]; }
+        workgroupBarrier();
+        if (lane < 4u)  { tmp_w[lane] = tmp_w[lane] + tmp_w[lane + 4u]; }
+        workgroupBarrier();
+        if (lane < 2u)  { tmp_w[lane] = tmp_w[lane] + tmp_w[lane + 2u]; }
+        workgroupBarrier();
+        let n2_w = tmp_w[0u] + tmp_w[1u];
+        let inv_n = select(0.0, inverseSqrt(n2_w), n2_w > 1e-24);
+        let dst_col = sperm[k];
+        As[lane * 33u + dst_col] = select(0.0, w_l * inv_n, lane < n_act);
+        workgroupBarrier();
     }
     workgroupBarrier();
 

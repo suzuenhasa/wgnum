@@ -33,45 +33,51 @@ var<workgroup> As: array<vec2<f32>, 1024>; // 16 * 64 (8,192 B + 8,192 B = 16,38
 var<workgroup> Bs: array<vec2<f32>, 1024>; // 16 * 64
 
 var<private> _z: f32 = 0.0;
+var<private> _zm: u32 = 0u;
+
+// Integer-domain runtime barrier that blocks Metal/MSL/DXC -ffast-math reassociation.
+fn keep_f(x: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(x) ^ _zm);
+}
 
 // Ultra-lean compiler-safe df64 FMA (acc += a * b) using verified hardware FMA!
 // ~16 FP32 instructions per df64 FMA (= 2 df64 FLOPs) -> 8x faster than Dekker!
 fn df64_fma_fast(a: vec2<f32>, b: vec2<f32>, acc: vec2<f32>) -> vec2<f32> {
     // TwoProd via hardware FMA (exact single-rounding verified by Milestone 0 canary!)
-    let p_hi = a.x * b.x;
+    let p_hi = keep_f(a.x * b.x);
     let p_err = fma(a.x, b.x, -p_hi);
     let p_lo = fma(a.x, b.y, fma(a.y, b.x, p_err));
 
-    // Guarded Knuth TwoSum (acc.x + p_hi) — runtime `_z` prevents compiler folding!
-    let s = (acc.x + p_hi) + _z;
-    let v = s - acc.x;
-    let e = (acc.x - (s - v)) + (p_hi - v);
+    // Guarded Knuth TwoSum (acc.x + p_hi) — integer-XOR barrier blocks Metal fast-math folding!
+    let s = keep_f(acc.x + p_hi);
+    let v = keep_f(s - acc.x);
+    let e = keep_f(acc.x - keep_f(s - v)) + keep_f(p_hi - v);
 
     // Combine low parts & single QuickTwoSum renormalization
-    let lo_sum = (acc.y + p_lo) + e;
-    let hi_out = (s + lo_sum) + _z;
-    let lo_out = lo_sum - (hi_out - s);
+    let lo_sum = keep_f(acc.y + p_lo) + e;
+    let hi_out = keep_f(s + lo_sum);
+    let lo_out = keep_f(lo_sum - keep_f(hi_out - s));
     return vec2<f32>(hi_out, lo_out);
 }
 
 // Portable Dekker Veltkamp fallback (used only on GPUs where FMA canary fails)
 fn df64_fma_dekker(a: vec2<f32>, b: vec2<f32>, acc: vec2<f32>) -> vec2<f32> {
-    let p_hi = a.x * b.x;
-    let ca = (4097.0 * a.x) + _z;
-    let a_hi = ca - (ca - a.x);
-    let a_lo = a.x - a_hi;
-    let cb = (4097.0 * b.x) + _z;
-    let b_hi = cb - (cb - b.x);
-    let b_lo = b.x - b_hi;
-    let p_err = (((a_hi * b_hi - p_hi) + a_hi * b_lo) + a_lo * b_hi) + a_lo * b_lo;
-    let p_lo = p_err + a.x * b.y + a.y * b.x;
+    let p_hi = keep_f(a.x * b.x);
+    let ca = keep_f(4097.0 * a.x);
+    let a_hi = keep_f(ca - keep_f(ca - a.x));
+    let a_lo = keep_f(a.x - a_hi);
+    let cb = keep_f(4097.0 * b.x);
+    let b_hi = keep_f(cb - keep_f(cb - b.x));
+    let b_lo = keep_f(b.x - b_hi);
+    let p_err = keep_f(keep_f(keep_f(a_hi * b_hi - p_hi) + a_hi * b_lo) + a_lo * b_hi) + a_lo * b_lo;
+    let p_lo = keep_f(p_err + a.x * b.y) + a.y * b.x;
 
-    let s = (acc.x + p_hi) + _z;
-    let v = s - acc.x;
-    let e = (acc.x - (s - v)) + (p_hi - v);
-    let lo_sum = (acc.y + p_lo) + e;
-    let hi_out = (s + lo_sum) + _z;
-    let lo_out = lo_sum - (hi_out - s);
+    let s = keep_f(acc.x + p_hi);
+    let v = keep_f(s - acc.x);
+    let e = keep_f(acc.x - keep_f(s - v)) + keep_f(p_hi - v);
+    let lo_sum = keep_f(acc.y + p_lo) + e;
+    let hi_out = keep_f(s + lo_sum);
+    let lo_out = keep_f(lo_sum - keep_f(hi_out - s));
     return vec2<f32>(hi_out, lo_out);
 }
 
@@ -82,6 +88,7 @@ fn main(
     @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
     _z = params.df_zero;
+    _zm = bitcast<u32>(params.df_zero) & 0x7fffffffu;
 
     // L2 tile swizzle
     let group_h = 8u;

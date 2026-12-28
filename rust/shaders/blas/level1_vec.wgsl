@@ -43,35 +43,39 @@ fn axpy_main(
 
 var<workgroup> s_df: array<vec2<f32>, 256>;
 
+fn keep_z(x: f32, z: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(x) ^ (bitcast<u32>(z) & 0x7fffffffu));
+}
+
 fn df_add_z(a: vec2<f32>, b: vec2<f32>, z: f32) -> vec2<f32> {
-    let s = (a.x + b.x) + z;
-    let v = s - a.x;
-    let e = (a.x - (s - v)) + (b.x - v);
-    let lo = (a.y + b.y) + e;
-    let hi = (s + lo) + z;
-    return vec2<f32>(hi, lo - (hi - s));
+    let s = keep_z(a.x + b.x, z);
+    let v = keep_z(s - a.x, z);
+    let e = keep_z(a.x - keep_z(s - v, z), z) + keep_z(b.x - v, z);
+    let lo = keep_z(a.y + b.y, z) + e;
+    let hi = keep_z(s + lo, z);
+    return vec2<f32>(hi, keep_z(lo - keep_z(hi - s, z), z));
 }
 
 fn df_fma_scalar(a: f32, b: f32, acc: vec2<f32>, z: f32, use_fma: u32) -> vec2<f32> {
-    let p = a * b;
+    let p = keep_z(a * b, z);
     var pe: f32;
     if (use_fma != 0u) {
         pe = fma(a, b, -p);
     } else {
-        let ca = (4097.0 * a) + z;
-        let a_hi = ca - (ca - a);
-        let a_lo = a - a_hi;
-        let cb = (4097.0 * b) + z;
-        let b_hi = cb - (cb - b);
-        let b_lo = b - b_hi;
-        pe = (((a_hi * b_hi - p) + a_hi * b_lo) + a_lo * b_hi) + a_lo * b_lo;
+        let ca = keep_z(4097.0 * a, z);
+        let a_hi = keep_z(ca - keep_z(ca - a, z), z);
+        let a_lo = keep_z(a - a_hi, z);
+        let cb = keep_z(4097.0 * b, z);
+        let b_hi = keep_z(cb - keep_z(cb - b, z), z);
+        let b_lo = keep_z(b - b_hi, z);
+        pe = keep_z(keep_z(keep_z(a_hi * b_hi - p, z) + a_hi * b_lo, z) + a_lo * b_hi, z) + a_lo * b_lo;
     }
-    let s = (acc.x + p) + z;
-    let v = s - acc.x;
-    let e = (acc.x - (s - v)) + (p - v);
-    let lo = (acc.y + pe) + e;
-    let hi = (s + lo) + z;
-    return vec2<f32>(hi, lo - (hi - s));
+    let s = keep_z(acc.x + p, z);
+    let v = keep_z(s - acc.x, z);
+    let e = keep_z(acc.x - keep_z(s - v, z), z) + keep_z(p - v, z);
+    let lo = keep_z(acc.y + pe, z) + e;
+    let hi = keep_z(s + lo, z);
+    return vec2<f32>(hi, keep_z(lo - keep_z(hi - s, z), z));
 }
 
 @compute @workgroup_size(256)

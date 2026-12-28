@@ -37,10 +37,14 @@ struct GraphExtParams {
 var<workgroup> sm_hi: array<f32, 256>;
 var<workgroup> sm_lo: array<f32, 256>;
 
+fn keep_g(x: f32, z0: f32) -> f32 {
+  return bitcast<f32>(bitcast<u32>(x) ^ (bitcast<u32>(z0) & 0x7fffffffu));
+}
+
 fn two_sum_g(a: f32, b: f32, z0: f32) -> vec2<f32> {
-  let s = (a + b) + z0;
-  let bb = s - a;
-  return vec2<f32>(s, (a - (s - bb)) + (b - bb));
+  let s = keep_g(a + b, z0);
+  let bb = keep_g(s - a, z0);
+  return vec2<f32>(s, keep_g(a - keep_g(s - bb, z0), z0) + keep_g(b - bb, z0));
 }
 
 fn df_add_g(a: vec2<f32>, b: vec2<f32>, z0: f32) -> vec2<f32> {

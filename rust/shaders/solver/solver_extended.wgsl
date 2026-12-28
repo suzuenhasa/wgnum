@@ -44,26 +44,30 @@ var<workgroup> sm_u1: array<u32, 64>;
 var<workgroup> sm_scalar_f: f32;
 
 // ---------------- df64 helpers (with runtime FMA / Veltkamp-Dekker fallback) ----------------
+fn keep_s(x: f32, z0: f32) -> f32 {
+  return bitcast<f32>(bitcast<u32>(x) ^ (bitcast<u32>(z0) & 0x7fffffffu));
+}
+
 fn two_sum_s(a: f32, b: f32, z0: f32) -> vec2<f32> {
-  let s = (a + b) + z0;
-  let bb = s - a;
-  let e = (a - (s - bb)) + (b - bb);
+  let s = keep_s(a + b, z0);
+  let bb = keep_s(s - a, z0);
+  let e = keep_s(a - keep_s(s - bb, z0), z0) + keep_s(b - bb, z0);
   return vec2<f32>(s, e);
 }
 
 fn two_prod_s(a: f32, b: f32, z0: f32, use_fma: u32) -> vec2<f32> {
-  let p = a * b;
+  let p = keep_s(a * b, z0);
   if (use_fma != 0u) {
     return vec2<f32>(p, fma(a, b, -p));
   }
   const SPLIT: f32 = 4097.0;
-  let ca = SPLIT * a + z0;
-  let ahi = ca - (ca - a);
-  let alo = a - ahi;
-  let cb = SPLIT * b + z0;
-  let bhi = cb - (cb - b);
-  let blo = b - bhi;
-  let e = ((ahi * bhi - p) + ahi * blo + alo * bhi) + alo * blo;
+  let ca = keep_s(SPLIT * a, z0);
+  let ahi = keep_s(ca - keep_s(ca - a, z0), z0);
+  let alo = keep_s(a - ahi, z0);
+  let cb = keep_s(SPLIT * b, z0);
+  let bhi = keep_s(cb - keep_s(cb - b, z0), z0);
+  let blo = keep_s(b - bhi, z0);
+  let e = keep_s(keep_s(keep_s(ahi * bhi - p, z0) + ahi * blo, z0) + alo * bhi, z0) + alo * blo;
   return vec2<f32>(p, e);
 }
 

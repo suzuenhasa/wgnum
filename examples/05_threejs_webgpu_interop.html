@@ -1139,8 +1139,16 @@
       });
       const wg = createWgNum(device, { shaderBaseUrl: "/shaders" });
 
-      const renderer = new THREE.WebGPURenderer({ device, antialias: true });
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      const urlParams = new URLSearchParams(window.location.search);
+      const qOverride = urlParams.get("quality");
+      const isMobile = qOverride === "mobile"
+        ? true
+        : qOverride === "high"
+          ? false
+          : (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || Boolean(window.matchMedia?.("(pointer: coarse)")?.matches));
+
+      const renderer = new THREE.WebGPURenderer({ device, antialias: !isMobile });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, isMobile ? 1.0 : 2));
       renderer.setSize(window.innerWidth, window.innerHeight);
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 1.05;
@@ -1157,8 +1165,8 @@
       controls.maxDistance = 85;
       controls.target.set(0, 0.4, -14);
 
-      // Physical state (supports optional ?preset=day|storm|golden|moon|sunset)
-      const urlPreset = new URLSearchParams(window.location.search).get("preset");
+      // Physical state (supports optional ?preset=day|storm|golden|moon|sunset & ?quality=mobile|high)
+      const urlPreset = urlParams.get("preset");
       const initKey = (urlPreset && PRESETS[urlPreset]) ? urlPreset : "sunset";
       const state = { ...PRESETS[initKey] };
       const sunVecFromAngles = (elevDeg, azDeg) => {
@@ -1174,7 +1182,8 @@
       const uMoonMode   = uniform(state.moon);
 
       // 5 Zero-Copy GPU StorageTextures (all written by compute shaders, zero CPU readback!)
-      const N = 256;
+      const N = isMobile ? 128 : 256;
+      const log2N = Math.round(Math.log2(N));
       const texCasc0  = makeStorageTex(N, N, THREE.RepeatWrapping, true);
       const texCasc1  = makeStorageTex(N, N, THREE.RepeatWrapping, true);
       const texCasc2  = makeStorageTex(N, N, THREE.RepeatWrapping, true);
@@ -1204,8 +1213,8 @@
       });
       scene.add(new THREE.Mesh(new THREE.SphereGeometry(580, 48, 24), skyMat));
 
-      // Camera-Centered 513x513 Radial Clipmap (263,169 vertices, 524,288 tris)
-      const V = 513;
+      // Camera-Centered Radial Clipmap (513x513 on desktop, 257x257 on mobile touchscreens)
+      const V = isMobile ? 257 : 513;
       const geo = new THREE.PlaneGeometry(1, 1, V - 1, V - 1);
       geo.rotateX(-Math.PI / 2);
 
@@ -1314,10 +1323,10 @@
       const uPack   = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       const uClip   = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
-      // Batched 9-channel 256x256 2D Inverse FFT (exact physical meters & slopes)
+      // Batched 9-channel N x N 2D Inverse FFT (exact physical meters & slopes)
       {
         const ab = new ArrayBuffer(32), dv = new DataView(ab);
-        dv.setUint32(0, N, true); dv.setUint32(4, 8, true); dv.setUint32(8, 9 * N, true);
+        dv.setUint32(0, N, true); dv.setUint32(4, log2N, true); dv.setUint32(8, 9 * N, true);
         dv.setFloat32(16, 1.0, true); dv.setFloat32(20, 1.0, true);
         device.queue.writeBuffer(uFftInv, 0, ab);
       }
@@ -1358,6 +1367,7 @@
 
       // Wire HUD Controls & Presets (strictly physical parameters!)
       const $ = (id) => document.getElementById(id);
+      let atmoDirty = true;
       const syncUi = () => {
         $("s-elev").value = state.elev;   $("v-elev").textContent = `${state.elev.toFixed(1)}°`;
         $("s-az").value = state.az;       $("v-az").textContent = `${Math.round(state.az)}°`;
@@ -1370,6 +1380,7 @@
         uWaterDepth.value = state.depth;
         uChlConc.value = state.chl;
         uMoonMode.value = state.moon;
+        atmoDirty = true;
       };
 
       const bindSlider = (id, key, fmt) => {
@@ -1414,7 +1425,9 @@
       const packAb = new ArrayBuffer(32), packDv = new DataView(packAb);
       const clipAb = new ArrayBuffer(32), clipDv = new DataView(clipAb);
       const viewDir = new THREE.Vector3();
-      let simTime = 0, frames = 0, tLast = performance.now();
+      let simTime = 0, frames = 0, frameCount = 0, tLast = performance.now();
+      const atmoInterval = isMobile ? 6 : 2;
+      const vertK = Math.round((V * V) / 1000);
 
       stat.textContent = "Running first GPU frame...";
       function animate() {
@@ -1423,18 +1436,22 @@
         uSimTime.value = simTime;
         controls.update();
 
-        // Update 8-Band Physical Atmosphere + Irradiance Integrator Uniforms
-        const sDir = uSunDir.value;
-        atmoDv.setFloat32(0,  sDir.x, true);
-        atmoDv.setFloat32(4,  sDir.y, true);
-        atmoDv.setFloat32(8,  sDir.z, true);
-        atmoDv.setFloat32(12, state.turb, true);
-        atmoDv.setFloat32(16, state.cloud, true);
-        atmoDv.setFloat32(20, simTime, true);
-        atmoDv.setFloat32(24, state.moon, true);
-        // Physical relative scale: moonlight is faint reflected sunlight (camera EV auto-exposes cleanly!)
-        atmoDv.setFloat32(28, state.moon > 0.5 ? 0.55 : 16.0, true);
-        device.queue.writeBuffer(uAtmo, 0, atmoAb);
+        const runAtmo = atmoDirty || (frameCount % atmoInterval === 0);
+        if (runAtmo) {
+          atmoDirty = false;
+          // Update 8-Band Physical Atmosphere + Irradiance Integrator Uniforms
+          const sDir = uSunDir.value;
+          atmoDv.setFloat32(0,  sDir.x, true);
+          atmoDv.setFloat32(4,  sDir.y, true);
+          atmoDv.setFloat32(8,  sDir.z, true);
+          atmoDv.setFloat32(12, state.turb, true);
+          atmoDv.setFloat32(16, state.cloud, true);
+          atmoDv.setFloat32(20, simTime, true);
+          atmoDv.setFloat32(24, state.moon, true);
+          // Physical relative scale: moonlight is faint reflected sunlight (camera EV auto-exposes cleanly!)
+          atmoDv.setFloat32(28, state.moon > 0.5 ? 0.55 : 16.0, true);
+          device.queue.writeBuffer(uAtmo, 0, atmoAb);
+        }
 
         specDv.setUint32(0, N, true);
         specDv.setFloat32(16, simTime, true);
@@ -1457,14 +1474,16 @@
         clipDv.setFloat32(20, fz, true);
         device.queue.writeBuffer(uClip, 0, clipAb);
 
-        // Execute 100% GPU Radiative-Transfer Atmosphere + 9x 256^2 wgFFT + Clipmap!
+        // Execute 100% GPU Radiative-Transfer Atmosphere + 9x N^2 wgFFT + Clipmap!
         const enc = device.createCommandEncoder();
+        let p;
+        if (runAtmo) {
+          p = enc.beginComputePass();
+          p.setPipeline(pipeAtmoEnv); p.setBindGroup(0, bgAtmoEnv); p.dispatchWorkgroups(512 / 16, 256 / 16); p.end();
 
-        let p = enc.beginComputePass();
-        p.setPipeline(pipeAtmoEnv); p.setBindGroup(0, bgAtmoEnv); p.dispatchWorkgroups(512 / 16, 256 / 16); p.end();
-
-        p = enc.beginComputePass();
-        p.setPipeline(pipeAtmoLight); p.setBindGroup(0, bgAtmoLight); p.dispatchWorkgroups(1); p.end();
+          p = enc.beginComputePass();
+          p.setPipeline(pipeAtmoLight); p.setBindGroup(0, bgAtmoLight); p.dispatchWorkgroups(1); p.end();
+        }
 
         p = enc.beginComputePass();
         p.setPipeline(pipeSpec); p.setBindGroup(0, bgSpec); p.dispatchWorkgroups(N / 16, N / 16, 3); p.end();
@@ -1491,10 +1510,11 @@
         renderer.render(scene, camera);
 
         frames++;
+        frameCount++;
         const now = performance.now();
         if (now - tLast >= 500) {
           const fps = (frames * 1000) / (now - tLast);
-          stat.textContent = `8-Band Atmo + 9× 256² JONSWAP wgFFT · 263k verts · ${fps.toFixed(1)} FPS`;
+          stat.textContent = `8-Band Atmo + 9× ${N}² JONSWAP wgFFT · ${vertK}k verts · ${fps.toFixed(1)} FPS`;
           frames = 0; tLast = now;
         }
       }
