@@ -27,6 +27,7 @@ fn trig_f32_sincos(
   @builtin(num_workgroups) nwg: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
+  trig_init(tp.u0);
   let i = (wid.y * nwg.x + wid.x) * 256u + lid.x;
   if (i >= tp.n) { return; }
   out_v2[i] = sincos_exact(in_f32_a[i]);
@@ -38,6 +39,7 @@ fn trig_f32_atan2(
   @builtin(num_workgroups) nwg: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
+  trig_init(tp.u0);
   let i = (wid.y * nwg.x + wid.x) * 256u + lid.x;
   if (i >= tp.n) { return; }
   out_f32[i] = atan2_exact(in_f32_a[i], in_f32_b[i]);
@@ -49,6 +51,7 @@ fn trig_f32_asin_acos(
   @builtin(num_workgroups) nwg: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
+  trig_init(tp.u0);
   let i = (wid.y * nwg.x + wid.x) * 256u + lid.x;
   if (i >= tp.n) { return; }
   let x = in_f32_a[i];

@@ -70,6 +70,11 @@
         <h2>AAA Real-Time Ray-Traced Sanctuary (RTGI, GGX PBR, Soft Shadows &amp; SVGF)</h2>
         <p class="desc">Full pure-WGSL real-time raytracing engine: animated Karras Triangle BVH (<code>buildTriangleBvh</code> + zero-alloc <code>refitTriangleBvh</code>), smooth interpolated normals, Cook-Torrance GGX PBR, 1-bounce colored RTGI, 3 area lights (<code>Sobol32</code> QMC), reflecting pool, temporal reprojection + 3-pass albedo-demodulated SVGF denoiser &amp; AgX filmic bloom.</p>
       </a>
+      <a class="card cinema" href="./13_fp16_tf72_lab.html">
+        <div class="tag cinema">13 &bull; Core 72-Bit tf72 (&gt; native f64!) &amp; FP16 (shader-f16) Benchmark Lab</div>
+        <h2>72-Bit Triple-Float vs. Native <code>float64</code> &amp; FP16 Speedup Shootout</h2>
+        <p class="desc">Interactive precision &amp; performance lab: runs a live Hilbert Cholesky ladder (<code>H₆&ndash;H₁₅</code>) proving WebGPU <code>tf72</code> (~21.6 digits) solves <code>H₁₄</code> (&kappa; &approx; 2.5&times;10<sup>19</sup>) where native CPU <code>float64</code> crashes, plus live GPU-timestamped <code>shader-f16</code> vs. <code>f32</code> speedups for HGEMM, FlashAttention-2 &amp; 1D FFT.</p>
+      </a>
     </div>
 
     <h3 class="sec">Core GPU Scientific Transformation Tutorials</h3>
@@ -96,7 +101,7 @@
       </a>
     </div>
     <footer>
-      <a href="/wgnum/">&larr; Back to M0–M6 Interactive Showcases Arena</a> &nbsp;&bull;&nbsp;
+      <a href="/">&larr; Back to M0–M6 Interactive Showcases Arena</a> &nbsp;&bull;&nbsp;
       <a href="/wgnum/m7_m10.html">M7–M10 Complete CUDA Kit Arena (wgRAND · wgTENSOR · wgDNN · wgGRAPH · wgSPATIAL) &rarr;</a>
     </footer>
   </main>

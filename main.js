@@ -1,12 +1,12 @@
 // ============================================================================
 // The WebGPU Journey — Main Arena Controller (Milestone 0 + Milestone 1)
 // ============================================================================
-import { OrbitalFitDemo, runMilestone1Suite } from "/wgnum/m1.js";
-import { CorotationalSoftBodyDemo, runMilestone2Suite } from "/wgnum/m2.js";
-import { FluidSparseDemo, runMilestone3Suite } from "/wgnum/m3.js";
-import { runAnisotropicRace, runMilestone4Suite } from "/wgnum/m4.js";
-import { HairFurDemo, runMilestone5Suite } from "/wgnum/m5.js";
-import { SvdVideoDenoiserDemo, FftSpectralLabDemo, runMilestone6Suite } from "/wgnum/m6.js";
+import { OrbitalFitDemo, runMilestone1Suite } from "/m1.js";
+import { CorotationalSoftBodyDemo, runMilestone2Suite } from "/m2.js";
+import { FluidSparseDemo, runMilestone3Suite } from "/m3.js";
+import { runAnisotropicRace, runMilestone4Suite } from "/m4.js";
+import { HairFurDemo, runMilestone5Suite } from "/m5.js";
+import { SvdVideoDenoiserDemo, FftSpectralLabDemo, runMilestone6Suite } from "/m6.js";
 
 const $ = (id) => document.getElementById(id);
 const logEl = $("log");

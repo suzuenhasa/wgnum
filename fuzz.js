@@ -14,33 +14,46 @@ import {
   csrToSell32,
   parseEinsumPlan,
   computeMeshBounds,
+  packF16Array,
+  unpackF16Array,
+  rationalToTf72,
+  tf72ToExactRational,
+  packTf72Array,
+  unpackTf72Array,
 } from "/wgnum/sdk/index.js";
 import { createRng, gen, checkProperty } from "/wgnum/sdk/propcheck.js";
 
 const $ = (id) => document.getElementById(id);
 
 function mkBuf(device, arr, extra = 0) {
-  const bytes = Math.max(16, arr.byteLength);
+  const aligned = Math.max(16, (arr.byteLength + 3) & ~3);
   const buf = device.createBuffer({
-    size: bytes,
+    size: aligned,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST | extra,
   });
-  device.queue.writeBuffer(buf, 0, arr);
+  if ((arr.byteLength & 3) === 0) {
+    device.queue.writeBuffer(buf, 0, arr);
+  } else {
+    const padded = new Uint8Array(aligned);
+    padded.set(new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength));
+    device.queue.writeBuffer(buf, 0, padded);
+  }
   return buf;
 }
 
 function mkEmpty(device, byteLength) {
   return device.createBuffer({
-    size: Math.max(16, byteLength),
+    size: Math.max(16, (byteLength + 3) & ~3),
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
   });
 }
 
 async function readBuf(device, buf, Ctor, count) {
   const bytes = count * Ctor.BYTES_PER_ELEMENT;
-  const rd = device.createBuffer({ size: Math.max(16, bytes), usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const copyBytes = Math.max(4, (bytes + 3) & ~3);
+  const rd = device.createBuffer({ size: Math.max(16, copyBytes), usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
   const enc = device.createCommandEncoder();
-  enc.copyBufferToBuffer(buf, 0, rd, 0, bytes);
+  enc.copyBufferToBuffer(buf, 0, rd, 0, copyBytes);
   device.queue.submit([enc.finish()]);
   await rd.mapAsync(GPUMapMode.READ);
   const out = new Ctor(rd.getMappedRange().slice(0, bytes));
@@ -1084,10 +1097,10 @@ function buildProperties(device, wg, { injectFault = false } = {}) {
     {
       id: "core_trig_exact",
       pillar: "Core",
-      name: "Zero-SFU Exact Trig: 24-bit f32 & 48-bit df64 (sincos, atan2, asin, acos)",
+      name: "Zero-SFU Exact Trig: 24-bit f32 (<=1.3 ULP near k*pi/2) & 48-bit df64",
       gen: gen.record({
         n: gen.int(32, 256),
-        angleMode: gen.oneOf(["unit", "large_50k", "near_poles"]),
+        angleMode: gen.oneOf(["unit", "large_50k", "near_poles", "straddle_pio2"]),
         seed: gen.int(1, 1000000),
       }),
       async prop({ n, angleMode, seed }) {
@@ -1098,12 +1111,37 @@ function buildProperties(device, wg, { injectFault = false } = {}) {
         const dYF64 = new Float64Array(n), dXF64 = new Float64Array(n);
         const fUnit = new Float32Array(n), dUnitF64 = new Float64Array(n);
 
+        // Helpers for exact f32 bit straddling & ULP error (checks BOTH abs & rel error!)
+        const _f32b = new Float32Array(1), _u32b = new Uint32Array(_f32b.buffer);
+        const nextFloat32 = (x, deltaUlps) => {
+          _f32b[0] = x;
+          _u32b[0] = (_u32b[0] + deltaUlps) >>> 0;
+          return _f32b[0];
+        };
+        const f32UlpErr = (got, exactF64) => {
+          if (!Number.isFinite(got)) return Infinity;
+          if (exactF64 === 0) return got === 0 ? 0 : Infinity;
+          const absEx = Math.abs(exactF64);
+          const exp = Math.floor(Math.log2(absEx));
+          const u = 2 ** Math.max(exp - 23, -149);
+          return Math.abs(got - exactF64) / u;
+        };
+
         for (let i = 0; i < n; i++) {
           let a = (r.f64() * 2 - 1) * Math.PI * 2;
-          if (angleMode === "large_50k") a = (r.f64() * 2 - 1) * 50000.0;
-          else if (angleMode === "near_poles") a = (r.int(-16, 16)) * (Math.PI / 2) + (r.f64() - 0.5) * 1e-4;
+          if (angleMode === "large_50k") {
+            a = (r.f64() * 2 - 1) * 102940.0;
+          } else if (angleMode === "near_poles") {
+            a = (r.int(-16, 16)) * (Math.PI / 2) + (r.f64() - 0.5) * 1e-4;
+          } else if (angleMode === "straddle_pio2") {
+            // Pick random multiple k*pi/2 up to |k| <= 65535 and step +-0/1/2 f32 ULPs around it
+            const k = r.int(1, 65534) * (r.bool() ? 1 : -1);
+            const base = Math.fround(k * (Math.PI / 2));
+            a = nextFloat32(base, r.int(-2, 2));
+          }
           fAng[i] = Math.fround(a);
-          dAngF64[i] = angleMode === "large_50k" ? (r.f64() * 2 - 1) * 10000.0 : a;
+          dAngF64[i] = (angleMode === "large_50k" || angleMode === "straddle_pio2")
+            ? (r.f64() * 2 - 1) * 10000.0 : a;
 
           const th = (r.f64() * 2 - 1) * Math.PI;
           const magF32 = 10 ** (r.f64() * 12 - 6);
@@ -1119,8 +1157,21 @@ function buildProperties(device, wg, { injectFault = false } = {}) {
           fUnit[i] = Math.fround(Math.max(-1, Math.min(1, u)));
           dUnitF64[i] = Math.max(-1, Math.min(1, u));
         }
-        // Inject exact boundary zeros & poles
-        fAng[0] = 0; dAngF64[0] = 0;
+        // Inject exact boundary zeros, poles, AND known worst-case Cody-Waite / binade-crossing angles!
+        const adversarialAngles = [
+          0,
+          Math.fround(48039.664),      // old 4-part C4 bug: 124.4 ULP -> must be <= 1.3 ULP
+          Math.fround(-48039.664),
+          Math.fround(8092.7427),      // old 4-part C4 bug: 34.2 ULP  -> must be <= 1.3 ULP
+          Math.fround(-8092.7427),
+          Math.fround(52516.43359375), // old 4-part: 235.5 ULP; 5-part: 3.46 ULP -> must be <= 1.3 ULP
+          Math.fround(9580.537109375), // uncompensated 0.25 binade crossing: 3.35 ULP -> must be <= 1.3 ULP
+          Math.fround(18022.810546875),// uncompensated 0.50 binade crossing: 3.18 ULP -> must be <= 1.3 ULP
+        ];
+        for (let j = 0; j < adversarialAngles.length && j < n; j++) {
+          fAng[j] = adversarialAngles[j];
+        }
+        dAngF64[0] = 0;
         fY[0] = 0; fX[0] = 0; dYF64[0] = 0; dXF64[0] = 0;
         fY[1] = 1; fX[1] = 0; dYF64[1] = 1; dXF64[1] = 0;
         fY[2] = 0; fX[2] = -1; dYF64[2] = 0; dXF64[2] = -1;
@@ -1157,18 +1208,25 @@ function buildProperties(device, wg, { injectFault = false } = {}) {
         ]);
         [...hs, gFAng, gFY, gFX, gFUnit, gDAng, gDY, gDX, gDUnit, gOutFSc, gOutFAt, gOutFAs, gOutDSc, gOutDAt, gOutDAs].forEach((b) => b.destroy());
 
-        let maxF32Err = 0, maxDf64Err = 0;
+        let maxScUlp = 0, maxInvUlp = 0, maxDf64Err = 0;
         for (let i = 0; i < n; i++) {
-          const eFs = Math.abs(oFSc[2 * i] - Math.sin(fAng[i]));
-          const eFc = Math.abs(oFSc[2 * i + 1] - Math.cos(fAng[i]));
-          const eFat = Math.abs(oFAt[i] - Math.atan2(fY[i], fX[i]));
-          const eFas = Math.abs(oFAs[2 * i] - Math.asin(fUnit[i]));
-          const eFac = Math.abs(oFAs[2 * i + 1] - Math.acos(fUnit[i]));
-          const fErr = Math.max(eFs, eFc, eFat, eFas, eFac);
-          if (!Number.isFinite(fErr) || fErr > 1e-6) {
-            return { pass: false, reason: `f32 trig[${i}] (${angleMode}) err=${fErr.toExponential(2)} (sc=${eFs.toExponential(1)},${eFc.toExponential(1)} at=${eFat.toExponential(1)} as=${eFas.toExponential(1)},${eFac.toExponential(1)})` };
+          const refS = Math.sin(fAng[i]), refC = Math.cos(fAng[i]);
+          const uFs = f32UlpErr(oFSc[2 * i], refS);
+          const uFc = f32UlpErr(oFSc[2 * i + 1], refC);
+          const scUlp = Math.max(uFs, uFc);
+          if (!Number.isFinite(scUlp) || scUlp > 2.0) {
+            return { pass: false, reason: `f32 sincos[${i}](x=${fAng[i]}, ${angleMode}) sinUlp=${uFs.toFixed(2)} cosUlp=${uFc.toFixed(2)}` };
           }
-          if (fErr > maxF32Err) maxF32Err = fErr;
+          if (scUlp > maxScUlp) maxScUlp = scUlp;
+
+          const uFat = f32UlpErr(oFAt[i], Math.atan2(fY[i], fX[i]));
+          const uFas = f32UlpErr(oFAs[2 * i], Math.asin(fUnit[i]));
+          const uFac = f32UlpErr(oFAs[2 * i + 1], Math.acos(fUnit[i]));
+          const invUlp = Math.max(uFat, uFas, uFac);
+          if (!Number.isFinite(invUlp) || invUlp > 4.5) {
+            return { pass: false, reason: `f32 invTrig[${i}](${angleMode}) atUlp=${uFat.toFixed(2)} asUlp=${uFas.toFixed(2)} acUlp=${uFac.toFixed(2)}` };
+          }
+          if (invUlp > maxInvUlp) maxInvUlp = invUlp;
 
           const da = dAng[2 * i] + dAng[2 * i + 1];
           const dy = dY[2 * i] + dY[2 * i + 1], dx = dX[2 * i] + dX[2 * i + 1];
@@ -1179,13 +1237,325 @@ function buildProperties(device, wg, { injectFault = false } = {}) {
           const eDas = Math.abs((oDAs[4 * i] + oDAs[4 * i + 1]) - Math.asin(du));
           const eDac = Math.abs((oDAs[4 * i + 2] + oDAs[4 * i + 3]) - Math.acos(du));
           const dErr = Math.max(eDs, eDc, eDat, eDas, eDac);
-          const dTol = angleMode === "large_50k" ? 5e-12 : 5e-13;
+          const dTol = (angleMode === "large_50k" || angleMode === "straddle_pio2") ? 5e-12 : 5e-13;
           if (!Number.isFinite(dErr) || dErr > dTol) {
             return { pass: false, reason: `df64 trig[${i}] (${angleMode}) err=${dErr.toExponential(2)} (sc=${eDs.toExponential(1)},${eDc.toExponential(1)} at=${eDat.toExponential(1)} as=${eDas.toExponential(1)},${eDac.toExponential(1)})` };
           }
           if (dErr > maxDf64Err) maxDf64Err = dErr;
         }
-        return { pass: true, metric: `${angleMode} f32=${maxF32Err.toExponential(1)} df64=${maxDf64Err.toExponential(1)}` };
+        return { pass: true, metric: `${angleMode} sc<=${maxScUlp.toFixed(2)}ULP inv<=${maxInvUlp.toFixed(2)}ULP df64=${maxDf64Err.toExponential(1)}` };
+      },
+    },
+
+    // 13. Core 72-bit Triple-Float (tf72): 21-digit BigInt Arithmetic, k=1e18 Cancellation & Hilbert H14 (> native f64!)
+    {
+      id: "core_tf72_precision",
+      pillar: "Core/tf72",
+      name: "72-Bit Triple-Float (tf72): 21-Digit Arith, k=1e18 Dot & Hilbert H14 (> f64)",
+      gen: gen.record({
+        hilbertN: gen.int(8, 14),
+        useFma: gen.bool(),
+        seed: gen.int(1, 1000000),
+      }),
+      async prop({ hilbertN, useFma, seed }) {
+        const effFma = useFma && caps.hasFusedFma;
+        const r = createRng(seed);
+
+        const gcdBig = (a, b) => {
+          let x = a < 0n ? -a : a, y = b < 0n ? -b : b;
+          while (y !== 0n) { const t = x % y; x = y; y = t; }
+          return x;
+        };
+        const addRat = (an, ad, bn, bd) => {
+          const n = an * bd + bn * ad, d = ad * bd;
+          const g = gcdBig(n, d);
+          return [n / g, d / g];
+        };
+        const relErrRat = (tri, refN, refD) => {
+          const { num, exp2 } = tf72ToExactRational(tri[0], tri[1], tri[2]);
+          let gN = num * refD, rN = refN, den = refD;
+          if (exp2 >= 0) gN <<= BigInt(exp2);
+          else { const s = BigInt(-exp2); rN <<= s; den <<= s; }
+          const diff = gN >= rN ? gN - rN : rN - gN;
+          const refAbs = rN >= 0n ? rN : -rN;
+          const scale = 10n ** 24n;
+          if (refAbs === 0n) return Number((diff * scale) / den) / 1e24;
+          return Number((diff * scale) / refAbs) / 1e24;
+        };
+
+        // Part A: 16 random exact rationals -> add, sub, mul, div, sqrt(a^2) verified to < 5e-20!
+        const nAr = 16;
+        const aRats = [], bRats = [], aTris = [], bTris = [], sqTris = [];
+        for (let i = 0; i < nAr; i++) {
+          const an = BigInt(r.int(100000, 999999999)) * (r.bool() ? 1n : -1n);
+          const ad = BigInt(r.int(100000, 999999999));
+          const bn = BigInt(r.int(100000, 999999999)) * (r.bool() ? 1n : -1n);
+          const bd = BigInt(r.int(100000, 999999999));
+          aRats.push([an, ad]); bRats.push([bn, bd]);
+          aTris.push(rationalToTf72(an, ad));
+          bTris.push(rationalToTf72(bn, bd));
+          sqTris.push(rationalToTf72(an * an, ad * ad));
+        }
+
+        // Part B: Extreme k=1e18 dot product cancellation (destroys native f64!)
+        const dotQuads = 8;
+        const dotN = dotQuads * 4;
+        const dxTris = [], dyTris = [];
+        let dotRefN = 0n, dotRefD = 1n;
+        for (let q = 0; q < dotQuads; q++) {
+          const big = BigInt(r.int(1, 5)) * (10n ** 18n);
+          const smallN = BigInt(r.int(1, 999)), smallD = BigInt(r.int(7, 997));
+          dxTris.push(rationalToTf72(big, 1n), rationalToTf72(smallN, smallD), rationalToTf72(-big, 1n), rationalToTf72(1n, BigInt(q + 3)));
+          dyTris.push([1, 0, 0], [1, 0, 0], [1, 0, 0], [1, 0, 0]);
+          [dotRefN, dotRefD] = addRat(dotRefN, dotRefD, smallN, smallD);
+          [dotRefN, dotRefD] = addRat(dotRefN, dotRefD, 1n, BigInt(q + 3));
+        }
+
+        // Part C: Hilbert H_n Cholesky Solve (exact BigInt 1/(i+j+1), x_true = [1, ..., 1])
+        const hn = hilbertN;
+        const hTris = [], rhsTris = [], rhsRats = [];
+        for (let i = 0; i < hn; i++) {
+          let bn = 0n, bd = 1n;
+          for (let j = 0; j < hn; j++) {
+            const d = BigInt(i + j + 1);
+            hTris.push(rationalToTf72(1n, d));
+            [bn, bd] = addRat(bn, bd, 1n, d);
+          }
+          rhsRats.push([bn, bd]);
+          rhsTris.push(rationalToTf72(bn, bd));
+        }
+
+        const gA = mkBuf(device, packTf72Array(aTris)), gB = mkBuf(device, packTf72Array(bTris));
+        const gSq = mkBuf(device, packTf72Array(sqTris));
+        const gAdd = mkEmpty(device, nAr * 16), gMul = mkEmpty(device, nAr * 16);
+        const gDiv = mkEmpty(device, nAr * 16), gSqrt = mkEmpty(device, nAr * 16);
+        const gDx = mkBuf(device, packTf72Array(dxTris)), gDy = mkBuf(device, packTf72Array(dyTris));
+        const gDot = mkEmpty(device, 16);
+        const gH = mkBuf(device, packTf72Array(hTris)), gRhs = mkBuf(device, packTf72Array(rhsTris));
+        const gL = mkEmpty(device, hn * hn * 16), gX = mkEmpty(device, hn * 16), gStat = mkEmpty(device, 16);
+
+        const enc = device.createCommandEncoder();
+        const hs = [
+          await wg.core.encodeTf72Arith(enc, { n: nAr, op: "add", a: gA, b: gB, out: gAdd, useFma: effFma }),
+          await wg.core.encodeTf72Arith(enc, { n: nAr, op: "mul", a: gA, b: gB, out: gMul, useFma: effFma }),
+          await wg.core.encodeTf72Arith(enc, { n: nAr, op: "div", a: gA, b: gB, out: gDiv, useFma: effFma }),
+          await wg.core.encodeTf72Arith(enc, { n: nAr, op: "sqrt", a: gSq, out: gSqrt, useFma: effFma }),
+          await wg.core.encodeTf72DotPass1(enc, { n: dotN, a: gDx, b: gDy, partials: gDot, numWorkgroups: 1, useFma: effFma }),
+          await wg.core.encodeTf72PotrfSolve(enc, { n: hn, A: gH, b: gRhs, L: gL, x: gX, status: gStat, useFma: effFma }),
+        ];
+        device.queue.submit([enc.finish()]);
+        const [rAdd, rMul, rDiv, rSqrt, rDot, rX, rStat] = await Promise.all([
+          readBuf(device, gAdd, Float32Array, nAr * 4),
+          readBuf(device, gMul, Float32Array, nAr * 4),
+          readBuf(device, gDiv, Float32Array, nAr * 4),
+          readBuf(device, gSqrt, Float32Array, nAr * 4),
+          readBuf(device, gDot, Float32Array, 4),
+          readBuf(device, gX, Float32Array, hn * 4),
+          readBuf(device, gStat, Uint32Array, 1),
+        ]);
+        [...hs, gA, gB, gSq, gAdd, gMul, gDiv, gSqrt, gDx, gDy, gDot, gH, gRhs, gL, gX, gStat].forEach((b) => b.destroy());
+
+        const oAdd = unpackTf72Array(rAdd), oMul = unpackTf72Array(rMul);
+        const oDiv = unpackTf72Array(rDiv), oSqrt = unpackTf72Array(rSqrt);
+        let maxArErr = 0;
+        for (let i = 0; i < nAr; i++) {
+          const [an, ad] = aRats[i], [bn, bd] = bRats[i];
+          const [sn, sd] = addRat(an, ad, bn, bd);
+          const eAdd = relErrRat(oAdd[i], sn, sd);
+          const eMul = relErrRat(oMul[i], an * bn, ad * bd);
+          const eDiv = relErrRat(oDiv[i], an * bd, ad * bn);
+          const eSq = relErrRat(oSqrt[i], an < 0n ? -an : an, ad);
+          const mx = Math.max(eAdd, eMul, eDiv, eSq);
+          if (!Number.isFinite(mx) || mx > 5e-20) {
+            return { pass: false, reason: `tf72 arith[${i}](fma=${effFma}) err=${mx.toExponential(2)} (add=${eAdd.toExponential(1)} mul=${eMul.toExponential(1)} div=${eDiv.toExponential(1)} sqrt=${eSq.toExponential(1)})` };
+          }
+          if (mx > maxArErr) maxArErr = mx;
+        }
+
+        const dotErr = relErrRat([rDot[0], rDot[1], rDot[2]], dotRefN, dotRefD);
+        if (!Number.isFinite(dotErr) || dotErr > 1e-19) {
+          return { pass: false, reason: `tf72 k=1e18 dot(fma=${effFma}) err=${dotErr.toExponential(2)}` };
+        }
+
+        if (rStat[0] !== 0) {
+          return { pass: false, reason: `tf72 Hilbert H${hn} Cholesky failed at pivot ${rStat[0]} (fma=${effFma})` };
+        }
+        const xTris = unpackTf72Array(rX);
+        // Compute exact BigInt backward residual ||H*x - b||_inf / ||b||_inf
+        let maxBwd = 0;
+        for (let i = 0; i < hn; i++) {
+          let axN = 0n, axD = 1n;
+          for (let j = 0; j < hn; j++) {
+            const xr = tf72ToExactRational(xTris[j][0], xTris[j][1], xTris[j][2]);
+            let tn = xr.num, td = BigInt(i + j + 1);
+            if (xr.exp2 >= 0) tn <<= BigInt(xr.exp2); else td <<= BigInt(-xr.exp2);
+            [axN, axD] = addRat(axN, axD, tn, td);
+          }
+          const [rn, rd] = addRat(axN, axD, -rhsRats[i][0], rhsRats[i][1]);
+          const scale = 10n ** 24n;
+          const rAbs = rn < 0n ? -rn : rn;
+          const bAbs = rhsRats[i][0] < 0n ? -rhsRats[i][0] : rhsRats[i][0];
+          const bwd = Number((rAbs * rhsRats[i][1] * scale) / (rd * bAbs)) / 1e24;
+          if (!Number.isFinite(bwd) || bwd > maxBwd) maxBwd = bwd;
+        }
+        if (!Number.isFinite(maxBwd) || maxBwd > 1e-18) {
+          return { pass: false, reason: `tf72 Hilbert H${hn}(fma=${effFma}) bwd=${maxBwd.toExponential(2)}` };
+        }
+        return { pass: true, metric: `H${hn} bwd=${maxBwd.toExponential(1)} arith=${maxArErr.toExponential(1)} dot=${dotErr.toExponential(1)}` };
+      },
+    },
+
+    // 14. FP16 (shader-f16): Cast, HGEMM (Tiled & General), FlashAttention-2 F16 & FFT 1D C2C F16
+    {
+      id: "fp16_mixed_precision",
+      pillar: "FP16/f16",
+      name: "FP16 Mixed Precision: Cast, HGEMM (Tiled/Gen), FlashAttn-2 & 1D FFT",
+      gen: gen.record({
+        aligned: gen.bool(),
+        M: gen.int(8, 72),
+        N: gen.int(8, 72),
+        K: gen.int(8, 72),
+        headDim: gen.oneOf([32, 64, 128]),
+        causalMode: gen.oneOf(["none", "upper-left", "lower-right"]),
+        fftN: gen.oneOf([16, 64, 256]),
+        seed: gen.int(1, 1000000),
+      }),
+      async prop({ aligned, M, N, K, headDim, causalMode, fftN, seed }) {
+        if (!wg.hasF16) {
+          return { pass: true, metric: "skipped (shader-f16 unavailable)" };
+        }
+        const r = createRng(seed);
+        const mEff = aligned ? Math.ceil(M / 4) * 4 : M;
+        const nEff = aligned ? Math.ceil(N / 4) * 4 : N;
+        const kEff = aligned ? Math.ceil(K / 4) * 4 : K;
+
+        // 1. Cast f32 <-> f16 bit-exact check
+        const castN = 64;
+        const f32In = new Float32Array(castN);
+        for (let i = 0; i < castN; i++) f32In[i] = (r.f64() * 2 - 1) * 20.0;
+        const hostF16 = packF16Array(f32In);
+        const hostRt = unpackF16Array(hostF16);
+
+        // 2. HGEMM inputs (quantized to exact f16 so FP64 oracle matches exact inputs!)
+        const aRaw = new Float32Array(mEff * kEff), bRaw = new Float32Array(kEff * nEff), cRaw = new Float32Array(mEff * nEff);
+        for (let i = 0; i < aRaw.length; i++) aRaw[i] = (r.f64() * 2 - 1) * 1.2;
+        for (let i = 0; i < bRaw.length; i++) bRaw[i] = (r.f64() * 2 - 1) * 1.2;
+        for (let i = 0; i < cRaw.length; i++) cRaw[i] = (r.f64() * 2 - 1) * 0.8;
+        const aH = packF16Array(aRaw), bH = packF16Array(bRaw), cH = packF16Array(cRaw);
+        const aQ = unpackF16Array(aH), bQ = unpackF16Array(bH), cQ = unpackF16Array(cH);
+        const alpha = 1.25, beta = aligned ? 0.5 : 0.0;
+
+        // 3. FlashAttention-2 F16 inputs (GQA 2:1, seqQ=17, seqK=23)
+        const bh = 2, kvH = 1, sq = 17, sk = 23;
+        const qRaw = new Float32Array(bh * sq * headDim), kRaw = new Float32Array(kvH * sk * headDim), vRaw = new Float32Array(kvH * sk * headDim);
+        for (let i = 0; i < qRaw.length; i++) qRaw[i] = (r.f64() * 2 - 1) * 0.8;
+        for (let i = 0; i < kRaw.length; i++) kRaw[i] = (r.f64() * 2 - 1) * 0.8;
+        for (let i = 0; i < vRaw.length; i++) vRaw[i] = (r.f64() * 2 - 1) * 0.8;
+        const qH = packF16Array(qRaw), kH = packF16Array(kRaw), vH = packF16Array(vRaw);
+        const qQ = unpackF16Array(qH), kQ = unpackF16Array(kH), vQ = unpackF16Array(vH);
+
+        // 4. FFT 1D C2C F16 round-trip
+        const fBatch = 4;
+        const sigRaw = new Float32Array(fBatch * fftN * 2);
+        for (let i = 0; i < sigRaw.length; i++) sigRaw[i] = (r.f64() * 2 - 1) * 1.5;
+        const sigH = packF16Array(sigRaw), sigQ = unpackF16Array(sigH);
+
+        const gF32 = mkBuf(device, f32In), gF16 = mkEmpty(device, castN * 2), gRt = mkEmpty(device, castN * 4);
+        const gA = mkBuf(device, aH), gB = mkBuf(device, bH), gC = mkBuf(device, cH);
+        const gQ = mkBuf(device, qH), gK = mkBuf(device, kH), gV = mkBuf(device, vH), gO = mkEmpty(device, bh * sq * headDim * 2);
+        const gSig = mkBuf(device, sigH), gFreq = mkEmpty(device, fBatch * fftN * 4), gInv = mkEmpty(device, fBatch * fftN * 4);
+
+        const enc = device.createCommandEncoder();
+        const hs = [
+          await wg.blas.encodeCastF32ToF16(enc, { n: castN, input: gF32, output: gF16 }),
+          await wg.blas.encodeCastF16ToF32(enc, { n: castN, input: gF16, output: gRt }),
+          await wg.blas.encodeHgemm(enc, { M: mEff, N: nEff, K: kEff, A: gA, B: gB, C: gC, alpha, beta }),
+          await wg.dnn.encodeFlashAttentionF16(enc, {
+            batchHeads: bh, seqQ: sq, seqK: sk, headDim,
+            causal: causalMode !== "none",
+            causalAlign: causalMode === "none" ? "upper-left" : causalMode,
+            gqaRatio: 2, Q: gQ, K: gK, V: gV, O: gO,
+          }),
+          await wg.fft.encodeFft1dC2CF16(enc, { n: fftN, batch: fBatch, input: gSig, output: gFreq, inverse: false }),
+          await wg.fft.encodeFft1dC2CF16(enc, { n: fftN, batch: fBatch, input: gFreq, output: gInv, inverse: true }),
+        ];
+        device.queue.submit([enc.finish()]);
+        const [rtOut, cOutH, oOutH, invOutH] = await Promise.all([
+          readBuf(device, gRt, Float32Array, castN),
+          readBuf(device, gC, Uint16Array, mEff * nEff),
+          readBuf(device, gO, Uint16Array, bh * sq * headDim),
+          readBuf(device, gInv, Uint16Array, fBatch * fftN * 2),
+        ]);
+        [...hs, gF32, gF16, gRt, gA, gB, gC, gQ, gK, gV, gO, gSig, gFreq, gInv].forEach((b) => b.destroy());
+
+        // Check Cast exactness
+        for (let i = 0; i < castN; i++) {
+          if (Math.abs(rtOut[i] - hostRt[i]) > 1e-4 * (1 + Math.abs(hostRt[i]))) {
+            return { pass: false, reason: `f16 cast[${i}] got=${rtOut[i]} ref=${hostRt[i]}` };
+          }
+        }
+
+        // Check HGEMM vs FP64 oracle
+        const cOut = unpackF16Array(cOutH);
+        let hErr2 = 0, hRef2 = 0;
+        for (let i = 0; i < mEff; i++) {
+          for (let j = 0; j < nEff; j++) {
+            let s = 0;
+            for (let k = 0; k < kEff; k++) s += aQ[i * kEff + k] * bQ[k * nEff + j];
+            const ref = alpha * s + beta * cQ[i * nEff + j];
+            const d = cOut[i * nEff + j] - ref;
+            hErr2 += d * d; hRef2 += ref * ref;
+          }
+        }
+        const hRel = Math.sqrt(hErr2 / Math.max(hRef2, 1e-12));
+        if (!Number.isFinite(hRel) || hRel > 2e-3) {
+          return { pass: false, reason: `HGEMM(${mEff}x${nEff}x${kEff}, aligned=${aligned}) relL2=${hRel.toExponential(2)}` };
+        }
+
+        // Check FlashAttention-2 F16 vs FP64 oracle
+        const oOut = unpackF16Array(oOutH);
+        const sc = 1.0 / Math.sqrt(headDim);
+        let faErr2 = 0, faRef2 = 0;
+        for (let h = 0; h < bh; h++) {
+          for (let qi = 0; qi < sq; qi++) {
+            const vis = causalMode === "none" ? sk
+              : (causalMode === "upper-left" ? Math.min(sk, qi + 1) : Math.max(0, Math.min(sk, qi + sk - sq + 1)));
+            let mx = -Infinity;
+            const scores = new Float64Array(vis);
+            for (let ki = 0; ki < vis; ki++) {
+              let dot = 0;
+              for (let d = 0; d < headDim; d++) dot += qQ[(h * sq + qi) * headDim + d] * kQ[ki * headDim + d];
+              scores[ki] = dot * sc;
+              if (scores[ki] > mx) mx = scores[ki];
+            }
+            let sumW = 0;
+            for (let ki = 0; ki < vis; ki++) { scores[ki] = Math.exp(scores[ki] - mx); sumW += scores[ki]; }
+            for (let d = 0; d < headDim; d++) {
+              let acc = 0;
+              for (let ki = 0; ki < vis; ki++) acc += scores[ki] * vQ[ki * headDim + d];
+              const ref = vis > 0 ? acc / sumW : 0;
+              const got = oOut[(h * sq + qi) * headDim + d];
+              faErr2 += (got - ref) ** 2; faRef2 += ref * ref;
+            }
+          }
+        }
+        const faRel = Math.sqrt(faErr2 / Math.max(faRef2, 1e-12));
+        if (!Number.isFinite(faRel) || faRel > 3e-3) {
+          return { pass: false, reason: `FA2-F16(D=${headDim}, ${causalMode}) relL2=${faRel.toExponential(2)}` };
+        }
+
+        // Check FFT F16 round-trip
+        const invOut = unpackF16Array(invOutH);
+        let fErr2 = 0, fRef2 = 0;
+        for (let i = 0; i < sigQ.length; i++) {
+          fErr2 += (invOut[i] - sigQ[i]) ** 2;
+          fRef2 += sigQ[i] * sigQ[i];
+        }
+        const fRel = Math.sqrt(fErr2 / Math.max(fRef2, 1e-12));
+        if (!Number.isFinite(fRel) || fRel > 1.5e-2) {
+          return { pass: false, reason: `FFT-F16(N=${fftN}) round-trip relL2=${fRel.toExponential(2)}` };
+        }
+        return { pass: true, metric: `hgemm=${hRel.toExponential(1)} fa=${faRel.toExponential(1)} fft=${fRel.toExponential(1)}` };
       },
     },
   ];

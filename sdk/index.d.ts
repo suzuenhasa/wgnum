@@ -12,6 +12,18 @@ export declare function listAllShaders(): Array<ShaderSpec & { group: string; na
 export declare function f64ToDf64(x: number): [number, number];
 export declare function packDf64Array(srcF64: Float64Array): Float32Array;
 export declare function unpackDf64Array(srcDf64: Float32Array): Float64Array;
+export declare function f32ToF16Bits(val: number): number;
+export declare function f16BitsToF32(h: number): number;
+export declare function packF16Array(src: Float32Array | ArrayLike<number>): Uint16Array;
+export declare function unpackF16Array(srcU16: Uint16Array | ArrayLike<number>): Float32Array;
+export declare function rationalToTf72(num: bigint | number, den?: bigint | number): [number, number, number];
+export declare function decimalToTf72(str: string): [number, number, number];
+export declare function f64ToTf72(x: number): [number, number, number];
+export declare function tf72ToF64(x0: number, x1: number, x2: number): number;
+export declare function tf72ToExactRational(x0: number, x1: number, x2: number): { num: bigint; exp2: number };
+export declare function tf72ToDecimal(x0: number, x1: number, x2: number, sigDigits?: number): string;
+export declare function packTf72Array(triples: ArrayLike<[number, number, number]>): Float32Array;
+export declare function unpackTf72Array(srcF32: Float32Array): Array<[number, number, number]>;
 export declare function buildDf64FftTwiddles(n: number): Float32Array;
 export declare function buildSobol32DirectionTable(dims?: number): Uint32Array;
 
@@ -236,8 +248,32 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
     encodeDf64AsinAcos(encoder: GPUCommandEncoder, args: {
       n: number; input: GPUBuffer; output: GPUBuffer;
     }): Promise<DestroyableHandle>;
+    encodeTf72Arith(encoder: GPUCommandEncoder, args: {
+      n: number; op: "add" | "sub" | "mul" | "div" | "sqrt" | 0 | 1 | 2 | 3 | 4;
+      a: GPUBuffer; b?: GPUBuffer; out: GPUBuffer; useFma?: boolean;
+    }): Promise<DestroyableHandle>;
+    encodeTf72DotPass1(encoder: GPUCommandEncoder, args: {
+      n: number; a: GPUBuffer; b: GPUBuffer; partials: GPUBuffer; numWorkgroups?: number; useFma?: boolean;
+    }): Promise<GPUBuffer & { numWorkgroups: number }>;
+    encodeTf72Gemm(encoder: GPUCommandEncoder, args: {
+      M: number; N: number; K: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer; useFma?: boolean;
+    }): Promise<GPUBuffer>;
+    encodeTf72PotrfSolve(encoder: GPUCommandEncoder, args: {
+      n: number; A: GPUBuffer; b: GPUBuffer; L: GPUBuffer; x: GPUBuffer; status: GPUBuffer; useFma?: boolean;
+    }): Promise<GPUBuffer>;
   };
   blas: {
+    encodeCastF32ToF16(encoder: GPUCommandEncoder, args: {
+      n: number; input: GPUBuffer; output: GPUBuffer;
+    }): Promise<DestroyableHandle>;
+    encodeCastF16ToF32(encoder: GPUCommandEncoder, args: {
+      n: number; input: GPUBuffer; output: GPUBuffer;
+    }): Promise<DestroyableHandle>;
+    encodeHgemm(encoder: GPUCommandEncoder, args: {
+      M: number; N: number; K: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;
+      alpha?: number; beta?: number; transA?: boolean; transB?: boolean;
+      ldA?: number; ldB?: number; ldC?: number; offA?: number; offB?: number; offC?: number;
+    }): Promise<GPUBuffer>;
     encodeSgemm(encoder: GPUCommandEncoder, args: {
       M: number; N: number; K: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;
       alpha?: number; beta?: number; ldA?: number; ldB?: number; ldC?: number;
@@ -510,6 +546,9 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
   };
   fft: {
     buildDf64FftTwiddles: typeof buildDf64FftTwiddles;
+    encodeFft1dC2CF16(encoder: GPUCommandEncoder, args: {
+      n: number; batch?: number; input: GPUBuffer; output: GPUBuffer; inverse?: boolean;
+    }): Promise<GPUBuffer>;
     encodeFft1dC2C(encoder: GPUCommandEncoder, args: {
       n: number; batch: number; input: GPUBuffer; output: GPUBuffer; inverse?: boolean; scale?: number;
     }): Promise<GPUBuffer>;
@@ -672,6 +711,12 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
     encodeActivation(encoder: GPUCommandEncoder, args: ActivationArgs): Promise<GPUBuffer>;
     encodeSwiGLU(encoder: GPUCommandEncoder, args: {
       total?: number; n?: number; gate: GPUBuffer; up: GPUBuffer; output: GPUBuffer;
+    }): Promise<GPUBuffer>;
+    encodeFlashAttentionF16(encoder: GPUCommandEncoder, args: {
+      batchHeads: number; seqQ: number; seqK?: number; kvStride?: number;
+      headDim?: 32 | 64 | 128; causal?: boolean; causalAlign?: "upper-left" | "lower-right";
+      scale?: number; numQHeads?: number; numKvHeads?: number; gqaRatio?: number;
+      Q: GPUBuffer; K: GPUBuffer; V: GPUBuffer; O: GPUBuffer;
     }): Promise<GPUBuffer>;
     encodeFlashAttention(encoder: GPUCommandEncoder, args: {
       batchHeads: number;

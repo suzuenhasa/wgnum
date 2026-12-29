@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>13 • 72-Bit tf72 (> float64) &amp; FP16 (shader-f16) Precision &amp; Speed Lab — wgnum</title>
+  <style>
+    :root {
+      --bg: #080c18; --card: #11182c; --border: #233052;
+      --fg: #e8eefc; --muted: #93a6c8; --accent: #38bdf8;
+      --ok: #34d399; --fail: #fb7185; --warn: #fbbf24; --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px; background: var(--bg); color: var(--fg); font: 14px/1.55 system-ui, -apple-system, sans-serif; }
+    main { max-width: 1120px; margin: 0 auto; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    h1 { margin: 6px 0 6px; font-size: 25px; letter-spacing: -0.02em; background: linear-gradient(90deg, #66d9ff, #a78bfa 60%, #fbbf24); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+    .lead { color: var(--muted); margin: 0 0 18px; }
+    .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 18px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+    button { background: var(--accent); color: #051322; border: 0; border-radius: 8px; padding: 9px 16px; font-weight: 700; cursor: pointer; font-size: 13px; }
+    button.sec { background: #1c2847; color: var(--fg); border: 1px solid var(--border); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+    .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .v { font-size: 16.5px; font-weight: 700; margin-top: 4px; }
+    h2 { margin: 22px 0 8px; font-size: 17px; color: #dbeafe; }
+    .sub { margin: 0 0 10px; font-size: 12.8px; color: var(--muted); }
+    table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin-bottom: 16px; }
+    th, td { padding: 9px 11px; border-bottom: 1px solid var(--border); text-align: left; font-size: 12.8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    th { background: #16213c; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; font-family: system-ui, sans-serif; }
+    tr:last-child td { border-bottom: 0; }
+    .ok { color: var(--ok); font-weight: 700; }
+    .fail { color: var(--fail); font-weight: 700; }
+    .warn { color: var(--warn); font-weight: 700; }
+    .purp { color: var(--purple); font-weight: 700; }
+    pre { background: #060a14; border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow: auto; max-height: 260px; font-size: 11.8px; color: #b7c9ea; }
+  </style>
+</head>
+<body>
+<main>
+  <a href="./index.html">&larr; All wgnum Examples</a> &nbsp;&bull;&nbsp;
+  <a href="/wgnum/fuzz.html?only=core_tf72_precision,fp16_mixed_precision">🧪 Run Property Fuzzer (tf72 + FP16)</a>
+  <h1>13 &bull; 72-Bit Triple-Float (<code>tf72</code> &gt; <code>float64</code>) &amp; FP16 (<code>shader-f16</code>) Lab</h1>
+  <p class="lead">
+    Live GPU precision &amp; performance verification: tests <strong>72-bit <code>tf72</code> (~21.67 digits)</strong> beating native CPU <code>float64</code> on Hilbert <code>H₁₃–H₁₅</code> Cholesky &amp; <code>&kappa; = 10¹⁸</code> cancellation, alongside hardware-timed <strong>FP16 (<code>shader-f16</code>) vs. FP32</strong> HGEMM, FlashAttention-2 &amp; 1D FFT!
+  </p>
+
+  <div class="bar">
+    <button id="btnRun">▶ Run Both Labs (72-bit tf72 + FP16)</button>
+    <button id="btnTf72" class="sec">Run 72-Bit tf72 Only</button>
+    <button id="btnFp16" class="sec">Run FP16 Benchmark Only</button>
+    <button id="btnCopy" class="sec" disabled>📋 Copy JSON</button>
+    <span id="statusTxt" style="color:var(--muted);font-size:13px;">Ready</span>
+  </div>
+
+  <div class="cards">
+    <div class="card"><div class="k">GPU Adapter</div><div class="v" id="hwAdapter">—</div></div>
+    <div class="card"><div class="k">shader-f16 / Timestamps</div><div class="v" id="hwF16">—</div></div>
+    <div class="card"><div class="k">df64 / tf72 FMA Canary</div><div class="v" id="hwCanary">—</div></div>
+    <div class="card"><div class="k">Summary Verdict</div><div class="v" id="hwVerdict">Waiting…</div></div>
+  </div>
+
+  <h2>1. Hilbert Matrix Cholesky Ladder (<code>H₆</code> &rarr; <code>H₁₅</code>): WebGPU <code>tf72</code> vs. Native CPU <code>float64</code></h2>
+  <p class="sub">
+    Hilbert matrix <code>H[i,j] = 1/(i+j+1)</code> with exact RHS for <code>x = [1, …, 1]</code>. Native CPU IEEE-754 <code>float64</code> (53 bits) crashes at <strong><code>H₁₃</code></strong>; WebGPU pure-<code>f32</code> <strong><code>tf72</code> (72 bits)</strong> sails straight through <code>H₁₃</code> and <code>H₁₄</code> (<code>&kappa; &approx; 2.5&times;10¹⁹</code>)!
+  </p>
+  <table>
+    <thead>
+      <tr>
+        <th>Matrix</th><th>Condition # (&kappa;)</th><th>CPU Float32 (24b)</th><th>CPU Float64 (53b)</th>
+        <th>GPU tf72 (72b) Status</th><th>GPU tf72 Exact Bwd Err</th><th>GPU tf72 Sol Err</th>
+      </tr>
+    </thead>
+    <tbody id="tbHilbert"></tbody>
+  </table>
+
+  <h2>2. 22-Digit <code>tf72</code> Arithmetic &amp; <code>&kappa; = 10¹⁸</code> Catastrophic Cancellation</h2>
+  <p class="sub">Verified against exact arbitrary-precision <code>BigInt</code> rational oracles (zero 53-bit host truncation).</p>
+  <table>
+    <thead>
+      <tr><th>Test Case</th><th>JS Float64 Output</th><th>WebGPU tf72 Output (22 digits)</th><th>tf72 Exact Rel Error</th><th>Pass</th></tr>
+    </thead>
+    <tbody id="tbArith"></tbody>
+  </table>
+
+  <h2>3. Mixed-Precision FP16 (<code>shader-f16</code>) vs. FP32 Speed &amp; Accuracy Shootout</h2>
+  <p class="sub">Hardware GPU timestamps when available (fallback to synced wall time). Compares <code>f16</code> inputs/SMEM + <code>f32</code> accumulation against baseline <code>f32</code> kernels.</p>
+  <table>
+    <thead>
+      <tr><th>Workload</th><th>Shape</th><th>FP32 Time / Metric</th><th>FP16 Time / Metric</th><th>FP16 Speedup</th><th>Accuracy (relL2 vs FP64)</th><th>Pass</th></tr>
+    </thead>
+    <tbody id="tbFp16"></tbody>
+  </table>
+
+  <h2>JSON Output</h2>
+  <pre id="jsonOut">Click "Run Both Labs" to execute on your GPU.</pre>
+</main>
+
+<script type="module">
+import {
+  requestOptimalDevice,
+  createWgNum,
+  packF16Array,
+  unpackF16Array,
+  rationalToTf72,
+  decimalToTf72,
+  tf72ToExactRational,
+  tf72ToDecimal,
+  packTf72Array,
+  unpackTf72Array,
+} from "/wgnum/sdk/index.js";
+
+const $ = (id) => document.getElementById(id);
+
+function mkBuf(device, arr, extra = 0) {
+  const aligned = Math.max(16, (arr.byteLength + 3) & ~3);
+  const b = device.createBuffer({
+    size: aligned,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST | extra,
+  });
+  if ((arr.byteLength & 3) === 0) {
+    device.queue.writeBuffer(b, 0, arr);
+  } else {
+    const padded = new Uint8Array(aligned);
+    padded.set(new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength));
+    device.queue.writeBuffer(b, 0, padded);
+  }
+  return b;
+}
+function mkEmpty(device, bytes) {
+  return device.createBuffer({
+    size: Math.max(16, (bytes + 3) & ~3),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+  });
+}
+async function readBuf(device, buf, Ctor, count) {
+  const bytes = count * Ctor.BYTES_PER_ELEMENT;
+  const copyBytes = Math.max(4, (bytes + 3) & ~3);
+  const rd = device.createBuffer({ size: Math.max(16, copyBytes), usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const enc = device.createCommandEncoder();
+  enc.copyBufferToBuffer(buf, 0, rd, 0, copyBytes);
+  device.queue.submit([enc.finish()]);
+  await rd.mapAsync(GPUMapMode.READ);
+  const out = new Ctor(rd.getMappedRange().slice(0, bytes));
+  rd.unmap();
+  rd.destroy();
+  return out;
+}
+
+// CPU Cholesky solver in Float32 or Float64 for live side-by-side comparison
+function cpuHilbertCholesky(n, Ctor) {
+  const A = new Ctor(n * n);
+  const b = new Ctor(n);
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    for (let j = 0; j < n; j++) {
+      const v = Ctor === Float32Array ? Math.fround(1 / (i + j + 1)) : 1 / (i + j + 1);
+      A[i * n + j] = v;
+      s = Ctor === Float32Array ? Math.fround(s + v) : s + v;
+    }
+    b[i] = s;
+  }
+  const L = new Ctor(n * n);
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j <= i; j++) {
+      let s = A[i * n + j];
+      for (let k = 0; k < j; k++) {
+        const prod = Ctor === Float32Array ? Math.fround(L[i * n + k] * L[j * n + k]) : L[i * n + k] * L[j * n + k];
+        s = Ctor === Float32Array ? Math.fround(s - prod) : s - prod;
+      }
+      if (i === j) {
+        if (!(s > 0)) return { ok: false, failRow: i + 1 };
+        L[i * n + i] = Ctor === Float32Array ? Math.fround(Math.sqrt(s)) : Math.sqrt(s);
+      } else {
+        L[i * n + j] = Ctor === Float32Array ? Math.fround(s / L[j * n + j]) : s / L[j * n + j];
+      }
+    }
+  }
+  // Forward & backward solve
+  const y = new Ctor(n), x = new Ctor(n);
+  for (let i = 0; i < n; i++) {
+    let s = b[i];
+    for (let j = 0; j < i; j++) s -= L[i * n + j] * y[j];
+    y[i] = s / L[i * n + i];
+  }
+  for (let i = n - 1; i >= 0; i--) {
+    let s = y[i];
+    for (let j = i + 1; j < n; j++) s -= L[j * n + i] * x[j];
+    x[i] = s / L[i * n + i];
+  }
+  let maxErr = 0;
+  for (let i = 0; i < n; i++) maxErr = Math.max(maxErr, Math.abs(x[i] - 1.0));
+  return { ok: true, solErr: maxErr };
+}
+
+function gcdBig(a, b) {
+  let x = a < 0n ? -a : a, y = b < 0n ? -b : b;
+  while (y !== 0n) { const t = x % y; x = y; y = t; }
+  return x;
+}
+function addRat(an, ad, bn, bd) {
+  const n = an * bd + bn * ad, d = ad * bd;
+  const g = gcdBig(n, d);
+  return [n / g, d / g];
+}
+function relErrRat(tri, refN, refD) {
+  const { num, exp2 } = tf72ToExactRational(tri[0], tri[1], tri[2]);
+  let gN = num * refD, rN = refN, den = refD;
+  if (exp2 >= 0) gN <<= BigInt(exp2);
+  else { const s = BigInt(-exp2); rN <<= s; den <<= s; }
+  const diff = gN >= rN ? gN - rN : rN - gN;
+  const refAbs = rN >= 0n ? rN : -rN;
+  const scale = 10n ** 24n;
+  if (refAbs === 0n) return Number((diff * scale) / den) / 1e24;
+  return Number((diff * scale) / refAbs) / 1e24;
+}
+
+const HILBERT_KAPPA = {
+  6: "1.5e7", 8: "1.5e10", 10: "1.6e13", 11: "5.2e14",
+  12: "1.7e16", 13: "5.5e17", 14: "2.5e19", 15: "6.1e20",
+};
+
+let device = null, adapter = null, wg = null, caps = null, hasTs = false, lastJson = null;
+let gpuErrors = [];
+
+async function ensureGpu() {
+  if (device) return;
+  const res = await requestOptimalDevice({ powerPreference: "high-performance" });
+  adapter = res.adapter;
+  device = res.device;
+  device.addEventListener("uncapturederror", (e) => {
+    gpuErrors.push(e.error?.message || String(e.error));
+    $("statusTxt").textContent = `WebGPU Error: ${gpuErrors[gpuErrors.length - 1]}`;
+    $("statusTxt").style.color = "var(--fail)";
+  });
+  hasTs = device.features.has("timestamp-query");
+  const info = adapter.info ?? {};
+  wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders", adapterInfo: info });
+  caps = await wg.detectDf64Capabilities();
+  $("hwAdapter").textContent = `${info.vendor || "WebGPU"} (${info.architecture || "unknown"})`;
+  $("hwF16").textContent = `${wg.hasF16 ? "shader-f16 ✓" : "no shader-f16"} · ${hasTs ? "GPU TS ✓" : "Wall ms"}`;
+  $("hwF16").className = `v ${wg.hasF16 ? "ok" : "warn"}`;
+  $("hwCanary").textContent = caps.hasFusedFma ? "Fused FMA ✓" : "Dekker Fallback ✓";
+  $("hwCanary").className = "v ok";
+}
+
+async function timeGpu(encodeFn, batchReps = 8, trials = 5) {
+  // Warmup
+  {
+    const enc = device.createCommandEncoder();
+    const h = await encodeFn(enc);
+    device.queue.submit([enc.finish()]);
+    await device.queue.onSubmittedWorkDone();
+    h?.destroy?.();
+  }
+  if (hasTs) {
+    const qCount = trials * 2;
+    const qs = device.createQuerySet({ type: "timestamp", count: qCount });
+    const resBuf = device.createBuffer({ size: qCount * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+    const rdBuf = device.createBuffer({ size: qCount * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const handles = [];
+    const enc = device.createCommandEncoder();
+    for (let t = 0; t < trials; t++) {
+      const tp0 = enc.beginComputePass({ timestampWrites: { querySet: qs, beginningOfPassWriteIndex: t * 2 } });
+      tp0.end();
+      for (let r = 0; r < batchReps; r++) handles.push(await encodeFn(enc));
+      const tp1 = enc.beginComputePass({ timestampWrites: { querySet: qs, endOfPassWriteIndex: t * 2 + 1 } });
+      tp1.end();
+    }
+    enc.resolveQuerySet(qs, 0, qCount, resBuf, 0);
+    enc.copyBufferToBuffer(resBuf, 0, rdBuf, 0, qCount * 8);
+    device.queue.submit([enc.finish()]);
+    await device.queue.onSubmittedWorkDone();
+    await rdBuf.mapAsync(GPUMapMode.READ);
+    const ts = new BigUint64Array(rdBuf.getMappedRange().slice(0));
+    rdBuf.unmap();
+    qs.destroy(); resBuf.destroy(); rdBuf.destroy();
+    handles.forEach((h) => h?.destroy?.());
+    const dts = [];
+    for (let t = 0; t < trials; t++) {
+      const d = Number(ts[t * 2 + 1] - ts[t * 2]) * 1e-6 / batchReps;
+      if (d > 0 && Number.isFinite(d)) dts.push(d);
+    }
+    if (dts.length > 0) {
+      dts.sort((a, b) => a - b);
+      return dts[Math.floor(dts.length / 2)];
+    }
+  }
+  const samples = [];
+  for (let t = 0; t < trials; t++) {
+    const handles = [];
+    const enc = device.createCommandEncoder();
+    for (let r = 0; r < batchReps; r++) {
+      handles.push(await encodeFn(enc));
+    }
+    const t0 = performance.now();
+    device.queue.submit([enc.finish()]);
+    await device.queue.onSubmittedWorkDone();
+    const ms = (performance.now() - t0) / batchReps;
+    handles.forEach((h) => h?.destroy?.());
+    samples.push(ms);
+  }
+  samples.sort((a, b) => a - b);
+  return samples[Math.floor(samples.length / 2)];
+}
+
+async function runTf72Lab() {
+  $("tbHilbert").innerHTML = "";
+  $("tbArith").innerHTML = "";
+  const hilbertOut = [];
+
+  for (const n of [6, 8, 10, 12, 13, 14, 15]) {
+    const f32 = cpuHilbertCholesky(n, Float32Array);
+    const f64 = cpuHilbertCholesky(n, Float64Array);
+
+    const hTris = [], rhsTris = [], rhsRats = [];
+    for (let i = 0; i < n; i++) {
+      let bn = 0n, bd = 1n;
+      for (let j = 0; j < n; j++) {
+        const d = BigInt(i + j + 1);
+        hTris.push(rationalToTf72(1n, d));
+        [bn, bd] = addRat(bn, bd, 1n, d);
+      }
+      rhsRats.push([bn, bd]);
+      rhsTris.push(rationalToTf72(bn, bd));
+    }
+    const gH = mkBuf(device, packTf72Array(hTris)), gRhs = mkBuf(device, packTf72Array(rhsTris));
+    const gL = mkEmpty(device, n * n * 16), gX = mkEmpty(device, n * 16), gStat = mkEmpty(device, 16);
+    const enc = device.createCommandEncoder();
+    const h = await wg.core.encodeTf72PotrfSolve(enc, { n, A: gH, b: gRhs, L: gL, x: gX, status: gStat });
+    device.queue.submit([enc.finish()]);
+    const [rX, rStat] = await Promise.all([
+      readBuf(device, gX, Float32Array, n * 4),
+      readBuf(device, gStat, Uint32Array, 1),
+    ]);
+    [h, gH, gRhs, gL, gX, gStat].forEach((b) => b.destroy());
+
+    let bwd = NaN, sol = NaN;
+    if (rStat[0] === 0) {
+      const xTris = unpackTf72Array(rX);
+      bwd = 0; sol = 0;
+      for (let i = 0; i < n; i++) {
+        sol = Math.max(sol, relErrRat(xTris[i], 1n, 1n));
+        let axN = 0n, axD = 1n;
+        for (let j = 0; j < n; j++) {
+          const xr = tf72ToExactRational(xTris[j][0], xTris[j][1], xTris[j][2]);
+          let tn = xr.num, td = BigInt(i + j + 1);
+          if (xr.exp2 >= 0) tn <<= BigInt(xr.exp2); else td <<= BigInt(-xr.exp2);
+          [axN, axD] = addRat(axN, axD, tn, td);
+        }
+        const [rn, rd] = addRat(axN, axD, -rhsRats[i][0], rhsRats[i][1]);
+        const rAbs = rn < 0n ? -rn : rn;
+        const bAbs = rhsRats[i][0] < 0n ? -rhsRats[i][0] : rhsRats[i][0];
+        const e = Number((rAbs * rhsRats[i][1] * (10n ** 24n)) / (rd * bAbs)) / 1e24;
+        if (e > bwd) bwd = e;
+      }
+    }
+
+    const tr = document.createElement("tr");
+    const f32Txt = f32.ok ? `sol=${f32.solErr.toExponential(1)}` : `<span class="fail">CRASH @ row ${f32.failRow}</span>`;
+    const f64Txt = f64.ok ? `sol=${f64.solErr.toExponential(1)}` : `<span class="fail">CRASH @ row ${f64.failRow}</span>`;
+    const tfTxt = rStat[0] === 0 ? `<span class="ok">SOLVED ✓</span>` : `<span class="warn">pivot ≤ 0 @ row ${rStat[0]}</span>`;
+    tr.innerHTML = `<td><strong>H_${n}</strong></td><td>${HILBERT_KAPPA[n]}</td><td>${f32Txt}</td><td>${f64Txt}</td><td>${tfTxt}</td><td>${Number.isFinite(bwd) ? bwd.toExponential(2) : "—"}</td><td>${Number.isFinite(sol) ? sol.toExponential(2) : "—"}</td>`;
+    $("tbHilbert").appendChild(tr);
+    hilbertOut.push({ n, kappa: HILBERT_KAPPA[n], f32, f64, tf72Status: rStat[0], tf72Bwd: bwd, tf72Sol: sol });
+  }
+
+  // 22-Digit Arithmetic & k=1e18 Cancellation
+  const cases = [
+    { name: "1 / 7 (exact division)", op: "div", a: rationalToTf72(1n, 1n), b: rationalToTf72(7n, 1n), refN: 1n, refD: 7n, jsVal: (1 / 7).toPrecision(17) },
+    { name: "π × e (22-digit mul)", op: "mul", a: decimalToTf72("3.14159265358979323846264"), b: decimalToTf72("2.71828182845904523536028"), refN: 314159265358979323846264n * 271828182845904523536028n, refD: 10n ** 46n, jsVal: (Math.PI * Math.E).toPrecision(17) },
+    { name: "√2 via tf72_sqrt (2 Newton steps)", op: "sqrt", a: rationalToTf72(2n, 1n), b: rationalToTf72(1n, 1n), refN: 1414213562373095048801689n, refD: 10n ** 24n, jsVal: Math.SQRT2.toPrecision(17) },
+  ];
+  const arithOut = [];
+  for (const c of cases) {
+    const gA = mkBuf(device, packTf72Array([c.a])), gB = mkBuf(device, packTf72Array([c.b])), gO = mkEmpty(device, 16);
+    const enc = device.createCommandEncoder();
+    const h = await wg.core.encodeTf72Arith(enc, { n: 1, op: c.op, a: gA, b: gB, out: gO });
+    device.queue.submit([enc.finish()]);
+    const r = await readBuf(device, gO, Float32Array, 4);
+    [h, gA, gB, gO].forEach((b) => b.destroy());
+    const err = relErrRat([r[0], r[1], r[2]], c.refN, c.refD);
+    const dec = tf72ToDecimal(r[0], r[1], r[2], 22);
+    const pass = err < 5e-20;
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${c.name}</td><td>${c.jsVal}</td><td class="purp">${dec}</td><td>${err.toExponential(2)}</td><td class="${pass ? "ok" : "fail"}">${pass ? "PASS ✓" : "FAIL"}</td>`;
+    $("tbArith").appendChild(tr);
+    arithOut.push({ name: c.name, tf72: dec, relErr: err, pass });
+  }
+
+  // k=1e18 cancellation dot product: [1e18, 1/7, -1e18, 2/13] · [1, 1, 1, 1] = 27/91
+  const dx = [rationalToTf72(10n ** 18n, 1n), rationalToTf72(1n, 7n), rationalToTf72(-(10n ** 18n), 1n), rationalToTf72(2n, 13n)];
+  const dy = [[1,0,0], [1,0,0], [1,0,0], [1,0,0]];
+  const gDx = mkBuf(device, packTf72Array(dx)), gDy = mkBuf(device, packTf72Array(dy)), gDot = mkEmpty(device, 16);
+  const encD = device.createCommandEncoder();
+  const hD = await wg.core.encodeTf72DotPass1(encD, { n: 4, a: gDx, b: gDy, partials: gDot, numWorkgroups: 1 });
+  device.queue.submit([encD.finish()]);
+  const rDot = await readBuf(device, gDot, Float32Array, 4);
+  [hD, gDx, gDy, gDot].forEach((b) => b.destroy());
+  const jsCancel = ((1e18 + 1 / 7) - 1e18) + 2 / 13;
+  const dotErr = relErrRat([rDot[0], rDot[1], rDot[2]], 27n, 91n);
+  const dotDec = tf72ToDecimal(rDot[0], rDot[1], rDot[2], 22);
+  const dotPass = dotErr < 1e-19;
+  const trD = document.createElement("tr");
+  trD.innerHTML = `<td>k=1e18 Dot ([1e18, 1/7, -1e18, 2/13] = 27/91)</td><td class="fail">${jsCancel.toPrecision(10)} (lost 1/7!)</td><td class="purp">${dotDec}</td><td>${dotErr.toExponential(2)}</td><td class="${dotPass ? "ok" : "fail"}">${dotPass ? "PASS ✓" : "FAIL"}</td>`;
+  $("tbArith").appendChild(trD);
+  arithOut.push({ name: "k=1e18 cancellation dot", jsFloat64: jsCancel, tf72: dotDec, relErr: dotErr, pass: dotPass });
+
+  return { hilbert: hilbertOut, arith: arithOut };
+}
+
+async function runFp16Lab() {
+  $("tbFp16").innerHTML = "";
+  if (!wg.hasF16) {
+    $("tbFp16").innerHTML = `<tr><td colspan="7" class="warn">WebGPU optional feature "shader-f16" is not enabled on this adapter — FP16 benchmarks skipped safely.</td></tr>`;
+    return { supported: false, benchmarks: [] };
+  }
+  const benches = [];
+  const addRow = (name, shape, f32Str, f16Str, speedup, accStr, pass) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${name}</td><td>${shape}</td><td>${f32Str}</td><td class="purp">${f16Str}</td><td class="${speedup >= 1.0 ? "ok" : "warn"}">${speedup.toFixed(2)}×</td><td>${accStr}</td><td class="${pass ? "ok" : "fail"}">${pass ? "PASS ✓" : "FAIL"}</td>`;
+    $("tbFp16").appendChild(tr);
+  };
+
+  // 1. HGEMM vs SGEMM (1024x1024 & 2048x2048)
+  for (const N of [1024, 2048]) {
+    const aF32 = new Float32Array(N * N), bF32 = new Float32Array(N * N);
+    for (let i = 0; i < N * N; i++) {
+      aF32[i] = ((i * 2654435761 >>> 0) / 4294967296 - 0.5) * 0.5;
+      bF32[i] = (((i + 17) * 2246822519 >>> 0) / 4294967296 - 0.5) * 0.5;
+    }
+    const aH = packF16Array(aF32), bH = packF16Array(bF32);
+    const aQ = unpackF16Array(aH), bQ = unpackF16Array(bH);
+    const gA32 = mkBuf(device, aQ), gB32 = mkBuf(device, bQ), gC32 = mkEmpty(device, N * N * 4);
+    const gA16 = mkBuf(device, aH), gB16 = mkBuf(device, bH), gC16 = mkEmpty(device, N * N * 2);
+
+    const reps = N === 2048 ? 6 : 16;
+    const ms32 = await timeGpu((enc) => wg.blas.encodeSgemm(enc, { M: N, N, K: N, A: gA32, B: gB32, C: gC32 }), reps, 5);
+    const ms16 = await timeGpu((enc) => wg.blas.encodeHgemm(enc, { M: N, N, K: N, A: gA16, B: gB16, C: gC16 }), reps, 5);
+
+    const c32 = await readBuf(device, gC32, Float32Array, N * 4);
+    const c16 = unpackF16Array(await readBuf(device, gC16, Uint16Array, N * 4));
+    [gA32, gB32, gC32, gA16, gB16, gC16].forEach((b) => b.destroy());
+
+    let e2 = 0, r2 = 0;
+    for (let i = 0; i < c32.length; i++) { e2 += (c16[i] - c32[i]) ** 2; r2 += c32[i] * c32[i]; }
+    const rel = Math.sqrt(e2 / Math.max(r2, 1e-12));
+    const tf32 = (2 * N * N * N) / (ms32 * 1e9);
+    const tf16 = (2 * N * N * N) / (ms16 * 1e9);
+    const sp = ms32 / ms16;
+    const pass = rel < 2e-3;
+    addRow("wgBLAS HGEMM vs SGEMM", `${N}×${N}`, `${ms32.toFixed(2)} ms (${tf32.toFixed(2)} TF)`, `${ms16.toFixed(2)} ms (${tf16.toFixed(2)} TF)`, sp, `relL2=${rel.toExponential(2)}`, pass);
+    benches.push({ name: `HGEMM_${N}`, ms32, ms16, tflops32: tf32, tflops16: tf16, speedup: sp, relL2: rel, pass });
+  }
+
+  // 2. FlashAttention-2 F16 vs F32 (D=64 & D=128)
+  for (const cfg of [{ bh: 32, seq: 1024, d: 64 }, { bh: 16, seq: 512, d: 128 }]) {
+    const { bh, seq, d } = cfg;
+    const tot = bh * seq * d;
+    const qF = new Float32Array(tot), kF = new Float32Array(tot), vF = new Float32Array(tot);
+    for (let i = 0; i < tot; i++) {
+      qF[i] = Math.sin(i * 0.13) * 0.6;
+      kF[i] = Math.cos(i * 0.17) * 0.6;
+      vF[i] = Math.sin(i * 0.07 + 1.0) * 0.6;
+    }
+    const qH = packF16Array(qF), kH = packF16Array(kF), vH = packF16Array(vF);
+    const qQ = unpackF16Array(qH), kQ = unpackF16Array(kH), vQ = unpackF16Array(vH);
+
+    const gQ32 = mkBuf(device, qQ), gK32 = mkBuf(device, kQ), gV32 = mkBuf(device, vQ), gO32 = mkEmpty(device, tot * 4);
+    const gQ16 = mkBuf(device, qH), gK16 = mkBuf(device, kH), gV16 = mkBuf(device, vH), gO16 = mkEmpty(device, tot * 2);
+
+    const ms32 = await timeGpu((enc) => wg.dnn.encodeFlashAttention(enc, { batchHeads: bh, seqQ: seq, seqK: seq, headDim: d, causal: true, Q: gQ32, K: gK32, V: gV32, O: gO32 }), 10, 5);
+    const ms16 = await timeGpu((enc) => wg.dnn.encodeFlashAttentionF16(enc, { batchHeads: bh, seqQ: seq, seqK: seq, headDim: d, causal: true, Q: gQ16, K: gK16, V: gV16, O: gO16 }), 10, 5);
+
+    const o32 = await readBuf(device, gO32, Float32Array, Math.min(tot, 4096));
+    const o16 = unpackF16Array(await readBuf(device, gO16, Uint16Array, Math.min(tot, 4096)));
+    [gQ32, gK32, gV32, gO32, gQ16, gK16, gV16, gO16].forEach((b) => b.destroy());
+
+    let e2 = 0, r2 = 0;
+    for (let i = 0; i < o32.length; i++) { e2 += (o16[i] - o32[i]) ** 2; r2 += o32[i] * o32[i]; }
+    const rel = Math.sqrt(e2 / Math.max(r2, 1e-12));
+    // Causal attention FLOPs ~ 2 * bh * seq^2 * d
+    const flops = 2 * bh * seq * seq * d;
+    const tf32 = flops / (ms32 * 1e9), tf16 = flops / (ms16 * 1e9);
+    const sp = ms32 / ms16;
+    const pass = rel < 3e-3;
+    addRow(`wgDNN FlashAttention-2 (D=${d})`, `${bh}×${seq}×${d}`, `${ms32.toFixed(2)} ms (${tf32.toFixed(2)} TF)`, `${ms16.toFixed(2)} ms (${tf16.toFixed(2)} TF)`, sp, `relL2=${rel.toExponential(2)}`, pass);
+    benches.push({ name: `FA2_D${d}`, ms32, ms16, tflops32: tf32, tflops16: tf16, speedup: sp, relL2: rel, pass });
+  }
+
+  // 3. 1D C2C FFT F16 vs F32 (1024 x 4096)
+  {
+    const N = 1024, B = 4096, tot = N * B * 2;
+    const sigF = new Float32Array(tot);
+    for (let i = 0; i < tot; i++) sigF[i] = Math.sin(i * 0.031) * 0.8;
+    const sigH = packF16Array(sigF), sigQ = unpackF16Array(sigH);
+    const gIn32 = mkBuf(device, sigQ), gOut32 = mkEmpty(device, tot * 4);
+    const gIn16 = mkBuf(device, sigH), gOut16 = mkEmpty(device, tot * 2), gInv16 = mkEmpty(device, tot * 2);
+
+    const ms32 = await timeGpu((enc) => wg.fft.encodeFft1dC2C(enc, { n: N, batch: B, input: gIn32, output: gOut32 }), 24, 5);
+    const ms16 = await timeGpu((enc) => wg.fft.encodeFft1dC2CF16(enc, { n: N, batch: B, input: gIn16, output: gOut16 }), 24, 5);
+
+    const encRt = device.createCommandEncoder();
+    const hRt = await wg.fft.encodeFft1dC2CF16(encRt, { n: N, batch: B, input: gOut16, output: gInv16, inverse: true });
+    device.queue.submit([encRt.finish()]);
+    const inv16 = unpackF16Array(await readBuf(device, gInv16, Uint16Array, N * 8));
+    [hRt, gIn32, gOut32, gIn16, gOut16, gInv16].forEach((b) => b.destroy());
+
+    let e2 = 0, r2 = 0;
+    for (let i = 0; i < inv16.length; i++) { e2 += (inv16[i] - sigQ[i]) ** 2; r2 += sigQ[i] * sigQ[i]; }
+    const rel = Math.sqrt(e2 / Math.max(r2, 1e-12));
+    const flops = 5 * N * Math.log2(N) * B;
+    const gf32 = flops / (ms32 * 1e6), gf16 = flops / (ms16 * 1e6);
+    const sp = ms32 / ms16;
+    const pass = rel < 2e-2;
+    addRow("wgFFT 1D C2C (N=1024)", `${N} × ${B}`, `${ms32.toFixed(2)} ms (${gf32.toFixed(0)} GF)`, `${ms16.toFixed(2)} ms (${gf16.toFixed(0)} GF)`, sp, `rt relL2=${rel.toExponential(2)}`, pass);
+    benches.push({ name: "FFT_1024x4096", ms32, ms16, gflops32: gf32, gflops16: gf16, speedup: sp, relL2: rel, pass });
+  }
+
+  return { supported: true, benchmarks: benches };
+}
+
+async function runAll({ doTf72 = true, doFp16 = true } = {}) {
+  $("btnRun").disabled = $("btnTf72").disabled = $("btnFp16").disabled = true;
+  $("statusTxt").style.color = "var(--muted)";
+  $("statusTxt").textContent = "Initializing WebGPU...";
+  gpuErrors = [];
+  try {
+    await ensureGpu();
+    const out = {
+      timestamp: new Date().toISOString(),
+      hasF16: wg.hasF16,
+      timingMethod: hasTs ? "timestamp-query" : "wall-clock",
+      df64Canary: caps,
+    };
+    if (doTf72) { $("statusTxt").textContent = "Running 72-bit tf72 Hilbert & BigInt tests..."; out.tf72 = await runTf72Lab(); }
+    if (doFp16) { $("statusTxt").textContent = "Benchmarking FP16 vs FP32 on GPU..."; out.fp16 = await runFp16Lab(); }
+    out.gpuErrors = [...gpuErrors];
+    const h14 = out.tf72?.hilbert?.find((x) => x.n === 14);
+    const tfOk = !out.tf72 || (h14?.tf72Status === 0 && h14?.tf72Bwd < 1e-18 && out.tf72.arith.every((a) => a.pass));
+    const f16Ok = !out.fp16 || !out.fp16.supported || out.fp16.benchmarks.every((b) => b.pass);
+    const allOk = gpuErrors.length === 0 && tfOk && f16Ok;
+    $("hwVerdict").textContent = gpuErrors.length > 0 ? `GPU ERROR (${gpuErrors.length})` : (allOk ? "ALL TESTS PASS ✓" : "CHECK FAILURES");
+    $("hwVerdict").className = `v ${allOk ? "ok" : "fail"}`;
+    $("statusTxt").textContent = gpuErrors.length > 0 ? `Done with ${gpuErrors.length} WebGPU error(s)` : "Done!";
+    if (gpuErrors.length > 0) $("statusTxt").style.color = "var(--fail)";
+    lastJson = JSON.stringify(out, null, 2);
+    $("jsonOut").textContent = lastJson;
+    $("btnCopy").disabled = false;
+  } catch (err) {
+    $("hwVerdict").textContent = err?.message || String(err);
+    $("hwVerdict").className = "v fail";
+    $("statusTxt").textContent = "Error";
+  } finally {
+    $("btnRun").disabled = $("btnTf72").disabled = $("btnFp16").disabled = false;
+  }
+}
+
+$("btnRun").onclick = () => runAll({ doTf72: true, doFp16: true });
+$("btnTf72").onclick = () => runAll({ doTf72: true, doFp16: false });
+$("btnFp16").onclick = () => runAll({ doTf72: false, doFp16: true });
+$("btnCopy").onclick = () => lastJson && navigator.clipboard.writeText(lastJson);
+</script>
+</body>
+</html>

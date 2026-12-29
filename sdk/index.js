@@ -50,6 +50,280 @@ export function unpackDf64Array(srcDf64) {
   return out;
 }
 
+// ---------------- IEEE-754 Binary16 (FP16) Host Conversion Helpers ----------------
+
+const _f32Scratch = new Float32Array(1);
+const _u32Scratch = new Uint32Array(_f32Scratch.buffer);
+
+/** Convert a JS number to IEEE-754 binary16 bit pattern (u16, round-to-nearest-even). */
+export function f32ToF16Bits(val) {
+  _f32Scratch[0] = val;
+  const bits = _u32Scratch[0];
+  const sign = (bits >>> 16) & 0x8000;
+  let exp = (bits >>> 23) & 0xff;
+  let mant = bits & 0x007fffff;
+
+  if (exp === 0xff) {
+    // Inf or NaN
+    if (mant !== 0) return sign | 0x7e00 | (mant >>> 13) | 1;
+    return sign | 0x7c00;
+  }
+  const unbiased = exp - 127;
+  if (unbiased > 15) {
+    // Overflow -> +-Infinity
+    return sign | 0x7c00;
+  }
+  if (unbiased >= -14) {
+    // Normal binary16 with round-to-nearest-even
+    const hExp = unbiased + 15;
+    const halfMant = mant >>> 13;
+    const roundBit = (mant >>> 12) & 1;
+    const sticky = mant & 0xfff;
+    let res = sign | (hExp << 10) | halfMant;
+    if (roundBit && (sticky !== 0 || (halfMant & 1) !== 0)) res += 1;
+    return res & 0xffff;
+  }
+  if (unbiased >= -25) {
+    // Subnormal binary16
+    const fullMant = 0x00800000 | mant;
+    const shift = -14 - unbiased + 13; // 14..24
+    const subMant = fullMant >>> shift;
+    const remMask = (1 << shift) - 1;
+    const rem = fullMant & remMask;
+    const half = 1 << (shift - 1);
+    let res = sign | subMant;
+    if (rem > half || (rem === half && (subMant & 1) !== 0)) res += 1;
+    return res & 0xffff;
+  }
+  return sign; // Underflow to signed zero
+}
+
+/** Convert an IEEE-754 binary16 bit pattern (u16) back into an exact JS number. */
+export function f16BitsToF32(h) {
+  const sign = (h & 0x8000) ? -1 : 1;
+  const exp = (h >>> 10) & 0x1f;
+  const mant = h & 0x03ff;
+  if (exp === 0) {
+    return sign * mant * (2 ** -24);
+  }
+  if (exp === 31) {
+    return mant === 0 ? sign * Infinity : NaN;
+  }
+  return sign * (1 + mant / 1024) * (2 ** (exp - 15));
+}
+
+/** Pack a Float32Array / ArrayLike<number> into a Uint16Array of IEEE-754 binary16 values. */
+export function packF16Array(src) {
+  const out = new Uint16Array(src.length);
+  for (let i = 0; i < src.length; i++) out[i] = f32ToF16Bits(src[i]);
+  return out;
+}
+
+/** Unpack a Uint16Array of IEEE-754 binary16 values back into a Float32Array. */
+export function unpackF16Array(srcU16) {
+  const out = new Float32Array(srcU16.length);
+  for (let i = 0; i < srcU16.length; i++) out[i] = f16BitsToF32(srcU16[i]);
+  return out;
+}
+
+// ---------------- 72-Bit Triple-Float (tf72) Exact BigInt Host Packers ----------------
+
+function _bigBitLen(n) {
+  return n === 0n ? 0 : n.toString(2).length;
+}
+
+function _f32ToExactDyadic(x) {
+  if (x === 0) return { num: 0n, exp2: 0 };
+  _f32Scratch[0] = x;
+  const bits = _u32Scratch[0];
+  const sign = (bits >>> 31) ? -1n : 1n;
+  const exp = (bits >>> 23) & 0xff;
+  const mant = bits & 0x007fffff;
+  if (exp === 0) {
+    return { num: sign * BigInt(mant), exp2: -149 };
+  }
+  return { num: sign * BigInt(0x00800000 | mant), exp2: exp - 150 };
+}
+
+function _roundRationalStepF32(p, q) {
+  if (p === 0n) return { f: 0, remP: 0n, remQ: 1n };
+  const sign = p < 0n ? -1 : 1;
+  const a = p < 0n ? -p : p;
+  let e = _bigBitLen(a) - _bigBitLen(q);
+  // Adjust e so 2^e <= a / q < 2^(e + 1)
+  while (true) {
+    const cmpLo = e >= 0 ? (a < (q << BigInt(e))) : ((a << BigInt(-e)) < q);
+    if (cmpLo) { e -= 1; continue; }
+    const cmpHi = (e + 1) >= 0 ? (a >= (q << BigInt(e + 1))) : ((a << BigInt(-(e + 1))) >= q);
+    if (cmpHi) { e += 1; continue; }
+    break;
+  }
+  if (e < -149) return { f: 0, remP: p, remQ: q };
+  if (e > 127) return { f: sign * Infinity, remP: 0n, remQ: 1n };
+
+  // Target precision: 24 bits for normals, fewer for subnormals
+  const precBits = e >= -126 ? 23 : Math.max(0, 149 + e);
+  const shift = precBits - e; // value = (a / q) * 2^shift = m + rem / scaledQ
+  let scaledA, scaledQ;
+  if (shift >= 0) {
+    scaledA = a << BigInt(shift);
+    scaledQ = q;
+  } else {
+    scaledA = a;
+    scaledQ = q << BigInt(-shift);
+  }
+  let m = scaledA / scaledQ;
+  const rem = scaledA % scaledQ;
+  const twice = rem << 1n;
+  if (twice > scaledQ || (twice === scaledQ && (m & 1n) === 1n)) {
+    m += 1n;
+  }
+  const f = Math.fround(sign * Number(m) * (2 ** (-shift)));
+  // Compute exact remainder (p / q) - sign * m * 2^(-shift)
+  const sBig = BigInt(sign);
+  let remP, remQ;
+  if (shift >= 0) {
+    remP = (p << BigInt(shift)) - sBig * m * q;
+    remQ = q << BigInt(shift);
+  } else {
+    remP = p - sBig * (m << BigInt(-shift)) * q;
+    remQ = q;
+  }
+  // Trim shared powers of 2 to keep BigInt compact
+  if (remP === 0n) return { f, remP: 0n, remQ: 1n };
+  while ((remP & 1n) === 0n && (remQ & 1n) === 0n) {
+    remP >>= 1n;
+    remQ >>= 1n;
+  }
+  return { f, remP, remQ };
+}
+
+/**
+ * Convert an exact BigInt rational `num / den` into a 72-bit triple-float `[x0, x1, x2]`
+ * (~21.67 decimal digits, round-to-nearest-even at every limb, bypassing JS's 53-bit limit!).
+ */
+export function rationalToTf72(num, den = 1n) {
+  let p = BigInt(num), q = BigInt(den);
+  if (q === 0n) throw new RangeError("rationalToTf72: denominator cannot be 0");
+  if (q < 0n) { p = -p; q = -q; }
+  if (p === 0n) return [0, 0, 0];
+  const s0 = _roundRationalStepF32(p, q);
+  if (!Number.isFinite(s0.f)) return [s0.f, 0, 0];
+  const s1 = _roundRationalStepF32(s0.remP, s0.remQ);
+  const s2 = _roundRationalStepF32(s1.remP, s1.remQ);
+  return [s0.f, s1.f, s2.f];
+}
+
+/**
+ * Parse an arbitrary-precision decimal / scientific string (e.g. `"3.1415926535897932384626"`,
+ * `"-1.234567890123456789012e-18"`) into an exact 72-bit triple-float `[x0, x1, x2]`.
+ */
+export function decimalToTf72(str) {
+  const s = String(str).trim();
+  const m = /^([+-]?)(\d+)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(s);
+  if (!m) throw new SyntaxError(`decimalToTf72: invalid decimal literal "${str}"`);
+  const neg = m[1] === "-";
+  const intPart = m[2];
+  const fracPart = m[3] ?? "";
+  const exp10 = (m[4] ? parseInt(m[4], 10) : 0) - fracPart.length;
+  let digits = BigInt(intPart + fracPart);
+  if (digits === 0n) return [0, 0, 0];
+  if (neg) digits = -digits;
+  if (exp10 >= 0) {
+    return rationalToTf72(digits * (10n ** BigInt(exp10)), 1n);
+  }
+  return rationalToTf72(digits, 10n ** BigInt(-exp10));
+}
+
+/** Split a JS Float64 number (53 bits) into an exact triple-float `[x0, x1, x2]`. */
+export function f64ToTf72(x) {
+  if (!Number.isFinite(x) || x === 0) return [Math.fround(x), 0, 0];
+  const x0 = Math.fround(x);
+  const r1 = x - x0;
+  const x1 = Math.fround(r1);
+  const x2 = Math.fround(r1 - x1);
+  return [x0, x1, x2];
+}
+
+/** Collapse a triple-float `[x0, x1, x2]` to JS Float64 (53-bit preview). */
+export function tf72ToF64(x0, x1, x2) {
+  return (x0 + x1) + x2;
+}
+
+/** Convert a triple-float `(x0, x1, x2)` to an exact dyadic rational `{ num: BigInt, exp2: number }` (`num * 2^exp2`). */
+export function tf72ToExactRational(x0, x1, x2) {
+  const d0 = _f32ToExactDyadic(x0);
+  const d1 = _f32ToExactDyadic(x1);
+  const d2 = _f32ToExactDyadic(x2);
+  const terms = [d0, d1, d2].filter((d) => d.num !== 0n);
+  if (terms.length === 0) return { num: 0n, exp2: 0 };
+  let minE = terms[0].exp2;
+  for (const t of terms) if (t.exp2 < minE) minE = t.exp2;
+  let num = 0n;
+  for (const t of terms) num += t.num << BigInt(t.exp2 - minE);
+  if (num === 0n) return { num: 0n, exp2: 0 };
+  while ((num & 1n) === 0n) { num >>= 1n; minE += 1; }
+  return { num, exp2: minE };
+}
+
+/** Format a 72-bit triple-float `(x0, x1, x2)` to an exact decimal string with `sigDigits` significant digits (default 22). */
+export function tf72ToDecimal(x0, x1, x2, sigDigits = 22) {
+  if (!Number.isFinite(x0)) return String(x0);
+  const { num, exp2 } = tf72ToExactRational(x0, x1, x2);
+  if (num === 0n) return "0";
+  const neg = num < 0n;
+  const a = neg ? -num : num;
+  // Approximate base-10 exponent
+  const approxLog10 = Math.floor((_bigBitLen(a) - 1 + exp2) * Math.LOG10E * Math.LN2);
+  let e10 = approxLog10;
+  const k = Math.max(1, sigDigits);
+  const scalePow = (k - 1) - e10;
+  // Compute scaled integer round(a * 2^exp2 * 10^scalePow)
+  let p = a, q = 1n;
+  if (exp2 >= 0) p <<= BigInt(exp2); else q <<= BigInt(-exp2);
+  if (scalePow >= 0) p *= 10n ** BigInt(scalePow); else q *= 10n ** BigInt(-scalePow);
+  let rounded = (p * 2n + q) / (2n * q);
+  const tenK = 10n ** BigInt(k);
+  const tenKm1 = 10n ** BigInt(k - 1);
+  while (rounded >= tenK) {
+    rounded = (rounded + 5n) / 10n;
+    e10 += 1;
+  }
+  while (rounded > 0n && rounded < tenKm1) {
+    p *= 10n;
+    e10 -= 1;
+    rounded = (p * 2n + q) / (2n * q);
+  }
+  const dig = rounded.toString().padStart(k, "0");
+  const mant = k > 1 ? `${dig[0]}.${dig.slice(1)}` : dig;
+  const signStr = neg ? "-" : "";
+  if (e10 === 0) return `${signStr}${mant}`;
+  return `${signStr}${mant}e${e10 >= 0 ? "+" : ""}${e10}`;
+}
+
+/** Pack an array of `[x0, x1, x2]` triples into a 16-byte-aligned `Float32Array` (`[x0, x1, x2, 0, ...]`). */
+export function packTf72Array(triples) {
+  const out = new Float32Array(triples.length * 4);
+  for (let i = 0; i < triples.length; i++) {
+    const t = triples[i];
+    out[i * 4 + 0] = Math.fround(t[0]);
+    out[i * 4 + 1] = Math.fround(t[1]);
+    out[i * 4 + 2] = Math.fround(t[2]);
+    out[i * 4 + 3] = 0;
+  }
+  return out;
+}
+
+/** Unpack a 16-byte-aligned `Float32Array` (`vec4<f32>`) into `Array<[x0, x1, x2]>`. */
+export function unpackTf72Array(srcF32) {
+  const n = srcF32.length >>> 2;
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    out[i] = [srcF32[i * 4], srcF32[i * 4 + 1], srcF32[i * 4 + 2]];
+  }
+  return out;
+}
+
 /** Build exact FP64-split df64 twiddle table [cos_hi, cos_lo, sin_hi, sin_lo] for 1D FFT length N. */
 export function buildDf64FftTwiddles(n) {
   const half = n >>> 1;
@@ -434,6 +708,12 @@ export async function requestOptimalDevice(options = {}) {
 export function createWgNum(device, options = {}) {
   const adapterInfo = options.adapterInfo ?? options.adapter?.info ?? device.adapterInfo ?? deviceAdapterInfoMap.get(device) ?? null;
   const hasSubgroups = Boolean(device.features?.has?.("subgroups"));
+  const hasF16 = Boolean(device.features?.has?.("shader-f16"));
+  function assertF16(fnName) {
+    if (!hasF16) {
+      throw new Error(`${fnName}: requires WebGPU optional feature "shader-f16" (not enabled on this GPUDevice)`);
+    }
+  }
   const fixedSubgroupSize = typeof options.subgroupSize === "number"
     ? options.subgroupSize
     : (adapterInfo && adapterInfo.subgroupMinSize > 0 && adapterInfo.subgroupMinSize === adapterInfo.subgroupMaxSize
@@ -1231,6 +1511,132 @@ export function createWgNum(device, options = {}) {
       pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
       return u;
     },
+
+    // ---------------- 72-Bit Triple-Float (tf72 — ~21.67 Decimal Digits) ----------------
+
+    _packTf72(p0, p1, p2, useFma) {
+      const ab = new ArrayBuffer(32), dv = new DataView(ab);
+      dv.setUint32(0, p0, true);
+      dv.setUint32(4, p1, true);
+      dv.setUint32(8, p2, true);
+      dv.setUint32(12, useFma ? 1 : 0, true);
+      dv.setFloat32(16, 0.0, true);
+      dv.setFloat32(20, 1.0, true);
+      return makeUniform(new Uint8Array(ab));
+    },
+
+    /** Batch 72-bit `tf72` arithmetic (`op`: `"add"|"sub"|"mul"|"div"|"sqrt"` or `0..4`, `vec4<f32>` buffers). */
+    async encodeTf72Arith(encoder, { n, op, a, b, out, useFma }) {
+      const opMap = { add: 0, sub: 1, mul: 2, div: 3, sqrt: 4 };
+      const opCode = typeof op === "number" ? op : opMap[op];
+      if (opCode === undefined || opCode < 0 || opCode > 4) {
+        throw new RangeError(`encodeTf72Arith: unsupported op "${op}"`);
+      }
+      if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeTf72Arith: invalid n (${n})`);
+      if (n === 0) return { destroy() {} };
+      assertMinBufSize("encodeTf72Arith", "a", a, n * 16);
+      assertMinBufSize("encodeTf72Arith", "out", out, n * 16);
+      if (opCode !== 4) assertMinBufSize("encodeTf72Arith", "b", b, n * 16);
+      const effectiveFma = await resolveUseFma(useFma);
+      const pipe = await getPipeline("core", "tf72_ops", "tf72_arith_batch");
+      const u = this._packTf72(n, opCode, 0, effectiveFma);
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: a } },
+          { binding: 2, resource: { buffer: b ?? a } },
+          { binding: 3, resource: { buffer: out } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    /** Exact 72-bit `tf72` dot product pass 1 -> writes `numWorkgroups` `vec4<f32>` partial sums. */
+    async encodeTf72DotPass1(encoder, { n, a, b, partials, numWorkgroups, useFma }) {
+      if (!Number.isInteger(n) || n <= 0) throw new RangeError(`encodeTf72DotPass1: invalid n (${n})`);
+      const wgs = numWorkgroups ?? Math.min(256, Math.max(1, Math.ceil(n / 256)));
+      assertMinBufSize("encodeTf72DotPass1", "a", a, n * 16);
+      assertMinBufSize("encodeTf72DotPass1", "b", b, n * 16);
+      assertMinBufSize("encodeTf72DotPass1", "partials", partials, wgs * 16);
+      const effectiveFma = await resolveUseFma(useFma);
+      const pipe = await getPipeline("core", "tf72_ops", "tf72_dot_pass1");
+      const u = this._packTf72(n, 0, 0, effectiveFma);
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: a } },
+          { binding: 2, resource: { buffer: b } },
+          { binding: 3, resource: { buffer: partials } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(wgs); pass.end();
+      u.numWorkgroups = wgs;
+      return u;
+    },
+
+    /** Tiled 72-bit `tf72` GEMM: `C[M,N] = A[M,K] * B[K,N]` (`vec4<f32>` layout). */
+    async encodeTf72Gemm(encoder, { M, N, K, A, B, C, useFma }) {
+      if (!Number.isInteger(M) || !Number.isInteger(N) || !Number.isInteger(K) || M <= 0 || N <= 0 || K <= 0) {
+        throw new RangeError(`encodeTf72Gemm: invalid dimensions (${M}x${N}x${K})`);
+      }
+      assertMinBufSize("encodeTf72Gemm", "A", A, M * K * 16);
+      assertMinBufSize("encodeTf72Gemm", "B", B, K * N * 16);
+      assertMinBufSize("encodeTf72Gemm", "C", C, M * N * 16);
+      const effectiveFma = await resolveUseFma(useFma);
+      const pipe = await getPipeline("core", "tf72_ops", "tf72_gemm");
+      const u = this._packTf72(M, N, K, effectiveFma);
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: A } },
+          { binding: 2, resource: { buffer: B } },
+          { binding: 3, resource: { buffer: C } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+      pass.dispatchWorkgroups(Math.ceil(N / 16), Math.ceil(M / 16));
+      pass.end();
+      return u;
+    },
+
+    /**
+     * Single-WG 72-bit `tf72` Cholesky factorization & solve (`L * L^T = A`, `A * x = b`, `n = 1..32`).
+     * Solves Hilbert `H14` (`k ~ 2.5e19`) where native CPU/CUDA IEEE-754 `float64` crashes!
+     */
+    async encodeTf72PotrfSolve(encoder, { n, A, b, L, x, status, useFma }) {
+      if (!Number.isInteger(n) || n < 1 || n > 32) {
+        throw new RangeError(`encodeTf72PotrfSolve: n must be an integer in 1..32 (got ${n})`);
+      }
+      assertMinBufSize("encodeTf72PotrfSolve", "A", A, n * n * 16);
+      assertMinBufSize("encodeTf72PotrfSolve", "b", b, n * 16);
+      assertMinBufSize("encodeTf72PotrfSolve", "L", L, n * n * 16);
+      assertMinBufSize("encodeTf72PotrfSolve", "x", x, n * 16);
+      assertMinBufSize("encodeTf72PotrfSolve", "status", status, 4);
+      const effectiveFma = await resolveUseFma(useFma);
+      const pipe = await getPipeline("core", "tf72_ops", "tf72_potrf_solve");
+      const u = this._packTf72(n, 0, 0, effectiveFma);
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: A } },
+          { binding: 2, resource: { buffer: b } },
+          { binding: 3, resource: { buffer: L } },
+          { binding: 4, resource: { buffer: x } },
+          { binding: 5, resource: { buffer: status } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(1); pass.end();
+      return u;
+    },
   };
 
   function assertWorkgroupStorage(fnName, requiredBytes) {
@@ -1247,6 +1653,9 @@ export function createWgNum(device, options = {}) {
 
   const wg = {
     device,
+    hasF16,
+    hasSubgroups,
+    hasWarp32Subgroups,
     getSource,
     getModule,
     getPipeline,
@@ -1257,6 +1666,108 @@ export function createWgNum(device, options = {}) {
 
     /** Encode wgBLAS Level-1 & Level-3 routines onto a `GPUCommandEncoder`. */
     blas: {
+      /** GPU VRAM cast `f32[n] -> f16[n]` (requires WebGPU optional feature `shader-f16`). */
+      async encodeCastF32ToF16(encoder, { n, input, output }) {
+        assertF16("encodeCastF32ToF16");
+        if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeCastF32ToF16: invalid n (${n})`);
+        if (n === 0) return { destroy() {} };
+        assertMinBufSize("encodeCastF32ToF16", "input", input, n * 4);
+        assertMinBufSize("encodeCastF32ToF16", "output", output, n * 2);
+        const pipe = await getPipeline("blas", "hgemm_f16", "cast_f32_to_f16");
+        const u = makeUniform(new Uint32Array([n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 6, resource: { buffer: output } },
+            { binding: 7, resource: { buffer: input } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+        return u;
+      },
+
+      /** GPU VRAM cast `f16[n] -> f32[n]` (requires WebGPU optional feature `shader-f16`). */
+      async encodeCastF16ToF32(encoder, { n, input, output }) {
+        assertF16("encodeCastF16ToF32");
+        if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeCastF16ToF32: invalid n (${n})`);
+        if (n === 0) return { destroy() {} };
+        assertMinBufSize("encodeCastF16ToF32", "input", input, n * 2);
+        assertMinBufSize("encodeCastF16ToF32", "output", output, n * 4);
+        const pipe = await getPipeline("blas", "hgemm_f16", "cast_f16_to_f32");
+        const u = makeUniform(new Uint32Array([n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 4, resource: { buffer: input } },
+            { binding: 8, resource: { buffer: output } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+        return u;
+      },
+
+      /**
+       * Mixed-precision FP16 HGEMM (`C = alpha * op(A) * op(B) + beta * C`, `f16` buffers with `f32` accumulation!).
+       * Requires WebGPU `shader-f16`. Automatically routes 4-aligned NN shapes to bare-metal `BM=128, BN=128, BK=32`
+       * `hgemm_nn_f16` (16 KiB SMEM, 2x K-tile depth) and arbitrary/transposed shapes to `hgemm_general_f16`.
+       */
+      async encodeHgemm(encoder, {
+        M, N, K, A, B, C, alpha = 1.0, beta = 0.0,
+        transA = false, transB = false,
+        ldA = transA ? M : K, ldB = transB ? K : N, ldC = N,
+        offA = 0, offB = 0, offC = 0,
+      }) {
+        assertF16("encodeHgemm");
+        if (!Number.isInteger(M) || !Number.isInteger(N) || !Number.isInteger(K) || M <= 0 || N <= 0 || K <= 0) {
+          throw new RangeError(`encodeHgemm: invalid dimensions (${M}x${N}x${K})`);
+        }
+        const ab = new ArrayBuffer(48), dv = new DataView(ab);
+        dv.setUint32(0, M, true); dv.setUint32(4, N, true); dv.setUint32(8, K, true);
+        dv.setUint32(12, ldA, true); dv.setUint32(16, ldB, true); dv.setUint32(20, ldC, true);
+        dv.setUint32(24, offA, true); dv.setUint32(28, offB, true); dv.setUint32(32, offC, true);
+        dv.setFloat32(36, alpha, true); dv.setFloat32(40, beta, true);
+        dv.setUint32(44, (transA ? 1 : 0) | (transB ? 2 : 0), true);
+        const u = makeUniform(new Uint8Array(ab));
+
+        const fastNn = !transA && !transB && (((N | K | ldA | ldB | ldC | offA | offB | offC) & 3) === 0);
+        if (fastNn) {
+          const pipe = await getPipeline("blas", "hgemm_f16", "hgemm_nn_f16");
+          const bg = device.createBindGroup({
+            layout: pipe.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: u } },
+              { binding: 1, resource: { buffer: A } },
+              { binding: 2, resource: { buffer: B } },
+              { binding: 3, resource: { buffer: C } },
+            ],
+          });
+          const pass = encoder.beginComputePass();
+          pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+          pass.dispatchWorkgroups(Math.ceil(N / 128), Math.ceil(M / 128));
+          pass.end();
+          return u;
+        }
+        const pipe = await getPipeline("blas", "hgemm_f16", "hgemm_general_f16");
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 4, resource: { buffer: A } },
+            { binding: 5, resource: { buffer: B } },
+            { binding: 6, resource: { buffer: C } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(Math.ceil(N / 16), Math.ceil(M / 16));
+        pass.end();
+        return u;
+      },
+
       async encodeSgemm(encoder, { M, N, K, A, B, C, alpha = 1.0, beta = 0.0, ldA = K, ldB = N, ldC = N, offA = 0, offB = 0, offC = 0 }) {
         const aligned4 = ((N | K | ldA | ldB | ldC | offA | offB | offC) & 3) === 0;
         if (!aligned4) {
@@ -3797,6 +4308,34 @@ export function createWgNum(device, options = {}) {
     fft: {
       buildDf64FftTwiddles,
 
+      /** Half-precision 1D C2C FFT (`vec2<f16>` buffers, `n = 2..2048` power of 2, requires `shader-f16`). */
+      async encodeFft1dC2CF16(encoder, { n, batch = 1, input, output, inverse = false }) {
+        assertF16("encodeFft1dC2CF16");
+        if (!isPow2(n) || n < 2 || n > 2048) {
+          throw new RangeError(`encodeFft1dC2CF16: n must be a power of 2 in 2..2048 (got ${n})`);
+        }
+        if (!Number.isInteger(batch) || batch <= 0) {
+          throw new RangeError(`encodeFft1dC2CF16: batch must be positive (got ${batch})`);
+        }
+        assertMinBufSize("encodeFft1dC2CF16", "input", input, batch * n * 4);
+        assertMinBufSize("encodeFft1dC2CF16", "output", output, batch * n * 4);
+        const log2n = Math.round(Math.log2(n));
+        const pipe = await getPipeline("fft", "fft_1d_c2c_f16", "fft_1d_f16_smem");
+        const u = makeUniform(new Uint32Array([n, log2n, batch, inverse ? 1 : 0]));
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: input } },
+            { binding: 2, resource: { buffer: output } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, batch);
+        pass.end();
+        return u;
+      },
+
       async encodeFft1dC2C(encoder, { n, batch, input, output, inverse = false, scale }) {
         if (!isPow2(n) || n < 64 || n > 2048) {
           throw new RangeError(`encodeFft1dC2C: n must be a power of 2 in 64..2048 (got ${n})`);
@@ -4866,6 +5405,81 @@ export function createWgNum(device, options = {}) {
       encodeSwiGLU(encoder, opts) {
         const count = opts.total ?? opts.n;
         return this.encodeActivation(encoder, { n: count, act: 6, isBackward: false, x: opts.gate, aux: opts.up, output: opts.output });
+      },
+
+      /**
+       * Mixed-precision FP16 FlashAttention-2 (`Q, K, V, O` as `f16`, `f32` online softmax & accumulators!).
+       * Doubles K/V tile depth Bc in 8 KB SMEM (`Bc=32` for D=32/64, `Bc=16` for D=128). Requires `shader-f16`.
+       */
+      async encodeFlashAttentionF16(encoder, opts) {
+        assertF16("encodeFlashAttentionF16");
+        const {
+          batchHeads,
+          seqQ,
+          seqK = seqQ,
+          kvStride = 0,
+          headDim = 64,
+          causal = true,
+          causalAlign = "upper-left",
+          scale = 1.0 / Math.sqrt(headDim),
+          numQHeads,
+          numKvHeads,
+          gqaRatio,
+          Q, K, V, O,
+        } = opts;
+        if (headDim !== 32 && headDim !== 64 && headDim !== 128) {
+          throw new RangeError(`encodeFlashAttentionF16: unsupported headDim=${headDim} (supported: 32, 64, 128)`);
+        }
+        if (!Number.isInteger(batchHeads) || batchHeads <= 0 || !Number.isInteger(seqQ) || seqQ <= 0 || !Number.isInteger(seqK) || seqK < 0) {
+          throw new RangeError(`encodeFlashAttentionF16: invalid shape (batchHeads=${batchHeads}, seqQ=${seqQ}, seqK=${seqK})`);
+        }
+        let causalMode = 0;
+        if (causal) {
+          if (causalAlign === "upper-left") causalMode = 1;
+          else if (causalAlign === "lower-right") causalMode = 2;
+          else throw new RangeError(`encodeFlashAttentionF16: invalid causalAlign "${causalAlign}"`);
+        }
+        let ratio = gqaRatio ?? 1;
+        if (numQHeads != null && numKvHeads != null) {
+          if (numKvHeads <= 0 || (numQHeads % numKvHeads) !== 0) {
+            throw new RangeError(`encodeFlashAttentionF16: invalid GQA heads (${numQHeads}/${numKvHeads})`);
+          }
+          ratio = numQHeads / numKvHeads;
+        }
+        const kvHeads = Math.ceil(batchHeads / ratio);
+        const effKvStride = kvStride || seqK;
+        assertMinBufSize("encodeFlashAttentionF16", "Q", Q, batchHeads * seqQ * headDim * 2);
+        assertMinBufSize("encodeFlashAttentionF16", "K", K, kvHeads * effKvStride * headDim * 2);
+        assertMinBufSize("encodeFlashAttentionF16", "V", V, kvHeads * effKvStride * headDim * 2);
+        assertMinBufSize("encodeFlashAttentionF16", "O", O, batchHeads * seqQ * headDim * 2);
+
+        const ep = headDim === 32 ? "fa2_f16_d32" : (headDim === 128 ? "fa2_f16_d128" : "fa2_f16_d64");
+        const pipe = await getPipeline("dnn", "flash_attention_f16", ep);
+        const ab = new ArrayBuffer(32), dv = new DataView(ab);
+        dv.setUint32(0, batchHeads, true);
+        dv.setUint32(4, seqQ, true);
+        dv.setUint32(8, seqK, true);
+        dv.setUint32(12, causalMode, true);
+        dv.setFloat32(16, scale, true);
+        dv.setUint32(20, ratio, true);
+        dv.setUint32(24, kvStride, true);
+        dv.setUint32(28, 0, true);
+        const u = makeUniform(new Uint8Array(ab));
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: Q } },
+            { binding: 2, resource: { buffer: K } },
+            { binding: 3, resource: { buffer: V } },
+            { binding: 4, resource: { buffer: O } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(Math.ceil(seqQ / 64), 1, batchHeads);
+        pass.end();
+        return u;
       },
 
       async encodeFlashAttention(encoder, opts) {
