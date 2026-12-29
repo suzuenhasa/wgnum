@@ -11,6 +11,8 @@ import {
   analyzeLevelSets,
   buildSobol32DirectionTable,
   parseEinsumPlan,
+  bvhBufferSizes,
+  computeMeshBounds,
   createWgNum,
 } from "./index.js";
 
@@ -686,5 +688,84 @@ describe("@suzuenhasa/wgnum SDK integrity & math helpers", () => {
     (await wgW32.fft.encodeFft1dFourStep(enc32, { n: 4096, batch: 1, input: inPlaceBuf, output: inPlaceBuf, scratch: { size: 4096 * 8, usage: GPUBufferUsage.STORAGE, destroy() {} } })).destroy();
     expect(w32.copies).toHaveLength(0);
     expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/stream_copy:main");
+
+    // 9. Triangle BVH raytracing: host bounds/sizes, nTris=1 fast path, full build, animated refit & 2D grid trace!
+    const bvhSz = bvhBufferSizes(100);
+    expect(bvhSz).toEqual({ nodeCount: 199, nodeBytes: 199 * 48, triBytes: 100 * 48, refitFlagBytes: 99 * 4 });
+    expect(bvhBufferSizes(0)).toEqual({ nodeCount: 1, nodeBytes: 48, triBytes: 48, refitFlagBytes: 16 });
+    expect(() => bvhBufferSizes(-1)).toThrow(RangeError);
+
+    const triVerts3 = new Float32Array([-2, 0.5, 1, 3, -1, 4, 0, 5, -3, 1, 2, 3]);
+    expect(computeMeshBounds(triVerts3, null, 3)).toEqual({
+      bboxMin: [-2, -1, -3], bboxMax: [3, 5, 4], numTris: 1,
+    });
+    expect(computeMeshBounds(triVerts3, new Uint16Array([0, 1, 2, 1, 2, 3]), 3)).toEqual({
+      bboxMin: [-2, -1, -3], bboxMax: [3, 5, 4], numTris: 2,
+    });
+    const triVerts4 = new Float32Array([-1, 0, 2, 99, 4, -2, 0, 99, 0, 3, -5, 99]);
+    expect(computeMeshBounds(triVerts4, null, 4)).toEqual({
+      bboxMin: [-1, -2, -5], bboxMax: [4, 3, 2], numTris: 1,
+    });
+    expect(computeMeshBounds(new Float32Array(0), null, 3)).toEqual({
+      bboxMin: [0, 0, 0], bboxMax: [1, 1, 1], numTris: 0,
+    });
+    expect(() => computeMeshBounds(triVerts3, new Uint32Array([0, 1, 9]), 3)).toThrow(RangeError);
+    expect(() => computeMeshBounds(triVerts3, null, 2)).toThrow(RangeError);
+
+    // nTris = 1 build skips radix sort, Karras build, and refit waves!
+    const bvh1 = wgW32.spatial.allocTriangleBvh(1);
+    expect(bvh1.nodeCount).toBe(1);
+    w32.dispatchedPipes.length = 0;
+    (await wgW32.spatial.buildTriangleBvh(enc32, {
+      nTris: 1, vertices: mk(48), vertexStride: 3, nodes: bvh1.nodes, tris: bvh1.tris,
+    })).destroy();
+    expect(w32.dispatchedPipes).toEqual([
+      "wgnum:spatial/bvh_raytrace:tri_morton_encode",
+      "wgnum:spatial/bvh_raytrace:tri_reorder_init_leaves",
+    ]);
+    bvh1.destroy();
+
+    // nTris = 8 indexed build + animated refit (zero radix sort / Karras on refit!)
+    const bvh8 = wgW32.spatial.allocTriangleBvh(8);
+    w32.dispatchedPipes.length = 0;
+    (await wgW32.spatial.buildTriangleBvh(enc32, {
+      nTris: 8, vertices: mk(1024), indices: mk(96), vertexStride: 4,
+      nodes: bvh8.nodes, tris: bvh8.tris, readyA: bvh8.readyA, readyB: bvh8.readyB,
+    })).destroy();
+    expect(w32.dispatchedPipes[0]).toBe("wgnum:spatial/bvh_raytrace:tri_morton_encode");
+    expect(w32.dispatchedPipes.includes("wgnum:spatial/lbvh_knn:lbvh_build_karras")).toBe(true);
+    expect(w32.dispatchedPipes.includes("wgnum:spatial/lbvh_knn:lbvh_refit_wave")).toBe(true);
+
+    w32.dispatchedPipes.length = 0;
+    (await wgW32.spatial.refitTriangleBvh(enc32, {
+      nTris: 8, vertices: mk(1024), indices: mk(96), vertexStride: 4,
+      nodes: bvh8.nodes, tris: bvh8.tris, readyA: bvh8.readyA, readyB: bvh8.readyB,
+    })).destroy();
+    expect(w32.dispatchedPipes[0]).toBe("wgnum:spatial/bvh_raytrace:tri_refit_leaves");
+    expect(w32.dispatchedPipes.includes("wgnum:core/radix_sort_kv:radix_hist")).toBe(false);
+    expect(w32.dispatchedPipes.includes("wgnum:spatial/lbvh_knn:lbvh_build_karras")).toBe(false);
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:spatial/lbvh_knn:lbvh_refit_wave");
+
+    // Large ray count wraps cleanly into balanced 2D grid + backface culling flag
+    const hugeRays = 65536 * 64;
+    w32.dispatchedGrids.length = 0;
+    (await wgW32.spatial.encodeTraceClosest(enc32, {
+      nTris: 8, nRays: hugeRays, nodes: bvh8.nodes, tris: bvh8.tris,
+      rays: mk(hugeRays * 32), hits: mk(hugeRays * 16), cullBackface: true,
+    })).destroy();
+    expect(w32.dispatchedGrids.at(-1)).toEqual([32768, 2, 1]);
+    expect(new DataView(w32.writtenUniforms.at(-1).buffer).getUint32(12, true)).toBe(1);
+
+    (await wgW32.spatial.encodeTraceOccluded(enc32, {
+      nTris: 8, nRays: hugeRays, nodes: bvh8.nodes, tris: bvh8.tris,
+      rays: mk(hugeRays * 32), occluded: mk(hugeRays * 4), cullBackface: false,
+    })).destroy();
+    expect(w32.dispatchedGrids.at(-1)).toEqual([32768, 2, 1]);
+    expect(new DataView(w32.writtenUniforms.at(-1).buffer).getUint32(12, true)).toBe(0);
+
+    await expect(wgW32.spatial.encodeTraceClosest(enc32, {
+      nTris: 8, nRays: 10, nodes: bvh8.nodes, tris: bvh8.tris, rays: mk(320), hits: mk(16),
+    })).rejects.toThrow(RangeError);
+    bvh8.destroy();
   });
 });

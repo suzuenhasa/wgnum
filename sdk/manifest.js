@@ -94,6 +94,8 @@ export const SHADER_MANIFEST = {
     lbvh_knn:         { path: "spatial/lbvh_knn.wgsl",      entryPoints: ["morton_encode_3d", "reorder_init_leaves", "lbvh_build_karras", "lbvh_refit_wave", "lbvh_knn8_query", "lbvh_radius_count"] },
     geo_ops:          { path: "spatial/geo_ops.wgsl",       entryPoints: ["point_in_polygon", "haversine_km"] },
     spatial_extended: { path: "spatial/spatial_extended.wgsl", entryPoints: ["lbvh_radius_fill", "lbvh_knn32_query", "knn_nd_exact", "point_in_multipolygon", "wgs84_vincenty_km"] },
+    bvh_ray_lib:      { path: "spatial/bvh_ray_lib.wgsl",   entryPoints: [], library: true },
+    bvh_raytrace:     { path: "spatial/bvh_raytrace.wgsl",  entryPoints: ["tri_morton_encode", "tri_reorder_init_leaves", "tri_refit_leaves", "bvh_trace_closest", "bvh_trace_occluded"], prepend: ["spatial/bvh_ray_lib.wgsl"] },
   },
   demos: {
     orbital_fit:      { path: "demos/orbital_fit_showcase.wgsl", entryPoints: ["main"], prepend: ["core/df64.wgsl"] },

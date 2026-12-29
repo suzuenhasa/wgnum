@@ -13,6 +13,7 @@ import {
   unpackDf64Array,
   csrToSell32,
   parseEinsumPlan,
+  computeMeshBounds,
 } from "/sdk/index.js";
 import { createRng, gen, checkProperty } from "/sdk/propcheck.js";
 
@@ -848,6 +849,234 @@ function buildProperties(device, wg, { injectFault = false } = {}) {
           }
         }
         return { pass: true, metric: `${mode} maxSym=${maxSym.toExponential(1)} km` };
+      },
+    },
+
+    // 11. wgSPATIAL Raytracing: Triangle BVH Build, Animated Refit, Closest-Hit & Occlusion vs CPU Oracle
+    {
+      id: "spatial_rt_bvh",
+      pillar: "wgSPATIAL",
+      name: "Triangle BVH Build + Animated Refit: Closest-Hit & Any-Hit Shadows",
+      gen: gen.record({
+        nTris: gen.int(1, 180),
+        nRays: gen.int(16, 160),
+        indexed: gen.bool(),
+        vertexStride: gen.oneOf([3, 4]),
+        cullBackface: gen.bool(),
+        doRefit: gen.bool(),
+        axisAlignedRays: gen.bool(),
+        seed: gen.int(1, 1000000),
+      }),
+      async prop({ nTris, nRays, indexed, vertexStride, cullBackface, doRefit, axisAlignedRays, seed }) {
+        const r = createRng(seed);
+        const numVerts = indexed ? Math.max(3, Math.floor(nTris * 1.6) + 3) : nTris * 3;
+        const verts = new Float32Array(numVerts * vertexStride);
+        for (let v = 0; v < numVerts; v++) {
+          verts[v * vertexStride + 0] = Math.fround((r.f64() - 0.5) * 20);
+          verts[v * vertexStride + 1] = Math.fround((r.f64() - 0.5) * 20);
+          verts[v * vertexStride + 2] = Math.fround((r.f64() - 0.5) * 20);
+          if (vertexStride === 4) verts[v * 4 + 3] = 1.0;
+        }
+        let indices = null;
+        if (indexed) {
+          indices = new Uint32Array(nTris * 3);
+          for (let t = 0; t < nTris; t++) {
+            const a = r.int(0, numVerts - 1);
+            let b = r.int(0, numVerts - 1);
+            let c = r.int(0, numVerts - 1);
+            if (b === a) b = (a + 1) % numVerts;
+            if (c === a || c === b) c = (b + 1) % numVerts;
+            indices[t * 3 + 0] = a;
+            indices[t * 3 + 1] = b;
+            indices[t * 3 + 2] = c;
+          }
+        } else {
+          for (let t = 0; t < nTris; t++) {
+            const cx = (r.f64() - 0.5) * 16, cy = (r.f64() - 0.5) * 16, cz = (r.f64() - 0.5) * 16;
+            for (let k = 0; k < 3; k++) {
+              const v = t * 3 + k;
+              verts[v * vertexStride + 0] = Math.fround(cx + (r.f64() - 0.5) * 4.0);
+              verts[v * vertexStride + 1] = Math.fround(cy + (r.f64() - 0.5) * 4.0);
+              verts[v * vertexStride + 2] = Math.fround(cz + (r.f64() - 0.5) * 4.0);
+            }
+          }
+        }
+
+        const bounds = computeMeshBounds(verts, indices, vertexStride);
+        const gVerts = mkBuf(device, verts);
+        const gIdx = indices ? mkBuf(device, indices) : null;
+        const bvh = wg.spatial.allocTriangleBvh(nTris);
+
+        const encBuild = device.createCommandEncoder();
+        const hBuild = await wg.spatial.buildTriangleBvh(encBuild, {
+          nTris, vertices: gVerts, indices: gIdx, vertexStride,
+          bboxMin: bounds.bboxMin, bboxMax: bounds.bboxMax,
+          nodes: bvh.nodes, tris: bvh.tris, readyA: bvh.readyA, readyB: bvh.readyB,
+        });
+        device.queue.submit([encBuild.finish()]);
+        await device.queue.onSubmittedWorkDone();
+        hBuild.destroy();
+
+        // Optionally deform vertices in-place and test animated refitTriangleBvh (no rebuild!)
+        const activeVerts = new Float32Array(verts);
+        if (doRefit) {
+          for (let v = 0; v < numVerts; v++) {
+            activeVerts[v * vertexStride + 0] = Math.fround(activeVerts[v * vertexStride + 0] * 1.15 + (r.f64() - 0.5) * 3.0);
+            activeVerts[v * vertexStride + 1] = Math.fround(activeVerts[v * vertexStride + 1] + Math.sin(v * 0.7) * 2.0);
+            activeVerts[v * vertexStride + 2] = Math.fround(activeVerts[v * vertexStride + 2] * 0.9 - 1.2);
+          }
+          device.queue.writeBuffer(gVerts, 0, activeVerts);
+          const encRefit = device.createCommandEncoder();
+          const hRefit = await wg.spatial.refitTriangleBvh(encRefit, {
+            nTris, vertices: gVerts, indices: gIdx, vertexStride,
+            nodes: bvh.nodes, tris: bvh.tris, readyA: bvh.readyA, readyB: bvh.readyB,
+          });
+          device.queue.submit([encRefit.finish()]);
+          await device.queue.onSubmittedWorkDone();
+          hRefit.destroy();
+        }
+
+        const rays = new Float32Array(nRays * 8);
+        for (let i = 0; i < nRays; i++) {
+          let ox = (r.f64() - 0.5) * 24, oy = (r.f64() - 0.5) * 24, oz = (r.f64() - 0.5) * 24;
+          let dx, dy, dz;
+          if (axisAlignedRays && (i % 4 === 0)) {
+            const axis = i % 3;
+            const sgn = r.bool() ? 1 : -1;
+            dx = axis === 0 ? sgn : 0;
+            dy = axis === 1 ? sgn : 0;
+            dz = axis === 2 ? sgn : 0;
+            const tId = r.int(0, nTris - 1);
+            const i0 = indices ? indices[tId * 3] : tId * 3;
+            const i1 = indices ? indices[tId * 3 + 1] : tId * 3 + 1;
+            const i2 = indices ? indices[tId * 3 + 2] : tId * 3 + 2;
+            const cx = (activeVerts[i0 * vertexStride] + activeVerts[i1 * vertexStride] + activeVerts[i2 * vertexStride]) / 3;
+            const cy = (activeVerts[i0 * vertexStride + 1] + activeVerts[i1 * vertexStride + 1] + activeVerts[i2 * vertexStride + 1]) / 3;
+            const cz = (activeVerts[i0 * vertexStride + 2] + activeVerts[i1 * vertexStride + 2] + activeVerts[i2 * vertexStride + 2]) / 3;
+            ox = axis === 0 ? cx - sgn * 15 : cx;
+            oy = axis === 1 ? cy - sgn * 15 : cy;
+            oz = axis === 2 ? cz - sgn * 15 : cz;
+          } else if (i % 2 === 0) {
+            const tId = r.int(0, nTris - 1);
+            const i0 = indices ? indices[tId * 3] : tId * 3;
+            const i1 = indices ? indices[tId * 3 + 1] : tId * 3 + 1;
+            const i2 = indices ? indices[tId * 3 + 2] : tId * 3 + 2;
+            const a = 0.15 + r.f64() * 0.35, b = 0.15 + r.f64() * 0.35, c = 1 - a - b;
+            const px = a * activeVerts[i0 * vertexStride] + b * activeVerts[i1 * vertexStride] + c * activeVerts[i2 * vertexStride];
+            const py = a * activeVerts[i0 * vertexStride + 1] + b * activeVerts[i1 * vertexStride + 1] + c * activeVerts[i2 * vertexStride + 1];
+            const pz = a * activeVerts[i0 * vertexStride + 2] + b * activeVerts[i1 * vertexStride + 2] + c * activeVerts[i2 * vertexStride + 2];
+            dx = px - ox; dy = py - oy; dz = pz - oz;
+            const len = Math.hypot(dx, dy, dz) || 1;
+            dx /= len; dy /= len; dz /= len;
+          } else {
+            dx = r.f64() * 2 - 1; dy = r.f64() * 2 - 1; dz = r.f64() * 2 - 1;
+            const len = Math.hypot(dx, dy, dz) || 1;
+            dx /= len; dy /= len; dz /= len;
+          }
+          const tMin = Math.fround(r.bool() ? 1e-4 : r.f64() * 3.0);
+          const tMax = Math.fround(r.bool() ? 100.0 : tMin + 0.5 + r.f64() * 20.0);
+          rays[i * 8 + 0] = Math.fround(ox); rays[i * 8 + 1] = Math.fround(oy); rays[i * 8 + 2] = Math.fround(oz);
+          rays[i * 8 + 3] = tMin;
+          rays[i * 8 + 4] = Math.fround(dx); rays[i * 8 + 5] = Math.fround(dy); rays[i * 8 + 6] = Math.fround(dz);
+          rays[i * 8 + 7] = tMax;
+        }
+
+        const gRays = mkBuf(device, rays);
+        const gHits = mkEmpty(device, nRays * 16);
+        const gOcc = mkEmpty(device, nRays * 4);
+        const encTrace = device.createCommandEncoder();
+        const hClose = await wg.spatial.encodeTraceClosest(encTrace, {
+          nTris, nRays, nodes: bvh.nodes, tris: bvh.tris, rays: gRays, hits: gHits, cullBackface,
+        });
+        const hOcc = await wg.spatial.encodeTraceOccluded(encTrace, {
+          nTris, nRays, nodes: bvh.nodes, tris: bvh.tris, rays: gRays, occluded: gOcc, cullBackface,
+        });
+        device.queue.submit([encTrace.finish()]);
+        const [hitRaw, occOut] = await Promise.all([
+          readBuf(device, gHits, Uint32Array, nRays * 4),
+          readBuf(device, gOcc, Uint32Array, nRays),
+        ]);
+        const hitF32 = new Float32Array(hitRaw.buffer, hitRaw.byteOffset, nRays * 4);
+        [hClose, hOcc, gVerts, gIdx, gRays, gHits, gOcc, bvh].forEach((x) => x?.destroy?.());
+
+        let hitCount = 0;
+        let maxTErr = 0;
+        for (let i = 0; i < nRays; i++) {
+          const ox = rays[i * 8 + 0], oy = rays[i * 8 + 1], oz = rays[i * 8 + 2], tMin = rays[i * 8 + 3];
+          const dx = rays[i * 8 + 4], dy = rays[i * 8 + 5], dz = rays[i * 8 + 6], tMax = rays[i * 8 + 7];
+
+          const gpuT = hitF32[i * 4 + 0];
+          const gpuPrim = hitRaw[i * 4 + 1];
+          const gpuU = hitF32[i * 4 + 2];
+          const gpuV = hitF32[i * 4 + 3];
+          const gpuHit = gpuPrim !== 0xFFFFFFFF;
+          const gpuOcc = occOut[i];
+
+          if ((gpuHit ? 1 : 0) !== gpuOcc) {
+            return { pass: false, reason: `ray ${i}: traceClosest(prim=${gpuPrim}) disagreed with traceOccluded(${gpuOcc})` };
+          }
+
+          let bestT = tMax, secondT = Infinity, bestPrim = -1, bestU = 0, bestV = 0;
+          let borderline = false;
+          for (let t = 0; t < nTris; t++) {
+            const i0 = indices ? indices[t * 3] : t * 3;
+            const i1 = indices ? indices[t * 3 + 1] : t * 3 + 1;
+            const i2 = indices ? indices[t * 3 + 2] : t * 3 + 2;
+            const v0x = activeVerts[i0 * vertexStride], v0y = activeVerts[i0 * vertexStride + 1], v0z = activeVerts[i0 * vertexStride + 2];
+            const e1x = activeVerts[i1 * vertexStride] - v0x, e1y = activeVerts[i1 * vertexStride + 1] - v0y, e1z = activeVerts[i1 * vertexStride + 2] - v0z;
+            const e2x = activeVerts[i2 * vertexStride] - v0x, e2y = activeVerts[i2 * vertexStride + 1] - v0y, e2z = activeVerts[i2 * vertexStride + 2] - v0z;
+            const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x;
+            const det = e1x * px + e1y * py + e1z * pz;
+            if (Math.abs(det) <= 1e-7) {
+              if (Math.abs(det) > 1e-18) borderline = true;
+              continue;
+            }
+            if (cullBackface && det <= 0) continue;
+            const invDet = 1.0 / det;
+            const tx = ox - v0x, ty = oy - v0y, tz = oz - v0z;
+            const u = (tx * px + ty * py + tz * pz) * invDet;
+            const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+            const v = (dx * qx + dy * qy + dz * qz) * invDet;
+            const w = 1.0 - u - v;
+            const hitT = (e2x * qx + e2y * qy + e2z * qz) * invDet;
+            const edgeEps = 2e-4;
+            if (u >= -edgeEps && v >= -edgeEps && w >= -edgeEps && hitT >= tMin - 1e-3 && hitT <= tMax + 1e-3) {
+              if (u < edgeEps || v < edgeEps || w < edgeEps || Math.abs(hitT - tMin) < 1e-3 || Math.abs(hitT - tMax) < 1e-3) {
+                borderline = true;
+              }
+            }
+            if (u < 0 || u > 1 || v < 0 || u + v > 1) continue;
+            if (hitT < tMin || hitT > tMax) continue;
+            if (hitT < bestT) {
+              secondT = bestT;
+              bestT = hitT;
+              bestPrim = t;
+              bestU = u;
+              bestV = v;
+            } else if (hitT < secondT) {
+              secondT = hitT;
+            }
+          }
+          if (bestPrim >= 0 && Math.abs(secondT - bestT) < 1e-3) borderline = true;
+          if (borderline) continue;
+
+          const cpuHit = bestPrim >= 0;
+          if (cpuHit) hitCount++;
+          if (gpuHit !== cpuHit) {
+            return { pass: false, reason: `ray ${i}: gpuHit=${gpuHit}(prim=${gpuPrim},t=${gpuT}) vs cpuHit=${cpuHit}(prim=${bestPrim},t=${bestT})` };
+          }
+          if (cpuHit) {
+            if (gpuPrim !== bestPrim) {
+              return { pass: false, reason: `ray ${i}: prim mismatch gpu=${gpuPrim}(t=${gpuT}) vs cpu=${bestPrim}(t=${bestT})` };
+            }
+            const tErr = Math.abs(gpuT - bestT);
+            if (tErr > maxTErr) maxTErr = tErr;
+            if (tErr > 1e-3 * (1 + bestT) || Math.abs(gpuU - bestU) > 1e-3 || Math.abs(gpuV - bestV) > 1e-3) {
+              return { pass: false, reason: `ray ${i}: hit mismatch t=${gpuT}/${bestT} uv=(${gpuU},${gpuV})/(${bestU},${bestV})` };
+            }
+          }
+        }
+        return { pass: true, metric: `${nTris}T${doRefit ? "+refit" : ""} hits=${hitCount}/${nRays} dt=${maxTErr.toExponential(1)}` };
       },
     },
   ];

@@ -297,6 +297,70 @@ function isPow2(n) {
   return Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0;
 }
 
+/** Compute exact WebGPU storage buffer byte sizes for a triangle BVH with `nTris` triangles. */
+export function bvhBufferSizes(nTris) {
+  if (!Number.isInteger(nTris) || nTris < 0) {
+    throw new RangeError(`bvhBufferSizes: nTris must be a non-negative integer (got ${nTris})`);
+  }
+  const nodeCount = nTris === 0 ? 1 : Math.max(1, 2 * nTris - 1);
+  const triCount = Math.max(1, nTris);
+  return {
+    nodeCount,
+    nodeBytes: nodeCount * 48,
+    triBytes: triCount * 48,
+    refitFlagBytes: Math.max(16, Math.max(1, nTris - 1) * 4),
+  };
+}
+
+/**
+ * Compute tight world-space bounding box `{ bboxMin, bboxMax, numTris }` for a triangle mesh.
+ * Accepts tightly packed `Float32Array` vertices (`vertexStride = 3`, directly compatible with
+ * Three.js `BufferGeometry.attributes.position.array`) or padded `vec4` vertices (`vertexStride = 4`),
+ * with optional `Uint32Array | Uint16Array` index buffer.
+ */
+export function computeMeshBounds(vertices, indices = null, vertexStride = 3) {
+  if (!Number.isInteger(vertexStride) || vertexStride < 3) {
+    throw new RangeError(`computeMeshBounds: vertexStride must be an integer >= 3 (got ${vertexStride})`);
+  }
+  const numVerts = Math.floor((vertices?.length ?? 0) / vertexStride);
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  let numTris = 0;
+  if (indices) {
+    numTris = Math.floor(indices.length / 3);
+    for (let i = 0; i < numTris * 3; i++) {
+      const v = indices[i];
+      if (!Number.isInteger(v) || v < 0 || v >= numVerts) {
+        throw new RangeError(`computeMeshBounds: index ${v} out of range for ${numVerts} vertices`);
+      }
+      const off = v * vertexStride;
+      const x = vertices[off], y = vertices[off + 1], z = vertices[off + 2];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+  } else {
+    numTris = Math.floor(numVerts / 3);
+    for (let v = 0; v < numTris * 3; v++) {
+      const off = v * vertexStride;
+      const x = vertices[off], y = vertices[off + 1], z = vertices[off + 2];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+  }
+  if (numTris === 0) {
+    return { bboxMin: [0, 0, 0], bboxMax: [1, 1, 1], numTris: 0 };
+  }
+  return { bboxMin: [minX, minY, minZ], bboxMax: [maxX, maxY, maxZ], numTris };
+}
+
 function assertMinBufSize(fnName, bufName, buf, minBytes) {
   if (!buf) throw new TypeError(`${fnName}: missing required buffer "${bufName}"`);
   if (typeof buf.size === "number" && buf.size < minBytes) {
@@ -394,6 +458,14 @@ export function createWgNum(device, options = {}) {
   const moduleCache = new Map();
   const pipeCache = new Map();
   let df64CapsPromise = null;
+  let dummyU32Buf = null;
+
+  function getDummyU32() {
+    if (!dummyU32Buf) {
+      dummyU32Buf = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    }
+    return dummyU32Buf;
+  }
 
   async function getSource(relPath) {
     if (!textCache.has(relPath)) textCache.set(relPath, await loadShaderText(relPath));
@@ -5826,6 +5898,255 @@ export function createWgNum(device, options = {}) {
         });
         const pass = encoder.beginComputePass();
         pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(Math.ceil(nPts / 256)); pass.end();
+        return u;
+      },
+
+      // ---------------- General-Purpose Pure-WGSL Triangle BVH Raytracing ----------------
+
+      _packRt({ nTris, nRays = 0, vertexStride = 3, flags = 0, bboxMin = [0, 0, 0], bboxMax = [1, 1, 1] }) {
+        const ab = new ArrayBuffer(48), dv = new DataView(ab);
+        dv.setUint32(0, nTris, true);
+        dv.setUint32(4, nRays, true);
+        dv.setUint32(8, vertexStride, true);
+        dv.setUint32(12, flags, true);
+        dv.setFloat32(16, bboxMin[0], true);
+        dv.setFloat32(20, bboxMin[1], true);
+        dv.setFloat32(24, bboxMin[2], true);
+        dv.setFloat32(28, 0, true);
+        dv.setFloat32(32, 1.0 / Math.max(bboxMax[0] - bboxMin[0], 1e-6), true);
+        dv.setFloat32(36, 1.0 / Math.max(bboxMax[1] - bboxMin[1], 1e-6), true);
+        dv.setFloat32(40, 1.0 / Math.max(bboxMax[2] - bboxMin[2], 1e-6), true);
+        dv.setFloat32(44, 0, true);
+        return makeUniform(new Uint8Array(ab));
+      },
+
+      /**
+       * Allocate reusable GPU buffers for a triangle BVH (`nodes`, `tris`, plus double-buffered
+       * `readyA`/`readyB` refit flags so per-frame animated refits perform ZERO storage allocations!).
+       */
+      allocTriangleBvh(nTris) {
+        const sz = bvhBufferSizes(nTris);
+        const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+        const nodes = device.createBuffer({ label: "wgnum:rt_bvh_nodes", size: sz.nodeBytes, usage: S });
+        const tris = device.createBuffer({ label: "wgnum:rt_bvh_tris", size: sz.triBytes, usage: S });
+        const readyA = device.createBuffer({ label: "wgnum:rt_bvh_readyA", size: sz.refitFlagBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        const readyB = device.createBuffer({ label: "wgnum:rt_bvh_readyB", size: sz.refitFlagBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+        return {
+          nTris,
+          nodeCount: sz.nodeCount,
+          nodes,
+          tris,
+          readyA,
+          readyB,
+          destroy() {
+            nodes.destroy();
+            tris.destroy();
+            readyA.destroy();
+            readyB.destroy();
+          },
+        };
+      },
+
+      /** Step 1 of triangle BVH build: compute 30-bit Morton codes for triangle AABB centroids. */
+      async encodeTriMorton(encoder, { nTris, vertices, indices = null, vertexStride = 3, bboxMin = [0, 0, 0], bboxMax = [1, 1, 1], keysOut, valsOut }) {
+        if (!Number.isInteger(nTris) || nTris < 0) throw new RangeError(`encodeTriMorton: invalid nTris (${nTris})`);
+        if (!Number.isInteger(vertexStride) || vertexStride < 3) throw new RangeError(`encodeTriMorton: vertexStride must be >= 3 (got ${vertexStride})`);
+        if (nTris === 0) return { destroy() {} };
+        const pipe = await getPipeline("spatial", "bvh_raytrace", "tri_morton_encode");
+        const u = this._packRt({ nTris, vertexStride, flags: indices ? 1 : 0, bboxMin, bboxMax });
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: vertices } },
+            { binding: 2, resource: { buffer: indices ?? getDummyU32() } },
+            { binding: 3, resource: { buffer: keysOut } },
+            { binding: 4, resource: { buffer: valsOut } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        dispatchLinear(pass, Math.ceil(nTris / 256));
+        pass.end();
+        return u;
+      },
+
+      /** Step 3 of triangle BVH build: pack leaf-ordered `PackedTri` and initialize leaf + internal BVH nodes. */
+      async encodeTriReorderInitLeaves(encoder, { nTris, vertices, indices = null, vertexStride = 3, sortedIdx, nodes, tris }) {
+        if (!Number.isInteger(nTris) || nTris < 0) throw new RangeError(`encodeTriReorderInitLeaves: invalid nTris (${nTris})`);
+        if (!Number.isInteger(vertexStride) || vertexStride < 3) throw new RangeError(`encodeTriReorderInitLeaves: vertexStride must be >= 3 (got ${vertexStride})`);
+        if (nTris === 0) return { destroy() {} };
+        const pipe = await getPipeline("spatial", "bvh_raytrace", "tri_reorder_init_leaves");
+        const u = this._packRt({ nTris, vertexStride, flags: indices ? 1 : 0 });
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: vertices } },
+            { binding: 2, resource: { buffer: indices ?? getDummyU32() } },
+            { binding: 4, resource: { buffer: sortedIdx } },
+            { binding: 5, resource: { buffer: nodes } },
+            { binding: 6, resource: { buffer: tris } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        dispatchLinear(pass, Math.ceil(nTris / 256));
+        pass.end();
+        return u;
+      },
+
+      /** Update `PackedTri` edges and leaf AABBs in place for animated/deforming meshes (no topology rebuild!). */
+      async encodeTriRefitLeaves(encoder, { nTris, vertices, indices = null, vertexStride = 3, nodes, tris }) {
+        if (!Number.isInteger(nTris) || nTris < 0) throw new RangeError(`encodeTriRefitLeaves: invalid nTris (${nTris})`);
+        if (!Number.isInteger(vertexStride) || vertexStride < 3) throw new RangeError(`encodeTriRefitLeaves: vertexStride must be >= 3 (got ${vertexStride})`);
+        if (nTris === 0) return { destroy() {} };
+        const pipe = await getPipeline("spatial", "bvh_raytrace", "tri_refit_leaves");
+        const u = this._packRt({ nTris, vertexStride, flags: indices ? 1 : 0 });
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: vertices } },
+            { binding: 2, resource: { buffer: indices ?? getDummyU32() } },
+            { binding: 5, resource: { buffer: nodes } },
+            { binding: 6, resource: { buffer: tris } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        dispatchLinear(pass, Math.ceil(nTris / 256));
+        pass.end();
+        return u;
+      },
+
+      /**
+       * Turnkey 1-call GPU Triangle BVH Builder (Karras 2012 LBVH + Race-Free Double-Buffered AABB Refit):
+       * `tri_morton_encode -> 30-bit radix_sort_kv -> tri_reorder_init_leaves -> lbvh_build_karras -> lbvh_refit_wave`.
+       * Supports tightly-packed xyz (`vertexStride = 3`, Three.js `BufferGeometry.attributes.position` directly!)
+       * or padded `vec4` (`vertexStride = 4`), indexed (`indices`) or non-indexed meshes.
+       * Returned handle destroys temporary build scratch buffers only (never `nodes`/`tris`/`readyA`/`readyB`).
+       */
+      async buildTriangleBvh(encoder, {
+        nTris, vertices, indices = null, vertexStride = 3,
+        bboxMin = [0, 0, 0], bboxMax = [1, 1, 1],
+        nodes, tris, keysOut, valsOut, readyA, readyB, waves,
+      }) {
+        if (!Number.isInteger(nTris) || nTris < 0) throw new RangeError(`buildTriangleBvh: invalid nTris (${nTris})`);
+        if (!Number.isInteger(vertexStride) || vertexStride < 3) throw new RangeError(`buildTriangleBvh: vertexStride must be >= 3 (got ${vertexStride})`);
+        if (nTris === 0) return { destroy() {} };
+        const sz = bvhBufferSizes(nTris);
+        assertMinBufSize("buildTriangleBvh", "nodes", nodes, sz.nodeBytes);
+        assertMinBufSize("buildTriangleBvh", "tris", tris, sz.triBytes);
+
+        const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+        const kBuf = keysOut ?? device.createBuffer({ size: Math.max(16, nTris * 4), usage: S });
+        const vBuf = valsOut ?? device.createBuffer({ size: Math.max(16, nTris * 4), usage: S });
+        const cleanup = [];
+        if (!keysOut) cleanup.push(kBuf);
+        if (!valsOut) cleanup.push(vBuf);
+
+        cleanup.push(await this.encodeTriMorton(encoder, { nTris, vertices, indices, vertexStride, bboxMin, bboxMax, keysOut: kBuf, valsOut: vBuf }));
+        if (nTris >= 2) {
+          const kTmp = device.createBuffer({ size: Math.max(16, nTris * 4), usage: S });
+          const vTmp = device.createBuffer({ size: Math.max(16, nTris * 4), usage: S });
+          cleanup.push(kTmp, vTmp);
+          cleanup.push(await wg.core.encodeRadixSortKV(encoder, { n: nTris, keysIn: kBuf, valsIn: vBuf, keysTmp: kTmp, valsTmp: vTmp, bits: 30 }));
+        }
+        cleanup.push(await this.encodeTriReorderInitLeaves(encoder, { nTris, vertices, indices, vertexStride, sortedIdx: vBuf, nodes, tris }));
+        if (nTris >= 2) {
+          cleanup.push(await this.encodeLbvhBuild(encoder, { nPts: nTris, sortedKeys: kBuf, nodes }));
+          cleanup.push(await this.encodeLbvhRefitWaves(encoder, { nPts: nTris, nodes, readyA, readyB, waves }));
+        }
+        return makeCompositeHandle(cleanup);
+      },
+
+      /**
+       * Fast animated / deforming triangle BVH refit (zero radix sort, zero topology rebuild!).
+       * Updates `PackedTri` geometry and refits all internal AABBs bottom-up in place.
+       * Pass reusable `readyA` & `readyB` (from `allocTriangleBvh`) for zero storage allocations per frame!
+       */
+      async refitTriangleBvh(encoder, { nTris, vertices, indices = null, vertexStride = 3, nodes, tris, readyA, readyB, waves }) {
+        if (!Number.isInteger(nTris) || nTris < 0) throw new RangeError(`refitTriangleBvh: invalid nTris (${nTris})`);
+        if (!Number.isInteger(vertexStride) || vertexStride < 3) throw new RangeError(`refitTriangleBvh: vertexStride must be >= 3 (got ${vertexStride})`);
+        if (nTris === 0) return { destroy() {} };
+        const sz = bvhBufferSizes(nTris);
+        assertMinBufSize("refitTriangleBvh", "nodes", nodes, sz.nodeBytes);
+        assertMinBufSize("refitTriangleBvh", "tris", tris, sz.triBytes);
+
+        const cleanup = [];
+        cleanup.push(await this.encodeTriRefitLeaves(encoder, { nTris, vertices, indices, vertexStride, nodes, tris }));
+        if (nTris >= 2) {
+          cleanup.push(await this.encodeLbvhRefitWaves(encoder, { nPts: nTris, nodes, readyA, readyB, waves }));
+        }
+        return makeCompositeHandle(cleanup);
+      },
+
+      /**
+       * Batch closest-hit raytracing over a `wgnum` triangle BVH.
+       * `rays`: `Ray[nRays]` (`32 B` each: `[ox, oy, oz, tMin, dx, dy, dz, tMax]`).
+       * `hits`: `RayHit[nRays]` (`16 B` each: `[t: f32, primId: u32 (0xFFFFFFFF on miss), u: f32, v: f32]`).
+       */
+      async encodeTraceClosest(encoder, { nTris, nRays, nodes, tris, rays, hits, cullBackface = false }) {
+        if (!Number.isInteger(nTris) || nTris < 0) throw new RangeError(`encodeTraceClosest: invalid nTris (${nTris})`);
+        if (!Number.isInteger(nRays) || nRays < 0) throw new RangeError(`encodeTraceClosest: invalid nRays (${nRays})`);
+        if (nRays === 0) return { destroy() {} };
+        const sz = bvhBufferSizes(nTris);
+        assertMinBufSize("encodeTraceClosest", "nodes", nodes, sz.nodeBytes);
+        assertMinBufSize("encodeTraceClosest", "tris", tris, sz.triBytes);
+        assertMinBufSize("encodeTraceClosest", "rays", rays, nRays * 32);
+        assertMinBufSize("encodeTraceClosest", "hits", hits, nRays * 16);
+
+        const pipe = await getPipeline("spatial", "bvh_raytrace", "bvh_trace_closest");
+        const u = this._packRt({ nTris, nRays, flags: cullBackface ? 1 : 0 });
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 7, resource: { buffer: nodes } },
+            { binding: 8, resource: { buffer: tris } },
+            { binding: 9, resource: { buffer: rays } },
+            { binding: 10, resource: { buffer: hits } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        dispatchLinear(pass, Math.ceil(nRays / 64));
+        pass.end();
+        return u;
+      },
+
+      /**
+       * Batch any-hit occlusion raytracing (early-out shadow rays, ambient occlusion, line-of-sight).
+       * `rays`: `Ray[nRays]` (`32 B` each: `[ox, oy, oz, tMin, dx, dy, dz, tMax]`).
+       * `occluded`: `u32[nRays]` (`1u` if any triangle blocks `[tMin, tMax]`, `0u` if clear/lit).
+       */
+      async encodeTraceOccluded(encoder, { nTris, nRays, nodes, tris, rays, occluded, cullBackface = false }) {
+        if (!Number.isInteger(nTris) || nTris < 0) throw new RangeError(`encodeTraceOccluded: invalid nTris (${nTris})`);
+        if (!Number.isInteger(nRays) || nRays < 0) throw new RangeError(`encodeTraceOccluded: invalid nRays (${nRays})`);
+        if (nRays === 0) return { destroy() {} };
+        const sz = bvhBufferSizes(nTris);
+        assertMinBufSize("encodeTraceOccluded", "nodes", nodes, sz.nodeBytes);
+        assertMinBufSize("encodeTraceOccluded", "tris", tris, sz.triBytes);
+        assertMinBufSize("encodeTraceOccluded", "rays", rays, nRays * 32);
+        assertMinBufSize("encodeTraceOccluded", "occluded", occluded, nRays * 4);
+
+        const pipe = await getPipeline("spatial", "bvh_raytrace", "bvh_trace_occluded");
+        const u = this._packRt({ nTris, nRays, flags: cullBackface ? 1 : 0 });
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 7, resource: { buffer: nodes } },
+            { binding: 8, resource: { buffer: tris } },
+            { binding: 9, resource: { buffer: rays } },
+            { binding: 11, resource: { buffer: occluded } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        dispatchLinear(pass, Math.ceil(nRays / 64));
+        pass.end();
         return u;
       },
     },

@@ -1,9 +1,9 @@
 //! `wgnum` — Zero-Dependency, Cross-Vendor Pure-WGSL GPU Numerics Library
 //!
-//! Embeds the exact same 82 `.wgsl` compute & render kernels verified across
+//! Embeds the exact same 84 `.wgsl` compute & render kernels verified across
 //! Dawn/DX12, Vulkan, and Apple Silicon Metal across all 10 CUDA-equivalent pillars
 //! (`wgBLAS`, `df64`, `wgSOLVER`, `wgSPARSE`, `wgFFT`, `wgThrust`, `wgRAND`,
-//! `wgTENSOR`, `wgDNN`, `wgGRAPH`, `wgSPATIAL`) plus pure-Rust host helpers for
+//! `wgTENSOR`, `wgDNN`, `wgGRAPH`, `wgSPATIAL` incl. triangle BVH raytracing) plus pure-Rust host helpers for
 //! `df64` packing/unpacking, exact FP64-split FFT twiddles, CUDA 12/13 `SELL-32` conversion,
 //! DAG Topological Level-Set analysis, 64D Joe–Kuo 6 `Sobol32` direction tables,
 //! and binary TTGT `einsum` planning.
@@ -129,11 +129,18 @@ pub mod graph {
     pub const GRAPH_EXTENDED: &str = include_str!("../shaders/graph/graph_extended.wgsl");
 }
 
-/// `wgSPATIAL` (`cuSpatial` / LBVH pillar: Morton 3D, Karras LBVH, Wavefront Refit, Exact k-NN 3D/ND, Radius CSR Lists, Multi-Polygon, WGS-84 Vincenty).
+/// `wgSPATIAL` (`cuSpatial` / LBVH + Raytracing pillar: Morton 3D, Karras LBVH, Wavefront Refit, Triangle BVH Raytracing, Exact k-NN 3D/ND, Radius CSR Lists, Multi-Polygon, WGS-84 Vincenty).
 pub mod spatial {
     pub const LBVH_KNN: &str = include_str!("../shaders/spatial/lbvh_knn.wgsl");
     pub const GEO_OPS: &str = include_str!("../shaders/spatial/geo_ops.wgsl");
     pub const SPATIAL_EXTENDED: &str = include_str!("../shaders/spatial/spatial_extended.wgsl");
+    pub const BVH_RAY_LIB: &str = include_str!("../shaders/spatial/bvh_ray_lib.wgsl");
+    pub const BVH_RAYTRACE_BODY: &str = include_str!("../shaders/spatial/bvh_raytrace.wgsl");
+
+    /// Compose `bvh_ray_lib.wgsl` library with `bvh_raytrace.wgsl` (or any custom inline raytracing shader).
+    pub fn compose_bvh_rt(body: &str) -> String {
+        format!("{BVH_RAY_LIB}\n{body}")
+    }
 }
 
 /// Interactive showcase demo WGSL sources (orbital fit, soft-body, fluid, hair/fur, SVD denoiser, 2D FFT lab).
@@ -503,6 +510,89 @@ pub fn parse_einsum_plan(expr: &str, shape_a: &[usize], shape_b: &[usize]) -> Re
     })
 }
 
+/// Storage buffer byte sizes for a `wgnum` triangle BVH (`BvhNode` = 48 B, `PackedTri` = 48 B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BvhBufferSizes {
+    pub node_count: usize,
+    pub node_bytes: usize,
+    pub tri_bytes: usize,
+    pub refit_flag_bytes: usize,
+}
+
+/// Compute exact WebGPU storage buffer byte sizes for a triangle BVH with `n_tris` triangles.
+pub fn bvh_buffer_sizes(n_tris: usize) -> BvhBufferSizes {
+    let node_count = if n_tris == 0 { 1 } else { (2 * n_tris - 1).max(1) };
+    let tri_count = n_tris.max(1);
+    BvhBufferSizes {
+        node_count,
+        node_bytes: node_count * 48,
+        tri_bytes: tri_count * 48,
+        refit_flag_bytes: (n_tris.saturating_sub(1).max(1) * 4).max(16),
+    }
+}
+
+/// Tight world-space AABB and triangle count for a triangle mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshBounds {
+    pub bbox_min: [f32; 3],
+    pub bbox_max: [f32; 3],
+    pub num_tris: usize,
+}
+
+/// Compute tight mesh bounds from `vertices` (stride `>= 3`, e.g. `3` for packed xyz or `4` for vec4)
+/// and optional triangle `indices`.
+pub fn compute_mesh_bounds(
+    vertices: &[f32],
+    indices: Option<&[u32]>,
+    vertex_stride: usize,
+) -> Result<MeshBounds, String> {
+    if vertex_stride < 3 {
+        return Err(format!("vertex_stride must be >= 3 (got {vertex_stride})"));
+    }
+    let num_verts = vertices.len() / vertex_stride;
+    let mut bmin = [f32::INFINITY; 3];
+    let mut bmax = [f32::NEG_INFINITY; 3];
+    let num_tris = if let Some(idx) = indices {
+        let tris = idx.len() / 3;
+        for &v in &idx[..tris * 3] {
+            let vi = v as usize;
+            if vi >= num_verts {
+                return Err(format!("index {vi} out of range for {num_verts} vertices"));
+            }
+            let off = vi * vertex_stride;
+            for k in 0..3 {
+                let c = vertices[off + k];
+                if c < bmin[k] { bmin[k] = c; }
+                if c > bmax[k] { bmax[k] = c; }
+            }
+        }
+        tris
+    } else {
+        let tris = num_verts / 3;
+        for vi in 0..(tris * 3) {
+            let off = vi * vertex_stride;
+            for k in 0..3 {
+                let c = vertices[off + k];
+                if c < bmin[k] { bmin[k] = c; }
+                if c > bmax[k] { bmax[k] = c; }
+            }
+        }
+        tris
+    };
+    if num_tris == 0 {
+        return Ok(MeshBounds {
+            bbox_min: [0.0, 0.0, 0.0],
+            bbox_max: [1.0, 1.0, 1.0],
+            num_tris: 0,
+        });
+    }
+    Ok(MeshBounds {
+        bbox_min: bmin,
+        bbox_max: bmax,
+        num_tris,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,15 +608,19 @@ mod tests {
     }
 
     #[test]
-    fn all_82_wgsl_shader_files_parse_and_validate_with_naga() {
+    fn all_84_wgsl_shader_files_parse_and_validate_with_naga() {
         let df64_canary = core::compose_df64(core::DF64_CANARY_BODY);
         let orbital_fit = core::compose_df64(demos::ORBITAL_FIT_BODY);
         let fft_1d_df64 = core::compose_df64(fft::FFT_1D_DF64_BODY);
         let tensor_reduce = core::compose_df64(tensor::TENSOR_REDUCE_BODY);
+        let bvh_raytrace = spatial::compose_bvh_rt(spatial::BVH_RAYTRACE_BODY);
         assert!(blas::Q4_LINEAR_SUBGROUPS.contains("enable subgroups;"));
         assert!(dnn::FLASH_ATTENTION_SUBGROUPS.contains("enable subgroups;"));
         let q4_linear_sg_naga = core::strip_enable_subgroups(blas::Q4_LINEAR_SUBGROUPS);
         let flash_attn_sg_naga = core::strip_enable_subgroups(dnn::FLASH_ATTENTION_SUBGROUPS);
+
+        // Also verify standalone library modules parse & validate cleanly on their own!
+        validate_wgsl("spatial/bvh_ray_lib", spatial::BVH_RAY_LIB);
 
         let all: &[(&str, &str)] = &[
             ("core/df64_canary", &df64_canary),
@@ -599,6 +693,7 @@ mod tests {
             ("spatial/lbvh_knn", spatial::LBVH_KNN),
             ("spatial/geo_ops", spatial::GEO_OPS),
             ("spatial/spatial_extended", spatial::SPATIAL_EXTENDED),
+            ("spatial/bvh_raytrace", &bvh_raytrace),
             ("demos/orbital_fit", &orbital_fit),
             ("demos/softbody_sim", demos::SOFTBODY_SIM),
             ("demos/softbody_render", demos::SOFTBODY_RENDER),
@@ -611,7 +706,7 @@ mod tests {
             ("demos/fft_spectral_lab", demos::FFT_SPECTRAL_LAB),
             ("demos/fft_spectral_render", demos::FFT_SPECTRAL_RENDER),
         ];
-        assert_eq!(all.len(), 81); // 81 modules + 1 shared core/df64.wgsl library = 82 .wgsl files
+        assert_eq!(all.len(), 82); // 82 modules + 2 shared libraries (core/df64.wgsl, spatial/bvh_ray_lib.wgsl) = 84 .wgsl files
 
         for (name, src) in all {
             validate_wgsl(name, src);
@@ -739,5 +834,18 @@ mod tests {
         assert!(parse_einsum_plan("ii,ij->j", &[4, 4], &[4, 4]).is_err());
         assert!(parse_einsum_plan("ij,jk->k", &[4, 4], &[4, 4]).is_err());
         assert!(parse_einsum_plan("ij->ji", &[4, 4], &[4, 4]).is_err());
+
+        let sz = bvh_buffer_sizes(100);
+        assert_eq!(sz.node_count, 199);
+        assert_eq!(sz.node_bytes, 199 * 48);
+        assert_eq!(sz.tri_bytes, 100 * 48);
+        assert_eq!(bvh_buffer_sizes(0).node_bytes, 48);
+
+        let verts = [-2.0f32, 0.5, 1.0, 3.0, -1.0, 4.0, 0.0, 5.0, -3.0];
+        let b = compute_mesh_bounds(&verts, None, 3).unwrap();
+        assert_eq!(b.num_tris, 1);
+        assert_eq!(b.bbox_min, [-2.0, -1.0, -3.0]);
+        assert_eq!(b.bbox_max, [3.0, 5.0, 4.0]);
+        assert!(compute_mesh_bounds(&verts, Some(&[0, 1, 9]), 3).is_err());
     }
 }

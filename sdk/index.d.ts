@@ -15,6 +15,37 @@ export declare function unpackDf64Array(srcDf64: Float32Array): Float64Array;
 export declare function buildDf64FftTwiddles(n: number): Float32Array;
 export declare function buildSobol32DirectionTable(dims?: number): Uint32Array;
 
+export interface BvhBufferSizes {
+  nodeCount: number;
+  nodeBytes: number;
+  triBytes: number;
+  refitFlagBytes: number;
+}
+
+export declare function bvhBufferSizes(nTris: number): BvhBufferSizes;
+
+export interface MeshBounds {
+  bboxMin: [number, number, number];
+  bboxMax: [number, number, number];
+  numTris: number;
+}
+
+export declare function computeMeshBounds(
+  vertices: Float32Array | ArrayLike<number>,
+  indices?: Uint32Array | Uint16Array | ArrayLike<number> | null,
+  vertexStride?: number,
+): MeshBounds;
+
+export interface TriangleBvhBuffers {
+  nTris: number;
+  nodeCount: number;
+  nodes: GPUBuffer;
+  tris: GPUBuffer;
+  readyA: GPUBuffer;
+  readyB: GPUBuffer;
+  destroy(): void;
+}
+
 export interface EinsumPlan {
   expr: string;
   batchModes: string[];
@@ -810,5 +841,37 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
     encodeWgs84VincentyKm(encoder: GPUCommandEncoder, args: {
       nPts: number; ptsA: GPUBuffer; ptsB: GPUBuffer; outF32: GPUBuffer;
     }): Promise<GPUBuffer>;
+    allocTriangleBvh(nTris: number): TriangleBvhBuffers;
+    encodeTriMorton(encoder: GPUCommandEncoder, args: {
+      nTris: number; vertices: GPUBuffer; indices?: GPUBuffer | null; vertexStride?: number;
+      bboxMin?: [number, number, number]; bboxMax?: [number, number, number];
+      keysOut: GPUBuffer; valsOut: GPUBuffer;
+    }): Promise<DestroyableHandle>;
+    encodeTriReorderInitLeaves(encoder: GPUCommandEncoder, args: {
+      nTris: number; vertices: GPUBuffer; indices?: GPUBuffer | null; vertexStride?: number;
+      sortedIdx: GPUBuffer; nodes: GPUBuffer; tris: GPUBuffer;
+    }): Promise<DestroyableHandle>;
+    encodeTriRefitLeaves(encoder: GPUCommandEncoder, args: {
+      nTris: number; vertices: GPUBuffer; indices?: GPUBuffer | null; vertexStride?: number;
+      nodes: GPUBuffer; tris: GPUBuffer;
+    }): Promise<DestroyableHandle>;
+    buildTriangleBvh(encoder: GPUCommandEncoder, args: {
+      nTris: number; vertices: GPUBuffer; indices?: GPUBuffer | null; vertexStride?: number;
+      bboxMin?: [number, number, number]; bboxMax?: [number, number, number];
+      nodes: GPUBuffer; tris: GPUBuffer; keysOut?: GPUBuffer; valsOut?: GPUBuffer;
+      readyA?: GPUBuffer; readyB?: GPUBuffer; waves?: number;
+    }): Promise<DestroyableHandle>;
+    refitTriangleBvh(encoder: GPUCommandEncoder, args: {
+      nTris: number; vertices: GPUBuffer; indices?: GPUBuffer | null; vertexStride?: number;
+      nodes: GPUBuffer; tris: GPUBuffer; readyA?: GPUBuffer; readyB?: GPUBuffer; waves?: number;
+    }): Promise<DestroyableHandle>;
+    encodeTraceClosest(encoder: GPUCommandEncoder, args: {
+      nTris: number; nRays: number; nodes: GPUBuffer; tris: GPUBuffer;
+      rays: GPUBuffer; hits: GPUBuffer; cullBackface?: boolean;
+    }): Promise<DestroyableHandle>;
+    encodeTraceOccluded(encoder: GPUCommandEncoder, args: {
+      nTris: number; nRays: number; nodes: GPUBuffer; tris: GPUBuffer;
+      rays: GPUBuffer; occluded: GPUBuffer; cullBackface?: boolean;
+    }): Promise<DestroyableHandle>;
   };
 };
