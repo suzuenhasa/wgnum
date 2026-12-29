@@ -3,21 +3,23 @@
 > [!WARNING]
 > **Still very early (`v0.2.x` — active development):** APIs and shader internals may change, and WebGPU shader compiler behavior varies across GPU vendors and drivers. If you hit a bug, numerical discrepancy, or driver quirk on your hardware, please [report it in Issues](https://github.com/suzuenhasa/wgnum/issues) (attaching the JSON export from `/verify.html`, `/fuzz.html`, or `/bench.html` helps hugely!) or open a PR!
 
-A zero-dependency WebGPU numerical computing library written in pure WGSL (`82` shaders), with a browser/Bun JavaScript & TypeScript SDK (`sdk/`) and a native Rust `wgpu` crate (`rust/`) sharing the same shader source.
+A zero-dependency WebGPU numerical computing library written in pure WGSL (`87` shaders), with a browser/Bun JavaScript & TypeScript SDK (`sdk/`) and a native Rust `wgpu` crate (`rust/`) sharing the same shader source.
+
+**Try it live in your browser (GitHub Pages):** [M0–M11 Benchmark](https://suzuenhasa.github.io/wgnum/bench.html) ([Mobile-Safe](https://suzuenhasa.github.io/wgnum/bench.html?mode=mobile)) · [15-Test Verifier](https://suzuenhasa.github.io/wgnum/verify.html) · [Live GPU Property Fuzzer](https://suzuenhasa.github.io/wgnum/fuzz.html) · [12 Standalone 3D/Physics & Raytracing Demos](https://suzuenhasa.github.io/wgnum/examples/)
 
 Built by `@suzuenhasa`.
 
 ## What it does
 
-`wgnum` provides reusable GPU compute kernels for numerical linear algebra, dense and sparse solvers, FFTs, random number generation, tensor operations, neural network primitives, graph algorithms, spatial indexing, and emulated double-precision (`df64`) arithmetic. It is designed for browser applications and native `wgpu` programs that need local GPU computation across vendors without requiring CUDA or a remote compute server.
+`wgnum` provides reusable GPU compute kernels for numerical linear algebra, dense and sparse solvers, FFTs, random number generation, tensor operations, neural network primitives, graph algorithms, spatial indexing & pure-WGSL triangle BVH raytracing, zero-SFU exact trigonometry, and emulated double-precision (`df64`) arithmetic. It is designed for browser applications and native `wgpu` programs that need local GPU computation across vendors without requiring CUDA or a remote compute server.
 
 The library implements partial equivalents of NVIDIA's CUDA math ecosystem. Kernels are verified against FP64 CPU references or CUDA baselines on **NVIDIA RTX 2070 (Dawn/DX12)**, **Apple M5 Pro (Metal)**, **ARM Valhall (Vulkan, Android)**, and **Chromium SwiftShader**, and statically validated with Rust `naga`. Performance numbers are hardware- and driver-dependent; independent AMD and Intel GPU verification reports are very welcome!
 
 ## Modules
 
-| Module | CUDA counterpart | Included routines & shaders (`82` `.wgsl` total) |
+| Module | CUDA counterpart | Included routines & shaders (`87` `.wgsl` total) |
 |---|---|---|
-| `core` / `wgThrust` | Thrust / CUB | Emulated `df64` arithmetic + automatic FMA/Dekker canary, arbitrary-`n` exclusive & inclusive prefix scan, `u32`/`f32`/`i32` key-value radix sort, `df64` parallel reductions (`sum`/`min`/`max`/`prod`/`sumSq`), stream compaction (`copy_if`), `unique`, `reduce_by_key`, `gather`/`scatter`, stream copy (`6` shaders) |
+| `core` / `wgThrust` | Thrust / CUB | Emulated `df64` arithmetic + automatic FMA/Dekker canary, **zero-SFU full-24-bit `f32` (`trig_exact.wgsl`) & 48-bit `df64` (`df64_trig.wgsl`) trigonometry** (`sincos`, `tan`, `atan`, `atan2`, `asin`, `acos` with Cody–Waite range reduction), arbitrary-`n` exclusive & inclusive prefix scan, `u32`/`f32`/`i32` key-value radix sort, `df64` parallel reductions (`sum`/`min`/`max`/`prod`/`sumSq`), stream compaction (`copy_if`), `unique`, `reduce_by_key`, `gather`/`scatter`, stream copy (`9` shaders) |
 | `wgBLAS` | cuBLAS | Full Level-1 (`AXPY`, auto-Dekker `df64` `DOT`/`NRM2`/`ASUM`, `SCAL`, `SWAP`, `ROT`, `IAMAX`, `IAMIN`), Level-2 (`GEMV` `N`/`T`, `GER`, `SYMV`, `TRMV`, `TRSV`), Level-3 (`SGEMM NN`/`NT` with unaligned fallback, `df64` GEMM, `SSYRK`, `SYMM`, `TRMM`, general 8-mode `STRSM`, complex `CGEMM`), and Group-32 W4A32 quantized linear/embed + fused Gate+Up+SwiGLU & RMSNorm+Gate+Up+SwiGLU with portable & Warp-32 subgroup fast paths (`11` shaders) |
 | `wgSOLVER` | cuSOLVER | Batched `16×16` `potrf` / `syevj` / scale-invariant null-space-complete `gesvdj` (+ 16 KiB auto-fallback), single-WG `32×32` `syevj` / `gesvdj`, symmetric indefinite Bunch–Kaufman `LDLᵀ` (`1×1` + `2×2` pivots), batched `3×3` polar decomposition, turnkey blocked `potrf`/`getrf`/`geqrf`, turnkey `solveCholesky` & `solveLu` with `df64` iterative refinement, thin rectangular SVD (`M ≥ N`, `N ≤ 32`), turnkey randomized top-$K$ symmetric eigensolver & low-rank SVD (`15` shaders) |
 | `wgSPARSE` | cuSPARSE | `CSR` (scalar/vec8), `SELL-32`, and `BSR 3×3` SpMV; `CSR × Dense` `SpMM`, `SDDMM`, 2-phase `CSR × CSR` `SpGEMM`, `COO → CSR`, batched tridiagonal `gtsv2` (with optional per-system zero-pivot `info` status), level-set `SpSV`, multi-RHS `SpSM`, scale-safe `IC(0)`, non-symmetric level-set `ILU(0)`, graph coloring (`csrcolor`), turnkey Jacobi-`PCG`, `IC(0)-PCG`, and non-symmetric `BiCGSTAB` (all with fresh-SpMV true residual verification) (`12` shaders) |
@@ -26,17 +28,17 @@ The library implements partial equivalents of NVIDIA's CUDA math ecosystem. Kern
 | `wgTENSOR` | cuTENSOR | General N-D permute, tiled 2D transpose, broadcast elementwise ops, `df64` mode reduction (contig & strided), strided batched SGEMM (`NN`/`NT`/`TN`/`TT`), validated TTGT `einsum` planner AND 1-call `encodeEinsum` executor (with zero-copy `transA`/`transB` fast path) (`5` shaders) |
 | `wgDNN` | cuDNN | Turnkey `encodeConv2d` (`im2col`, `col2im`, bias+act), depthwise `3×3` conv, online safe Softmax / LogSoftmax (+ backward), two-pass centered LayerNorm & RMSNorm (fwd + backward), BatchNorm2D (infer + backward), `MaxPool2D` (+ argmax) / `AvgPool2D` (fwd + race-free gather backward), activations fwd/bwd + dual-output `SwiGLU` fwd/bwd, stateless Philox inverted `Dropout`, NeoX RoPE + QK-RMSNorm + KV-cache scatter + race-free repetition penalty + GPU argmax, and **O(N)-VRAM FlashAttention-2–style forward, Warp-32 subgroup FlashDecoding, AND backward (`dQ`, `dK`, `dV`, zero atomics)** in WGSL (FP32, $D \in \{32, 64, 128\}$, MHA/GQA/MQA, full / upper-left / lower-right causal) (`9` shaders) |
 | `wgGRAPH` | cuGraph | Turnkey `runBfs`, `runSssp`, `runConnectedComponents`, GPU `encodeCsrTranspose`, zero-sync GPU dangling-sink `runPageRank` (CSR & `SELL-32`), triangle count & Jaccard similarity, Label Propagation (`LPA`), parallel `k`-Core peeling, and Katz centrality (`2` shaders, `15` entry points) |
-| `wgSPATIAL` | cuSpatial / LBVH | Turnkey 1-call `buildLbvh` (Morton 3D + Radix Sort + Karras LBVH + race-free double-buffered refit), exact `k=1..8` & `k=1..32` LBVH k-NN, turnkey CSR fixed-radius neighbor lists (`queryRadiusLists`), arbitrary-dimension exact k-NN (`D = 1..128`, `k = 1..32`), 2D single & multi-polygon-with-holes PIP, spherical great-circle distance & true ellipsoidal **WGS-84 Vincenty** geodesic distance (`3` shaders) |
+| `wgSPATIAL` | cuSpatial / LBVH / OptiX-lite | Turnkey 1-call `buildLbvh` (Morton 3D + Radix Sort + Karras LBVH + race-free double-buffered refit), **pure-WGSL Triangle BVH Raytracing** (`buildTriangleBvh`, zero-alloc animated `refitTriangleBvh`, bank-conflict-free SMEM-stack `encodeTraceClosest` & early-out `encodeTraceOccluded`, reusable `bvh_ray_lib.wgsl`), exact `k=1..8` & `k=1..32` LBVH k-NN, turnkey CSR fixed-radius neighbor lists (`queryRadiusLists`), arbitrary-dimension exact k-NN (`D = 1..128`, `k = 1..32`), 2D single & multi-polygon-with-holes PIP, spherical great-circle distance & true ellipsoidal **WGS-84 Vincenty** geodesic distance (`5` shaders) |
 | `demos` | — | Interactive showcase shaders: batched SVD video denoiser, 2D FFT ocean & optical PSF lab, `gtsv2` hair simulation, sparse 2D fluid, `df64` orbital fit, corotational soft-body FEM (`11` shaders) |
 
-Host helpers included in both `sdk/` and `rust/`: `f64ToDf64` / `packDf64Array` / `unpackDf64Array`, `buildDf64FftTwiddles`, `csrToSell32`, `analyzeLevelSets`, `buildSobol32DirectionTable`, and `parseEinsumPlan`.
+Host helpers included in both `sdk/` and `rust/`: `f64ToDf64` / `packDf64Array` / `unpackDf64Array`, `buildDf64FftTwiddles`, `csrToSell32`, `analyzeLevelSets`, `buildSobol32DirectionTable`, `parseEinsumPlan`, `bvhBufferSizes`, and `computeMeshBounds`.
 
 ## Design notes
 
 - **No cross-workgroup spin-waits:** WebGPU does not guarantee forward progress across workgroups. Scan, radix sort, triangular solves (`SpSV`, `IC(0)`), graph coloring, and LBVH AABB refit use multi-pass, topological level-set, or double-buffered wavefront schedules so they do not deadlock across vendors.
-- **Emulated extended precision (`df64`):** WebGPU lacks native `f64` compute. `df64` pairs two `f32` values (`~48`-bit mantissa, `~14` decimal digits) using an integer-domain XOR anti-reassociation barrier (`bitcast<f32>(bitcast<u32>(x) ^ zmask)`) and hoisted `use_fma` loops — hardened against both Apple Metal `-ffast-math` TwoSum folding and ARM Mali Vulkan FMA codegen quirks. On first `df64` use, the SDK runs a small FMA canary (`detectDf64Capabilities()`) and automatically falls back to Veltkamp–Dekker splitting on backends that do not fuse `fma` (such as SwiftShader).
-- **Property-based testing & automatic shrinking:** `@suzuenhasa/wgnum/propcheck` (`sdk/propcheck.js`) provides seeded randomized generators with automatic delta-shrinking for both Bun host tests (`sdk/propcheck.test.js`) and live 10-pillar WebGPU kernel fuzzing (`web/fuzz.html`).
-- **Single WGSL source of truth:** All `82` `.wgsl` files in `shaders/` are packaged into both `@suzuenhasa/wgnum` (`sdk/`) and the standalone `wgnum` Rust crate (`rust/`), with automated tests asserting byte-for-byte parity (`naga` validates all 82 shaders; `core::strip_enable_subgroups` bridges upstream `gfx-rs/wgpu#5555` for the 2 optional `enable subgroups;` modules).
+- **Emulated extended precision (`df64`) & zero-SFU exact trig:** WebGPU lacks native `f64` compute and only guarantees `2^-11` (~100″) precision for built-in trig SFUs (undefined outside `[-π, π]`). `df64` pairs two `f32` values (`~48`-bit mantissa, `~14` decimal digits) using an integer-domain XOR anti-reassociation barrier (`bitcast<f32>(bitcast<u32>(x) ^ zmask)`) and hoisted `use_fma` loops — hardened against both Apple Metal `-ffast-math` TwoSum folding and ARM Mali Vulkan FMA codegen quirks, with an automatic FMA/Dekker canary (`detectDf64Capabilities()`). `core/trig_exact.wgsl` (full 24-bit `f32`, `~0.02″` across `[-50k, 50k]`) and `core/df64_trig.wgsl` (48-bit `df64`, `< 0.0001″`) eliminate mobile/SwiftShader SFU trig drift completely.
+- **Property-based testing & automatic shrinking:** `@suzuenhasa/wgnum/propcheck` (`sdk/propcheck.js`) provides seeded randomized generators with automatic delta-shrinking for both Bun host tests (`sdk/propcheck.test.js`) and live 12-property WebGPU kernel fuzzing (`web/fuzz.html`, including triangle BVH raytracing & zero-SFU trig).
+- **Single WGSL source of truth:** All `87` `.wgsl` files in `shaders/` are packaged into both `@suzuenhasa/wgnum` (`sdk/`) and the standalone `wgnum` Rust crate (`rust/`), with automated tests asserting byte-for-byte parity (`naga` validates all 87 shaders; `core::strip_enable_subgroups` bridges upstream `gfx-rs/wgpu#5555` for the 2 optional `enable subgroups;` modules).
 - **100% baseline `16 KiB` WebGPU portability:** Every SDK encoder runs within WebGPU's guaranteed `16,384`-byte workgroup storage and `8`-storage-buffer-per-stage limits. Where wider `64`-column panel shaders exist for desktop throughput (`gesvdj_batched_16`, `potrf_diag_64`, `strsm_rlt_diag`, `strsm_lln_unit_64`), the SDK automatically routes default-limit devices to dedicated `≤ 10 KiB` equivalents (`gesvdj_batched_16_16k`, `potrf_diag_32`, `strsm_rlt_diag_32`, `strsm_lln_unit_32`).
 
 ## Quickstart
@@ -46,9 +48,9 @@ Host helpers included in both `sdk/` and `rust/`: `f64ToDf64` / `packDf64Array` 
 bun run web/server.ts
 ```
 - `http://localhost:8787/verify.html` — **1-click cross-vendor verification page**: runs 15 independent FP64-checked tests across all 10 pillars + strict `16 KiB` baseline device portability and exports a shareable JSON hardware/accuracy report
-- `http://localhost:8787/fuzz.html` — **live WebGPU property-based fuzzer & automatic shrinker**: fuzzes all 10 pillars with randomized irregular shapes, strides, and extreme IEEE-754 magnitudes against 106-bit compensated FP64 oracles, shrinking any failure to a minimal seed-reproducible counterexample
+- `http://localhost:8787/fuzz.html` — **live WebGPU property-based fuzzer & automatic shrinker**: fuzzes all 12 properties (all 10 compute pillars + triangle BVH raytracing + zero-SFU `f32`/`df64` trig) with randomized irregular shapes, strides, and extreme IEEE-754 magnitudes against 106-bit compensated FP64 oracles, shrinking any failure to a minimal seed-reproducible counterexample
 - `http://localhost:8787/bench.html` — **complete M0–M11 hardware benchmark suite** (with auto-detected Mobile-Safe pacing mode) and shareable JSON export
-- `http://localhost:8787/examples/` — 11 standalone HTML examples (4 CPU-to-GPU tutorials and 7 interactive 3D/physics demos: spectral ocean, spectral prism/diamond ray tracer, 65K galaxy collision, volumetric clouds, 32K starling murmuration, 24K SPH liquid tank, and 131K Drucker–Prager wet sandcastle & crashing ocean surf)
+- `http://localhost:8787/examples/` — 12 standalone HTML examples (4 CPU-to-GPU tutorials and 8 interactive 3D/physics/raytracing demos: spectral ocean, spectral prism/diamond ray tracer, 65K galaxy collision, volumetric clouds, 32K starling murmuration, 24K SPH liquid tank, 131K Drucker–Prager wet sandcastle & crashing ocean surf, and real-time ray-traced sanctuary with RTGI, GGX PBR, animated BVH refit & SVGF denoising)
 - `http://localhost:8787/` — M0–M6 interactive demos and benchmark suite
 - `http://localhost:8787/m7_m10.html` — M7–M10 verification and benchmark suite
 
@@ -57,7 +59,7 @@ bun run web/server.ts
 # JS/TS SDK tests (manifest, host helpers, df64 FMA-canary fallback, TS/JS parity)
 cd sdk && bun test
 
-# Rust crate tests (parses and validates all 82 WGSL modules with naga)
+# Rust crate tests (parses and validates all 87 WGSL modules with naga)
 cd rust && cargo test
 ```
 
@@ -197,7 +199,7 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 - [`docs/THREEJS_INTEGRATION.md`](docs/THREEJS_INTEGRATION.md) — Sharing a `GPUDevice` and storage buffers/textures with `Three.js` `WebGPURenderer`.
 - [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) — SDK encoders, Rust helpers, and shader catalog.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — Planned precision & performance tiers (**72-bit `tf72` triple-float**, **FP16 `shader-f16` acceleration**, SAH/TLAS raytracing, and cross-vendor tuning).
-- [`examples/index.html`](examples/index.html) — 11 standalone runnable browser examples.
+- [`examples/index.html`](examples/index.html) — 12 standalone runnable browser examples.
 - [`THE_WEBGPU_JOURNEY.md`](THE_WEBGPU_JOURNEY.md) — Full M0–M10 benchmark notes and architecture log.
 
 ## Repository layout
@@ -205,11 +207,11 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 ```text
 ├── README.md
 ├── THE_WEBGPU_JOURNEY.md   # Full M0–M10 benchmark tables and notes
-├── docs/                   # Guides, API reference, and module parity specs
-├── shaders/                # 82 pure-WGSL shaders (core, blas, solver, sparse, fft, rand, tensor, dnn, graph, spatial, demos)
+├── docs/                   # Guides, API reference, roadmap, and module parity specs
+├── shaders/                # 87 pure-WGSL shaders (core, blas, solver, sparse, fft, rand, tensor, dnn, graph, spatial, demos)
 ├── sdk/                    # Zero-dependency JS/TS SDK, propcheck fuzzer, and Bun tests
 ├── rust/                   # Native Rust wgpu crate sharing ../shaders + naga validation tests
-├── examples/               # 11 standalone runnable HTML/JS examples
+├── examples/               # 12 standalone runnable HTML/JS examples
 ├── web/                    # Local Bun server, /bench.html, /verify.html, /fuzz.html, and demos
 └── benchmarks/             # CUDA oracles & archived RTX 2070, Apple M5 Pro, and ARM Valhall JSON reports
 ```

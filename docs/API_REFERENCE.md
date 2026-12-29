@@ -1,6 +1,6 @@
 # `wgnum` API & Shader Reference
 
-Complete lookup reference for the **Browser/Bun JS/TS SDK (`sdk/`)**, **Native Rust `wgpu` crate (`rust/`)**, and all **82 pure-WGSL shaders (`shaders/`)** spanning all 10 CUDA-equivalent pillars.
+Complete lookup reference for the **Browser/Bun JS/TS SDK (`sdk/`)**, **Native Rust `wgpu` crate (`rust/`)**, and all **87 pure-WGSL shaders (`shaders/`)** spanning all 10 CUDA-equivalent pillars, zero-SFU exact trigonometry, and pure-WGSL triangle BVH raytracing.
 
 ---
 
@@ -16,8 +16,11 @@ Complete lookup reference for the **Browser/Bun JS/TS SDK (`sdk/`)**, **Native R
 | `parseEinsumPlan(expr, sA, sB)` | `parse_einsum_plan(expr, &sA, &sB) -> Result<EinsumPlan, String>` | Compiles binary Einstein summation strings (e.g. `"bhqd,bhkd->bhqk"`) into validated TTGT plans with `canTransA`/`canTransB` detection (`wgTENSOR`); rejects undeclared output modes, diagonals, and unilateral reductions |
 | `csrToSell32(rows, rp, ci, v)` | `csr_to_sell32(rows, &rp, &ci, &v)` | Converts CSR → warp-coalesced `SELL-32` (`C = 32`) |
 | `analyzeLevelSets(rows, rp, ci)` | `analyze_level_sets(rows, &rp, &ci)` | Computes topological DAG waves for deadlock-free GPU `SpSV` and `IC(0)` |
+| `bvhBufferSizes(nTris)` | `bvh_buffer_sizes(n_tris) -> BvhBufferSizes` | Computes exact WebGPU storage byte sizes (`nodeCount`, `nodeBytes`, `triBytes`, `refitFlagBytes`) for a triangle BVH |
+| `computeMeshBounds(verts, idx?, stride?)` | `compute_mesh_bounds(verts, idx, stride)` | Computes tight `{ bboxMin, bboxMax, numTris }` directly on Three.js packed `stride=3` or `vec4` `stride=4` meshes |
+| — | `core::compose_df64`, `core::compose_trig_exact`, `core::compose_df64_trig`, `spatial::compose_bvh_rt` | Prepends shared library snippets (`df64`, `trig_exact`, `df64_trig`, `bvh_ray_lib`) onto custom or built-in shader bodies |
 | — | `core::strip_enable_subgroups(src) -> String` | Strips `enable subgroups;` for native `wgpu` / `naga` (upstream `gfx-rs/wgpu#5555`) |
-| `listAllShaders()` / `SHADER_MANIFEST` | `core`, `blas`, `solver`, `sparse`, `fft`, `rand`, `tensor`, `dnn`, `graph`, `spatial`, `demos` | Canonical registry of all 82 `.wgsl` shader files & entry points |
+| `listAllShaders()` / `SHADER_MANIFEST` | `core`, `blas`, `solver`, `sparse`, `fft`, `rand`, `tensor`, `dnn`, `graph`, `spatial`, `demos` | Canonical registry of all 87 `.wgsl` shader files & entry points |
 
 ---
 
@@ -36,14 +39,14 @@ Zero-dependency property-checking module ([`sdk/propcheck.js`](../sdk/propcheck.
 - **`createRng(seed)`**: Deterministic `mulberry32` 32-bit seeded PRNG (`u32`, `f64`, `int`, `bool`, `pick`).
 - **`gen`**: Composable generators with automatic shrinking — `constant`, `bool`, `int`, `oneOf`, `f32`, `extremeF32`, `array`, `f32Array`, `permutation`, `record`, `tuple`, `chain`.
 - **`checkProperty({ name, gen, prop, trials, seed, maxShrinks, onProgress })`** / **`assertProperty(opts)`**: Sync or async property runner that automatically delta-shrinks any failing input down to a minimal seed-reproducible counterexample.
-- **Browser Test & Benchmark Harnesses (`web/`):** `/verify.html` (15-test cross-vendor verification), `/fuzz.html` (10-pillar live GPU property fuzzer with 106-bit compensated Neumaier FP64 oracles & shrinker demo), `/bench.html` (unified M0–M11 hardware benchmark suite with auto-detected Mobile-Safe pacing mode).
+- **Browser Test & Benchmark Harnesses (`web/`):** `/verify.html` (15-test cross-vendor verification), `/fuzz.html` (12-property live GPU fuzzer covering all 10 pillars + triangle BVH raytracing + zero-SFU trig with 106-bit compensated Neumaier FP64 oracles & shrinker demo), `/bench.html` (unified M0–M11 hardware benchmark suite with auto-detected Mobile-Safe pacing mode).
 
 ### High-Level Compute Encoders & Turnkey Orchestrators (160+ methods across 10 namespaces)
 Every encoder writes its uniform buffer(s), encodes compute passes onto your `GPUCommandEncoder`, and returns a handle with `.destroy()` to release created uniform/scratch buffers after queue submission. High-level `solve*` / `run*` / `spgemmCsr` / `queryRadiusLists` methods orchestrate multi-pass GPU workflows end-to-end.
 
 | Namespace | Methods | Key Parameters & Notes |
 |---|---|---|
-| **`wg.core`** | `encodeStreamCopy`, `encodeScanLocal`, `encodeScanAddOffsets`, `encodeExclusiveScan`, `encodeInclusiveScan`, `encodeReducePass1`, `encodeRadixHist`, `encodeRadixScatter`, `encodeRadixSortKV`, `encodeRadixSortF32KV`, `encodeRadixSortI32KV`, `encodeCompactF32`, `encodeCompactIndices`, `encodeUniqueU32`, `encodeReduceByKey`, `encodeGatherF32`, `encodeScatterF32` | Full `wgThrust` parity: arbitrary-`n` exclusive & inclusive prefix scan, `df64` reductions (`sum`/`min`/`max`/`prod`/`sumSq`), `u32`/`f32`/`i32` KV radix sort, stream compaction, `unique`, `reduce_by_key`, `gather`, `scatter` |
+| **`wg.core`** | `encodeStreamCopy`, `encodeScanLocal`, `encodeScanAddOffsets`, `encodeExclusiveScan`, `encodeInclusiveScan`, `encodeReducePass1`, `encodeRadixHist`, `encodeRadixScatter`, `encodeRadixSortKV`, `encodeRadixSortF32KV`, `encodeRadixSortI32KV`, `encodeCompactF32`, `encodeCompactIndices`, `encodeUniqueU32`, `encodeReduceByKey`, `encodeGatherF32`, `encodeScatterF32`, `encodeSincosExact`, `encodeAtan2Exact`, `encodeAsinAcosExact`, `encodeDf64Sincos`, `encodeDf64Atan2`, `encodeDf64AsinAcos` | Full `wgThrust` parity + **zero-SFU 24-bit `f32` & 48-bit `df64` exact trigonometry** (`sincos`, `atan2`, `asin`/`acos`, 2D grid safe for `>16M` elements) |
 | **`wg.blas`** | `encodeSgemm`, `encodeSgemmNT`, `encodeDf64Gemm`, `encodeGemv` (`N`/`T`), `encodeGer`, `encodeSymv`, `encodeTrmv`, `encodeTrsv`, `encodeTrsm` (all 8 modes!), `encodeSymm`, `encodeTrmm`, `encodeCgemm`, `encodeAxpy`, `encodeScal`, `encodeSwap`, `encodeRot`, `encodeDotDf64Pass1`, `encodeNrm2Pass1`, `encodeAsumPass1`, `encodeIamaxPass1`, `encodeIaminPass1`, `encodeSyrkLower`, `encodeTrsmRltDiag`, `encodeQ4Linear`, `encodeQ4Embed`, `encodeQ4GateUpSwiGLU`, `encodeQ4RmsNormGateUpSwiGLU` | Complete Level-1, Level-2, Level-3, Complex FP32 (`CGEMM`), and Group-32 W4A32 quantized linear/embed/SwiGLU with auto Warp-32 / generic subgroup dispatch; 100% baseline `16 KiB` safe and auto-Dekker `df64` fallback |
 | **`wg.solver`** | `encodePolar3x3Batched`, `encodePotrfBatched16`, `encodeSyevjBatched16`, `encodeGesvdjBatched16`, `encodeSyevj32`, `encodeGesvdj32`, `encodeLdlt32`, `encodeLdltSolve32`, `encodeRefineResidualDf64`, `encodeBlockedPotrf`, `encodeBlockedGetrf`, `encodeBlockedGeqrf`, `solveCholesky`, `solveLu`, `encodeSvdRectThin`, `solveSyevTopK`, `solveSvdLowRank`, plus all low-level panel & subspace encoders | Full dense, batched, symmetric indefinite (`LDLᵀ` Bunch–Kaufman `1×1`/`2×2`), thin rectangular SVD, and turnkey factor-and-solve APIs with optional `df64` iterative refinement; automatic `16 KiB` device fallback |
 | **`wg.sparse`** | `encodeSpmvCsr`, `encodeSpmvSell`, `encodeSpmvBsr3x3`, `encodeSpmmCsr`, `encodeSddmmCsr`, `spgemmCsr`, `encodeCooToCsrPtr`, `encodeGtsvBatched64` (optional `info`), `encodeCsrColorStep`, `encodeSpsvLevelStep`, `encodeSpsmLevelStep`, `encodeIc0LevelStep`, `encodeIlu0LevelStep`, `encodeTransposeLToU`, `solvePcgJacobi`, `solvePcgIc0`, `solveBiCGSTAB` | Complete sparse BLAS (`SpMV`/`SpMM`/`SDDMM`/`SpGEMM`/`SpSV`/`SpSM`), `IC(0)` & non-symmetric `ILU(0)`, zero-pivot-checked `gtsv2`, and turnkey SPD (`Jacobi-PCG`, `IC(0)-PCG`) + non-symmetric (`BiCGSTAB`) iterative solvers with fresh-SpMV true residual verification |
@@ -52,18 +55,21 @@ Every encoder writes its uniform buffer(s), encodes compute passes onto your `GP
 | **`wg.tensor`** | `encodePermute`, `encodePermute2D`, `encodeElementwise`, `encodeReduceContig`, `encodeReduceStrided`, `encodeBatchedSgemm`, `encodeEinsum` | General N-D tensor ops (all 5 kernels support `>65,535` workgroups via 2D grids; native `beta` accumulation in `encodePermute`) + 1-call turnkey TTGT `encodeEinsum` supporting arbitrary binary Einstein summations (storage-only `C` even with permuted output & nonzero `beta`) |
 | **`wg.dnn`** | `encodeConv2d`, `encodeIm2Col`, `encodeCol2Im`, `encodeConvBiasAct`, `encodeDepthwiseConv2d3x3`, `encodeSoftmax`, `encodeSoftmaxBackward`, `encodeLayerNorm`, `encodeLayerNormBackward`, `encodeRmsNorm`, `encodeRmsNormBackward`, `encodeBatchNorm2d`, `encodeBatchNorm2dBackward`, `encodePool2d`, `encodePool2dBackward`, `encodeActivation`, `encodeSwiGLU`, `encodeSwiGLUBackward`, `encodeDropout`, `encodeFlashAttention`, `encodeFlashAttentionBackward`, `encodeRopeKv`, `encodeQkNormRopeKv`, `encodeHeadMerge`, `encodeApplyRepPenalty`, `encodeLogitArgmax` | Complete forward, LLM decode, AND training backward suite: turnkey `encodeConv2d`, LayerNorm/RMSNorm/BatchNorm2D/Pool2D/SwiGLU backward, stateless Philox `Dropout`, NeoX RoPE + KV-cache scatter + race-free distinct repetition penalty + GPU argmax, and O(N)-VRAM race-free FlashAttention-2 forward, Warp-32 subgroup FlashDecoding, & backward (`dQ, dK, dV`, `D ∈ {32, 64, 128}`, GQA/MQA, causal `0/1/2`) |
 | **`wg.graph`** | `runBfs`, `runSssp`, `runPageRank`, `runConnectedComponents`, `encodeCsrTranspose`, `encodeLpaStep`, `encodeKcoreStep`, `encodeKatzStep`, plus all low-level step encoders | Turnkey graph orchestrators (including zero-sync GPU dangling-sink PageRank), GPU CSR transpose, community detection (`LPA`), parallel `k`-Core, Katz centrality, exact triangles & Jaccard |
-| **`wg.spatial`** | `buildLbvh`, `queryRadiusLists`, `encodeLbvhKnn8`, `encodeLbvhKnn32`, `encodeKnnNd`, `encodePointInPolygon`, `encodePointInMultiPolygon`, `encodeHaversineKm`, `encodeWgs84VincentyKm`, plus low-level LBVH encoders | 1-call Karras LBVH builder, exact `k=1..32` 3D k-NN, CSR fixed-radius neighbor lists, exact `D=1..128` high-D k-NN, multi-polygon-with-holes PIP, spherical Haversine & true ellipsoidal WGS-84 Vincenty geodesic distance |
+| **`wg.spatial`** | `buildLbvh`, `allocTriangleBvh`, `buildTriangleBvh`, `refitTriangleBvh`, `encodeTraceClosest`, `encodeTraceOccluded`, `queryRadiusLists`, `encodeLbvhKnn8`, `encodeLbvhKnn32`, `encodeKnnNd`, `encodePointInPolygon`, `encodePointInMultiPolygon`, `encodeHaversineKm`, `encodeWgs84VincentyKm`, plus low-level LBVH & triangle BVH encoders | 1-call Karras LBVH builder, **pure-WGSL Triangle BVH Raytracing** (Three.js stride-3/4 vertices, zero-alloc animated refit, SMEM-stack closest-hit & early-out shadow rays), exact `k=1..32` 3D k-NN, CSR fixed-radius neighbor lists, exact `D=1..128` high-D k-NN, multi-polygon-with-holes PIP, spherical Haversine & true ellipsoidal WGS-84 Vincenty geodesic distance |
 
 ---
 
-## 3. Complete 82-Shader Catalog (`shaders/`)
+## 3. Complete 87-Shader Catalog (`shaders/`)
 
 Every shader below is validated on both Dawn/Tint and Rust `naga`, with zero cross-workgroup spin-waits.
 
-### Core & `wgThrust` Parallel Primitives (`shaders/core/` — 6 files)
+### Core & `wgThrust` Parallel Primitives (`shaders/core/` — 9 files)
 | Shader | Entry Points | Notes |
 |---|---|---|
 | `core/df64.wgsl` | *(library)* | Prepended to `df64` shaders; runtime-uniform `df_init(0.0, 1.0)` anti-reassociation guards + Dekker & FMA `twoProd` |
+| `core/trig_exact.wgsl` | *(library)* | Standalone 24-bit zero-SFU `f32` trig (`sincos_exact`, `sin_exact`, `cos_exact`, `tan_exact`, `atan_exact`, `atan2_exact`, `asin_exact`, `acos_exact`) with 4-part Cody–Waite reduction (`<= ~2.9 ULP`, `~0.02″` across `[-50k, 50k]`) |
+| `core/df64_trig.wgsl` | *(library)* | 48-bit zero-SFU `df64` trig composing with `core/df64.wgsl` (`df_sincos`, `df_sin`, `df_cos`, `df_tan`, `df_atan`, `df_atan2` across 60 decades `1e-30..1e30`, `df_asin`, `df_acos` to `<= 3.85e-13` / `< 0.0001″`) |
+| `core/trig_exact_batch.wgsl` | `trig_f32_sincos`, `trig_f32_atan2`, `trig_f32_asin_acos`, `trig_df64_sincos`, `trig_df64_atan2`, `trig_df64_asin_acos` | 2D-grid-safe batch compute wrappers over `trig_exact.wgsl` and `df64_trig.wgsl` (`<= 3` storage buffers/stage) |
 | `core/df64_canary.wgsl` | `main` | Empirically probes `fma()` single-rounding + Hilbert $H_6$/$H_8$/$H_{10}$ Cholesky |
 | `core/stream_copy.wgsl` | `main` | Coalesced `vec4<f32>` copy kernel |
 | `core/exclusive_scan_u32.wgsl` | `scan_local`, `add_offsets` | Deadlock-free multi-pass Reduce-Then-Scan over `vec4<u32>` |
@@ -160,7 +166,7 @@ Both tensor reductions accept `op` values 0 (sum), 1 (mean), 2 (max), 3 (min), 4
 | `dnn/dnn_training.wgsl` | `layernorm_backward_dx`, `layernorm_backward_dgb`, `swiglu_backward`, `pool2d_backward`, `batchnorm2d_backward_dgb`, `batchnorm2d_backward_dx`, `dropout_fwd_bwd`, `fa2_bwd_dq`, `fa2_bwd_dkv` | Complete backward & training suite + race-free O(N)-VRAM FlashAttention-2 backward (`D ∈ {32, 64, 128}`, GQA, causal `0/1/2`, `9.3 KB` SMEM) |
 | `dnn/rope_kv.wgsl` | `rope_kv_scatter`, `head_merge`, `apply_rep_penalty`, `apply_rep_penalty_distinct`, `logit_argmax_reduce`, `qk_norm_rope_kv` | NeoX split-half 1D RoPE, fused QK-RMSNorm+RoPE+KV scatter, head merge, atomic-bitset distinct repetition penalty, and 256-bucket GPU argmax |
 
-### `wgGRAPH` & `wgSPATIAL` (`shaders/graph/`, `shaders/spatial/` — 5 files)
+### `wgGRAPH` & `wgSPATIAL` (`shaders/graph/`, `shaders/spatial/` — 7 files)
 | Shader | Entry Points | Notes |
 |---|---|---|
 | `graph/graph_traverse.wgsl` | `bfs_level_step`, `sssp_relax_step`, `pagerank_pull_step`, `pagerank_sell32_step`, `cc_hook`, `cc_compress`, `triangle_jaccard_csr` | Weak-CAS retry BFS, IEEE-754 `atomicMin` SSSP, CSR & `SELL-32` PageRank, Shiloach–Vishkin CC, exact sorted-CSR triangles & Jaccard |
@@ -168,6 +174,8 @@ Both tensor reductions accept `op` values 0 (sum), 1 (mean), 2 (max), 3 (min), 4
 | `spatial/lbvh_knn.wgsl` | `morton_encode_3d`, `reorder_init_leaves`, `lbvh_build_karras`, `lbvh_refit_wave`, `lbvh_knn8_query`, `lbvh_radius_count` | Karras (2012) LBVH + race-free double-buffered refit + exact `k=1..8` k-NN & radius count |
 | `spatial/geo_ops.wgsl` | `point_in_polygon`, `haversine_km` | 2D ray-casting PIP & spherical Vincenty `atan2` great-circle distance |
 | `spatial/spatial_extended.wgsl` | `lbvh_radius_fill`, `lbvh_knn32_query`, `knn_nd_exact`, `point_in_multipolygon`, `wgs84_vincenty_km` | Fixed-radius CSR neighbor lists, exact `k=1..32` LBVH k-NN, exact `D=1..128` high-D k-NN, multi-polygon-with-holes PIP, and ellipsoidal WGS-84 Vincenty + antipodal longitude bisection geodesic distance |
+| `spatial/bvh_ray_lib.wgsl` | *(library)* | Reusable inline raytracing library (`BvhNode`, typed-`u32` `PackedTri`, `Ray`, `RayHit`, NaN-free `rt_safe_inv_dir`, FMA `rt_aabb_hit_fast`, Möller–Trumbore `rt_tri_hit`, `rt_tri_normal`, barycentric interp) |
+| `spatial/bvh_raytrace.wgsl` | `tri_morton_encode`, `tri_reorder_init_leaves`, `tri_refit_leaves`, `bvh_trace_closest`, `bvh_trace_occluded` | Triangle BVH builder + animated leaf refit + bank-conflict-free 8 KiB SMEM-stack closest-hit & any-hit early-out shadow traversal (`<= 5` storage buffers/stage, 2D grid safe) |
 
 ### Interactive Demo Showcases (`shaders/demos/` — 11 files)
 - `demos/svd_video_denoiser.wgsl` + `demos/svd_video_render.wgsl` — Live 60 FPS `10k × 16×16` SVD video denoiser
