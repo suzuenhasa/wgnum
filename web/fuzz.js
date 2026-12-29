@@ -1079,6 +1079,115 @@ function buildProperties(device, wg, { injectFault = false } = {}) {
         return { pass: true, metric: `${nTris}T${doRefit ? "+refit" : ""} hits=${hitCount}/${nRays} dt=${maxTErr.toExponential(1)}` };
       },
     },
+
+    // 12. wgCore Exact Zero-SFU Trigonometry (24-bit f32 & 48-bit df64 across huge angles, 60 decades, near +-1)
+    {
+      id: "core_trig_exact",
+      pillar: "Core",
+      name: "Zero-SFU Exact Trig: 24-bit f32 & 48-bit df64 (sincos, atan2, asin, acos)",
+      gen: gen.record({
+        n: gen.int(32, 256),
+        angleMode: gen.oneOf(["unit", "large_50k", "near_poles"]),
+        seed: gen.int(1, 1000000),
+      }),
+      async prop({ n, angleMode, seed }) {
+        const r = createRng(seed);
+        const fAng = new Float32Array(n);
+        const dAngF64 = new Float64Array(n);
+        const fY = new Float32Array(n), fX = new Float32Array(n);
+        const dYF64 = new Float64Array(n), dXF64 = new Float64Array(n);
+        const fUnit = new Float32Array(n), dUnitF64 = new Float64Array(n);
+
+        for (let i = 0; i < n; i++) {
+          let a = (r.f64() * 2 - 1) * Math.PI * 2;
+          if (angleMode === "large_50k") a = (r.f64() * 2 - 1) * 50000.0;
+          else if (angleMode === "near_poles") a = (r.int(-16, 16)) * (Math.PI / 2) + (r.f64() - 0.5) * 1e-4;
+          fAng[i] = Math.fround(a);
+          dAngF64[i] = angleMode === "large_50k" ? (r.f64() * 2 - 1) * 10000.0 : a;
+
+          const th = (r.f64() * 2 - 1) * Math.PI;
+          const magF32 = 10 ** (r.f64() * 12 - 6);
+          const magDf = 10 ** (r.f64() * 44 - 22);
+          fY[i] = Math.fround(magF32 * Math.sin(th));
+          fX[i] = Math.fround(magF32 * Math.cos(th));
+          dYF64[i] = magDf * Math.sin(th);
+          dXF64[i] = magDf * Math.cos(th);
+
+          const u = angleMode === "near_poles"
+            ? (r.bool() ? 1 : -1) * (1.0 - 10 ** (-(2 + r.f64() * 10)))
+            : (r.f64() * 2 - 1);
+          fUnit[i] = Math.fround(Math.max(-1, Math.min(1, u)));
+          dUnitF64[i] = Math.max(-1, Math.min(1, u));
+        }
+        // Inject exact boundary zeros & poles
+        fAng[0] = 0; dAngF64[0] = 0;
+        fY[0] = 0; fX[0] = 0; dYF64[0] = 0; dXF64[0] = 0;
+        fY[1] = 1; fX[1] = 0; dYF64[1] = 1; dXF64[1] = 0;
+        fY[2] = 0; fX[2] = -1; dYF64[2] = 0; dXF64[2] = -1;
+        fUnit[0] = 1; fUnit[1] = -1; fUnit[2] = 0;
+        dUnitF64[0] = 1; dUnitF64[1] = -1; dUnitF64[2] = 0;
+
+        const dAng = packDf64Array(dAngF64);
+        const dY = packDf64Array(dYF64), dX = packDf64Array(dXF64);
+        const dUnit = packDf64Array(dUnitF64);
+
+        const gFAng = mkBuf(device, fAng), gFY = mkBuf(device, fY), gFX = mkBuf(device, fX), gFUnit = mkBuf(device, fUnit);
+        const gDAng = mkBuf(device, dAng), gDY = mkBuf(device, dY), gDX = mkBuf(device, dX), gDUnit = mkBuf(device, dUnit);
+        const gOutFSc = mkEmpty(device, n * 8), gOutFAt = mkEmpty(device, n * 4), gOutFAs = mkEmpty(device, n * 8);
+        const gOutDSc = mkEmpty(device, n * 16), gOutDAt = mkEmpty(device, n * 8), gOutDAs = mkEmpty(device, n * 16);
+
+        const enc = device.createCommandEncoder();
+        const hs = [
+          await wg.core.encodeSincosExact(enc, { n, input: gFAng, output: gOutFSc }),
+          await wg.core.encodeAtan2Exact(enc, { n, y: gFY, x: gFX, output: gOutFAt }),
+          await wg.core.encodeAsinAcosExact(enc, { n, input: gFUnit, output: gOutFAs }),
+          await wg.core.encodeDf64Sincos(enc, { n, input: gDAng, output: gOutDSc }),
+          await wg.core.encodeDf64Atan2(enc, { n, y: gDY, x: gDX, output: gOutDAt }),
+          await wg.core.encodeDf64AsinAcos(enc, { n, input: gDUnit, output: gOutDAs }),
+        ];
+        device.queue.submit([enc.finish()]);
+
+        const [oFSc, oFAt, oFAs, oDSc, oDAt, oDAs] = await Promise.all([
+          readBuf(device, gOutFSc, Float32Array, n * 2),
+          readBuf(device, gOutFAt, Float32Array, n),
+          readBuf(device, gOutFAs, Float32Array, n * 2),
+          readBuf(device, gOutDSc, Float32Array, n * 4),
+          readBuf(device, gOutDAt, Float32Array, n * 2),
+          readBuf(device, gOutDAs, Float32Array, n * 4),
+        ]);
+        [...hs, gFAng, gFY, gFX, gFUnit, gDAng, gDY, gDX, gDUnit, gOutFSc, gOutFAt, gOutFAs, gOutDSc, gOutDAt, gOutDAs].forEach((b) => b.destroy());
+
+        let maxF32Err = 0, maxDf64Err = 0;
+        for (let i = 0; i < n; i++) {
+          const eFs = Math.abs(oFSc[2 * i] - Math.sin(fAng[i]));
+          const eFc = Math.abs(oFSc[2 * i + 1] - Math.cos(fAng[i]));
+          const eFat = Math.abs(oFAt[i] - Math.atan2(fY[i], fX[i]));
+          const eFas = Math.abs(oFAs[2 * i] - Math.asin(fUnit[i]));
+          const eFac = Math.abs(oFAs[2 * i + 1] - Math.acos(fUnit[i]));
+          const fErr = Math.max(eFs, eFc, eFat, eFas, eFac);
+          if (!Number.isFinite(fErr) || fErr > 1e-6) {
+            return { pass: false, reason: `f32 trig[${i}] (${angleMode}) err=${fErr.toExponential(2)} (sc=${eFs.toExponential(1)},${eFc.toExponential(1)} at=${eFat.toExponential(1)} as=${eFas.toExponential(1)},${eFac.toExponential(1)})` };
+          }
+          if (fErr > maxF32Err) maxF32Err = fErr;
+
+          const da = dAng[2 * i] + dAng[2 * i + 1];
+          const dy = dY[2 * i] + dY[2 * i + 1], dx = dX[2 * i] + dX[2 * i + 1];
+          const du = Math.max(-1, Math.min(1, dUnit[2 * i] + dUnit[2 * i + 1]));
+          const eDs = Math.abs((oDSc[4 * i] + oDSc[4 * i + 1]) - Math.sin(da));
+          const eDc = Math.abs((oDSc[4 * i + 2] + oDSc[4 * i + 3]) - Math.cos(da));
+          const eDat = Math.abs((oDAt[2 * i] + oDAt[2 * i + 1]) - Math.atan2(dy, dx));
+          const eDas = Math.abs((oDAs[4 * i] + oDAs[4 * i + 1]) - Math.asin(du));
+          const eDac = Math.abs((oDAs[4 * i + 2] + oDAs[4 * i + 3]) - Math.acos(du));
+          const dErr = Math.max(eDs, eDc, eDat, eDas, eDac);
+          const dTol = angleMode === "large_50k" ? 5e-12 : 5e-13;
+          if (!Number.isFinite(dErr) || dErr > dTol) {
+            return { pass: false, reason: `df64 trig[${i}] (${angleMode}) err=${dErr.toExponential(2)} (sc=${eDs.toExponential(1)},${eDc.toExponential(1)} at=${eDat.toExponential(1)} as=${eDas.toExponential(1)},${eDac.toExponential(1)})` };
+          }
+          if (dErr > maxDf64Err) maxDf64Err = dErr;
+        }
+        return { pass: true, metric: `${angleMode} f32=${maxF32Err.toExponential(1)} df64=${maxDf64Err.toExponential(1)}` };
+      },
+    },
   ];
 }
 

@@ -767,5 +767,23 @@ describe("@suzuenhasa/wgnum SDK integrity & math helpers", () => {
       nTris: 8, nRays: 10, nodes: bvh8.nodes, tris: bvh8.tris, rays: mk(320), hits: mk(16),
     })).rejects.toThrow(RangeError);
     bvh8.destroy();
+
+    // 10. Zero-SFU exact trigonometry (24-bit f32 & 48-bit df64): 2D grid dispatch + uniform guards!
+    const hugeTrigN = 65536 * 256;
+    w32.dispatchedGrids.length = 0;
+    (await wgW32.core.encodeSincosExact(enc32, { n: hugeTrigN, input: mk(hugeTrigN * 4), output: mk(hugeTrigN * 8) })).destroy();
+    expect(w32.dispatchedGrids.at(-1)).toEqual([32768, 2, 1]);
+    (await wgW32.core.encodeAtan2Exact(enc32, { n: 1024, y: mk(4096), x: mk(4096), output: mk(4096) })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/trig_exact_batch:trig_f32_atan2");
+    (await wgW32.core.encodeAsinAcosExact(enc32, { n: 1024, input: mk(4096), output: mk(8192) })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/trig_exact_batch:trig_f32_asin_acos");
+    (await wgW32.core.encodeDf64Sincos(enc32, { n: 256, input: mk(2048), output: mk(4096) })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/trig_exact_batch:trig_df64_sincos");
+    expect(new DataView(w32.writtenUniforms.at(-1).buffer).getFloat32(12, true)).toBe(1.0);
+    (await wgW32.core.encodeDf64Atan2(enc32, { n: 256, y: mk(2048), x: mk(2048), output: mk(2048) })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/trig_exact_batch:trig_df64_atan2");
+    (await wgW32.core.encodeDf64AsinAcos(enc32, { n: 256, input: mk(2048), output: mk(4096) })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/trig_exact_batch:trig_df64_asin_acos");
+    await expect(wgW32.core.encodeDf64Sincos(enc32, { n: 64, input: mk(512), output: mk(64) })).rejects.toThrow(RangeError);
   });
 });

@@ -196,6 +196,7 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 - [`docs/THINKING_IN_GPU.md`](docs/THINKING_IN_GPU.md) — Patterns for restructuring CPU scientific loops (AoS→SoA batching, selective `df64`, `SELL-32`, level-sets, low-rank subspace solvers, VRAM residency).
 - [`docs/THREEJS_INTEGRATION.md`](docs/THREEJS_INTEGRATION.md) — Sharing a `GPUDevice` and storage buffers/textures with `Three.js` `WebGPURenderer`.
 - [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) — SDK encoders, Rust helpers, and shader catalog.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Planned precision & performance tiers (**72-bit `tf72` triple-float**, **FP16 `shader-f16` acceleration**, SAH/TLAS raytracing, and cross-vendor tuning).
 - [`examples/index.html`](examples/index.html) — 11 standalone runnable browser examples.
 - [`THE_WEBGPU_JOURNEY.md`](THE_WEBGPU_JOURNEY.md) — Full M0–M10 benchmark notes and architecture log.
 

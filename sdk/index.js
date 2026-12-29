@@ -1090,6 +1090,147 @@ export function createWgNum(device, options = {}) {
       pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(Math.ceil(n / 256)); pass.end();
       return u;
     },
+
+    // ---------------- Portable Zero-SFU Exact Trigonometry (24-bit f32 & 48-bit df64) ----------------
+
+    _packTrig(n) {
+      const ab = new ArrayBuffer(16), dv = new DataView(ab);
+      dv.setUint32(0, n, true);
+      dv.setUint32(4, 0, true);
+      dv.setFloat32(8, 0.0, true);
+      dv.setFloat32(12, 1.0, true);
+      return makeUniform(new Uint8Array(ab));
+    },
+
+    /** Full 24-bit zero-SFU `(sin(x), cos(x))` with 4-part Cody-Waite range reduction (`output: vec2<f32>[n]`). */
+    async encodeSincosExact(encoder, { n, input, output }) {
+      if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeSincosExact: invalid n (${n})`);
+      if (n === 0) return { destroy() {} };
+      assertMinBufSize("encodeSincosExact", "input", input, n * 4);
+      assertMinBufSize("encodeSincosExact", "output", output, n * 8);
+      const pipe = await getPipeline("core", "trig_exact_batch", "trig_f32_sincos");
+      const u = this._packTrig(n);
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: input } },
+          { binding: 4, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    /** Full 24-bit zero-SFU `atan2(y, x)` (`output: f32[n]`, <= ~2.9 ULP across all quadrants). */
+    async encodeAtan2Exact(encoder, { n, y, x, output }) {
+      if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeAtan2Exact: invalid n (${n})`);
+      if (n === 0) return { destroy() {} };
+      assertMinBufSize("encodeAtan2Exact", "y", y, n * 4);
+      assertMinBufSize("encodeAtan2Exact", "x", x, n * 4);
+      assertMinBufSize("encodeAtan2Exact", "output", output, n * 4);
+      const pipe = await getPipeline("core", "trig_exact_batch", "trig_f32_atan2");
+      const u = this._packTrig(n);
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: y } },
+          { binding: 2, resource: { buffer: x } },
+          { binding: 3, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    /** Full 24-bit zero-SFU `(asin(x), acos(x))` (`output: vec2<f32>[n]`, cancellation-free near |x| -> 1). */
+    async encodeAsinAcosExact(encoder, { n, input, output }) {
+      if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeAsinAcosExact: invalid n (${n})`);
+      if (n === 0) return { destroy() {} };
+      assertMinBufSize("encodeAsinAcosExact", "input", input, n * 4);
+      assertMinBufSize("encodeAsinAcosExact", "output", output, n * 8);
+      const pipe = await getPipeline("core", "trig_exact_batch", "trig_f32_asin_acos");
+      const u = this._packTrig(n);
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: input } },
+          { binding: 4, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    /** 48-bit `df64` zero-SFU `(sin(x), cos(x))` (`input: df64[n]`, `output: vec4<f32>[n]` = `[sinHi,sinLo,cosHi,cosLo]`). */
+    async encodeDf64Sincos(encoder, { n, input, output }) {
+      if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeDf64Sincos: invalid n (${n})`);
+      if (n === 0) return { destroy() {} };
+      assertMinBufSize("encodeDf64Sincos", "input", input, n * 8);
+      assertMinBufSize("encodeDf64Sincos", "output", output, n * 16);
+      const pipe = await getPipeline("core", "trig_exact_batch", "trig_df64_sincos");
+      const u = this._packTrig(n);
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 5, resource: { buffer: input } },
+          { binding: 7, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    /** 48-bit `df64` zero-SFU `atan2(y, x)` (`y, x, output: df64[n]`, sub-milliarcsecond across 60 decades). */
+    async encodeDf64Atan2(encoder, { n, y, x, output }) {
+      if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeDf64Atan2: invalid n (${n})`);
+      if (n === 0) return { destroy() {} };
+      assertMinBufSize("encodeDf64Atan2", "y", y, n * 8);
+      assertMinBufSize("encodeDf64Atan2", "x", x, n * 8);
+      assertMinBufSize("encodeDf64Atan2", "output", output, n * 8);
+      const pipe = await getPipeline("core", "trig_exact_batch", "trig_df64_atan2");
+      const u = this._packTrig(n);
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 5, resource: { buffer: y } },
+          { binding: 6, resource: { buffer: x } },
+          { binding: 4, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    /** 48-bit `df64` zero-SFU `(asin(x), acos(x))` (`input: df64[n]`, `output: vec4<f32>[n]` = `[asinHi,asinLo,acosHi,acosLo]`). */
+    async encodeDf64AsinAcos(encoder, { n, input, output }) {
+      if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeDf64AsinAcos: invalid n (${n})`);
+      if (n === 0) return { destroy() {} };
+      assertMinBufSize("encodeDf64AsinAcos", "input", input, n * 8);
+      assertMinBufSize("encodeDf64AsinAcos", "output", output, n * 16);
+      const pipe = await getPipeline("core", "trig_exact_batch", "trig_df64_asin_acos");
+      const u = this._packTrig(n);
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 5, resource: { buffer: input } },
+          { binding: 7, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
   };
 
   function assertWorkgroupStorage(fnName, requiredBytes) {

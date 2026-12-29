@@ -1,6 +1,6 @@
 //! `wgnum` — Zero-Dependency, Cross-Vendor Pure-WGSL GPU Numerics Library
 //!
-//! Embeds the exact same 84 `.wgsl` compute & render kernels verified across
+//! Embeds the exact same 87 `.wgsl` compute & render kernels verified across
 //! Dawn/DX12, Vulkan, and Apple Silicon Metal across all 10 CUDA-equivalent pillars
 //! (`wgBLAS`, `df64`, `wgSOLVER`, `wgSPARSE`, `wgFFT`, `wgThrust`, `wgRAND`,
 //! `wgTENSOR`, `wgDNN`, `wgGRAPH`, `wgSPATIAL` incl. triangle BVH raytracing) plus pure-Rust host helpers for
@@ -8,9 +8,12 @@
 //! DAG Topological Level-Set analysis, 64D Joe–Kuo 6 `Sobol32` direction tables,
 //! and binary TTGT `einsum` planning.
 
-/// Core precision (`df64`) & deadlock-free parallel primitive WGSL sources.
+/// Core precision (`df64`, zero-SFU exact `f32`/`df64` trig) & deadlock-free parallel primitive WGSL sources.
 pub mod core {
     pub const DF64_LIB: &str = include_str!("../shaders/core/df64.wgsl");
+    pub const TRIG_EXACT_LIB: &str = include_str!("../shaders/core/trig_exact.wgsl");
+    pub const DF64_TRIG_LIB: &str = include_str!("../shaders/core/df64_trig.wgsl");
+    pub const TRIG_EXACT_BATCH_BODY: &str = include_str!("../shaders/core/trig_exact_batch.wgsl");
     pub const DF64_CANARY_BODY: &str = include_str!("../shaders/core/df64_canary.wgsl");
     pub const STREAM_COPY: &str = include_str!("../shaders/core/stream_copy.wgsl");
     pub const EXCLUSIVE_SCAN_U32: &str = include_str!("../shaders/core/exclusive_scan_u32.wgsl");
@@ -20,6 +23,16 @@ pub mod core {
     /// Compose `df64.wgsl` library with any downstream `df64` shader body.
     pub fn compose_df64(body: &str) -> String {
         format!("{DF64_LIB}\n{body}")
+    }
+
+    /// Compose standalone 24-bit zero-SFU `trig_exact.wgsl` library with any shader body.
+    pub fn compose_trig_exact(body: &str) -> String {
+        format!("{TRIG_EXACT_LIB}\n{body}")
+    }
+
+    /// Compose `df64.wgsl` + `trig_exact.wgsl` + `df64_trig.wgsl` with a downstream shader body.
+    pub fn compose_df64_trig(body: &str) -> String {
+        format!("{DF64_LIB}\n{TRIG_EXACT_LIB}\n{DF64_TRIG_LIB}\n{body}")
     }
 
     /// Prepare a WebGPU `enable subgroups;` WGSL shader for native `wgpu` / `naga`.
@@ -608,8 +621,10 @@ mod tests {
     }
 
     #[test]
-    fn all_84_wgsl_shader_files_parse_and_validate_with_naga() {
+    fn all_87_wgsl_shader_files_parse_and_validate_with_naga() {
         let df64_canary = core::compose_df64(core::DF64_CANARY_BODY);
+        let df64_trig_lib = core::compose_df64(core::DF64_TRIG_LIB);
+        let trig_exact_batch = core::compose_df64_trig(core::TRIG_EXACT_BATCH_BODY);
         let orbital_fit = core::compose_df64(demos::ORBITAL_FIT_BODY);
         let fft_1d_df64 = core::compose_df64(fft::FFT_1D_DF64_BODY);
         let tensor_reduce = core::compose_df64(tensor::TENSOR_REDUCE_BODY);
@@ -620,10 +635,13 @@ mod tests {
         let flash_attn_sg_naga = core::strip_enable_subgroups(dnn::FLASH_ATTENTION_SUBGROUPS);
 
         // Also verify standalone library modules parse & validate cleanly on their own!
+        validate_wgsl("core/trig_exact", core::TRIG_EXACT_LIB);
+        validate_wgsl("core/df64_trig", &df64_trig_lib);
         validate_wgsl("spatial/bvh_ray_lib", spatial::BVH_RAY_LIB);
 
         let all: &[(&str, &str)] = &[
             ("core/df64_canary", &df64_canary),
+            ("core/trig_exact_batch", &trig_exact_batch),
             ("core/stream_copy", core::STREAM_COPY),
             ("core/exclusive_scan_u32", core::EXCLUSIVE_SCAN_U32),
             ("core/radix_sort_u32", core::RADIX_SORT_U32),
@@ -706,7 +724,7 @@ mod tests {
             ("demos/fft_spectral_lab", demos::FFT_SPECTRAL_LAB),
             ("demos/fft_spectral_render", demos::FFT_SPECTRAL_RENDER),
         ];
-        assert_eq!(all.len(), 82); // 82 modules + 2 shared libraries (core/df64.wgsl, spatial/bvh_ray_lib.wgsl) = 84 .wgsl files
+        assert_eq!(all.len(), 83); // 83 modules + 4 shared libraries (df64, trig_exact, df64_trig, bvh_ray_lib) = 87 .wgsl files
 
         for (name, src) in all {
             validate_wgsl(name, src);

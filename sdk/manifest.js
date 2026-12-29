@@ -6,6 +6,9 @@
 export const SHADER_MANIFEST = {
   core: {
     df64:             { path: "core/df64.wgsl",             entryPoints: [], library: true },
+    trig_exact:       { path: "core/trig_exact.wgsl",       entryPoints: [], library: true },
+    df64_trig:        { path: "core/df64_trig.wgsl",        entryPoints: [], library: true, prepend: ["core/df64.wgsl"] },
+    trig_exact_batch: { path: "core/trig_exact_batch.wgsl", entryPoints: ["trig_f32_sincos", "trig_f32_atan2", "trig_f32_asin_acos", "trig_df64_sincos", "trig_df64_atan2", "trig_df64_asin_acos"], prepend: ["core/df64.wgsl", "core/trig_exact.wgsl", "core/df64_trig.wgsl"] },
     df64_canary:      { path: "core/df64_canary.wgsl",      entryPoints: ["main"], prepend: ["core/df64.wgsl"] },
     stream_copy:      { path: "core/stream_copy.wgsl",      entryPoints: ["main"] },
     exclusive_scan:   { path: "core/exclusive_scan_u32.wgsl", entryPoints: ["scan_local", "add_offsets"] },

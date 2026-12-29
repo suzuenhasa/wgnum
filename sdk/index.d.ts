@@ -218,6 +218,24 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
     encodeScatterF32(encoder: GPUCommandEncoder, args: {
       n: number; src: GPUBuffer; indices: GPUBuffer; dst: GPUBuffer;
     }): Promise<GPUBuffer>;
+    encodeSincosExact(encoder: GPUCommandEncoder, args: {
+      n: number; input: GPUBuffer; output: GPUBuffer;
+    }): Promise<DestroyableHandle>;
+    encodeAtan2Exact(encoder: GPUCommandEncoder, args: {
+      n: number; y: GPUBuffer; x: GPUBuffer; output: GPUBuffer;
+    }): Promise<DestroyableHandle>;
+    encodeAsinAcosExact(encoder: GPUCommandEncoder, args: {
+      n: number; input: GPUBuffer; output: GPUBuffer;
+    }): Promise<DestroyableHandle>;
+    encodeDf64Sincos(encoder: GPUCommandEncoder, args: {
+      n: number; input: GPUBuffer; output: GPUBuffer;
+    }): Promise<DestroyableHandle>;
+    encodeDf64Atan2(encoder: GPUCommandEncoder, args: {
+      n: number; y: GPUBuffer; x: GPUBuffer; output: GPUBuffer;
+    }): Promise<DestroyableHandle>;
+    encodeDf64AsinAcos(encoder: GPUCommandEncoder, args: {
+      n: number; input: GPUBuffer; output: GPUBuffer;
+    }): Promise<DestroyableHandle>;
   };
   blas: {
     encodeSgemm(encoder: GPUCommandEncoder, args: {
