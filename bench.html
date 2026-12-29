@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:," />
+  <title>wgnum — Complete Cross-Vendor WebGPU Benchmark Suite (M0–M11)</title>
+  <style>
+    :root {
+      --bg: #070b14; --panel: #0e1525; --panel2: #131d33; --border: #1f2d4a;
+      --text: #e6edf8; --muted: #93a6c7; --accent: #38bdf8; --accent2: #a78bfa;
+      --green: #34d399; --amber: #fbbf24; --red: #fb7185;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: radial-gradient(circle at 18% -10%, #152244 0%, var(--bg) 52%);
+      color: var(--text); font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      line-height: 1.45;
+    }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 14px 22px; background: rgba(10, 16, 32, 0.92); border-bottom: 1px solid var(--border);
+      position: sticky; top: 0; z-index: 20; backdrop-filter: blur(10px);
+    }
+    header .nav { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 3px; }
+    header a { color: var(--accent); text-decoration: none; font-size: 0.83rem; }
+    header a:hover { text-decoration: underline; }
+    header h1 { margin: 0; font-size: 1.22rem; letter-spacing: -0.015em; }
+    header h1 span {
+      background: linear-gradient(90deg, var(--accent), var(--accent2));
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; font-family: var(--mono); font-size: 0.74rem; }
+    .badge { padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel); color: var(--muted); }
+    .badge.ok { border-color: rgba(52,211,153,0.45); color: var(--green); background: rgba(52,211,153,0.08); }
+    .badge.warn { border-color: rgba(251,191,36,0.45); color: var(--amber); background: rgba(251,191,36,0.08); }
+    .badge.err { border-color: rgba(251,113,133,0.45); color: var(--red); background: rgba(251,113,133,0.08); }
+
+    .wrap { max-width: 1460px; margin: 0 auto; padding: 18px 20px 56px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .stat-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 13px 15px;
+    }
+    .stat-card .k { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .stat-card .v { font-size: 1.02rem; font-weight: 700; margin-top: 4px; word-break: break-word; }
+    .stat-card .s { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); margin-top: 3px; }
+
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 15px 18px; margin-bottom: 16px; }
+    .card h2 {
+      margin: 0 0 10px; font-size: 0.9rem; color: var(--accent);
+      text-transform: uppercase; letter-spacing: 0.05em;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }
+
+    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
+    input[type="text"] {
+      background: #080e1c; color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 11px; font-size: 0.85rem; min-width: 260px; flex: 1; max-width: 380px;
+    }
+    input[type="text"]:focus { outline: none; border-color: var(--accent); }
+    button {
+      background: #1a2744; color: #e2e8f0; border: 1px solid #2e416a; border-radius: 9px;
+      padding: 9px 15px; font-size: 0.84rem; font-weight: 650; cursor: pointer;
+      transition: filter 0.12s ease, border-color 0.12s ease;
+    }
+    button:hover:not(:disabled) { border-color: var(--accent); filter: brightness(1.08); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary { background: linear-gradient(135deg, #2563eb, #7c3aed); border-color: #60a5fa; color: #fff; }
+    button.emerald { background: linear-gradient(135deg, #059669, #0284c7); border-color: #34d399; color: #fff; }
+
+    .ms-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr)); gap: 7px;
+      margin-bottom: 12px;
+    }
+    .ms-item {
+      display: flex; align-items: center; gap: 7px; padding: 6px 9px; border-radius: 8px;
+      background: var(--panel2); border: 1px solid var(--border); font-size: 0.79rem; cursor: pointer;
+    }
+    .ms-item input { accent-color: var(--accent); cursor: pointer; }
+    .ms-item .tag { font-family: var(--mono); font-size: 0.72rem; color: var(--accent); font-weight: 700; min-width: 44px; }
+    .ms-item.running { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(56,189,248,0.35); }
+    .ms-item.done { border-color: rgba(52,211,153,0.45); }
+    .ms-item.fail { border-color: rgba(251,113,133,0.55); }
+
+    .progress-wrap { background: #080e1c; border: 1px solid var(--border); border-radius: 999px; height: 10px; overflow: hidden; margin-bottom: 8px; }
+    .progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, #38bdf8, #34d399); transition: width 0.2s ease; }
+    .status-line { font-family: var(--mono); font-size: 0.8rem; color: var(--accent); }
+
+    .table-wrap { overflow: auto; max-height: 72vh; border: 1px solid var(--border); border-radius: 8px; }
+    table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.8rem; }
+    th, td { padding: 7px 8px; border-bottom: 1px solid #1a2540; text-align: left; }
+    thead th {
+      color: var(--muted); background: var(--panel2); font-size: 0.73rem;
+      text-transform: uppercase; letter-spacing: 0.04em;
+      position: sticky; top: 0; z-index: 2;
+      border-bottom: 1px solid var(--border);
+    }
+    td.num, th.num { text-align: right; font-family: var(--mono); }
+    .mono { font-family: var(--mono); font-size: 0.75rem; }
+    .good { color: var(--green); font-weight: 700; }
+    .accent { color: var(--accent); font-weight: 600; }
+    .warn { color: var(--amber); font-weight: 600; }
+    .err { color: var(--red); font-weight: 700; }
+    .muted { color: var(--muted); }
+    .pill {
+      display: inline-block; padding: 2px 7px; border-radius: 6px; background: #172542;
+      color: var(--accent); font-family: var(--mono); font-size: 0.71rem; font-weight: 700;
+    }
+    pre {
+      background: #070c18; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px 12px; font-size: 0.74rem; max-height: 240px; overflow: auto; color: #cbd5e1;
+      font-family: var(--mono); margin: 0;
+    }
+    .split-logs { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 900px) { .split-logs { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="nav">
+        <a href="/wgnum/">&larr; Main Arena (M0–M6)</a>
+        <a href="/wgnum/m7_m10.html">M7–M10 Arena</a>
+        <a href="/wgnum/verify.html">15/15 Verifier</a>
+        <a href="/wgnum/fuzz.html">🧪 Property Fuzzer</a>
+        <a href="/wgnum/examples/">Examples</a>
+      </div>
+      <h1><span>wgnum</span> Complete Cross-Vendor Hardware Benchmark Suite (M0–M11)</h1>
+    </div>
+    <div class="badges">
+      <span id="gpu-badge" class="badge">Probing WebGPU...</span>
+      <span id="ora-badge" class="badge">Loading RTX 2070 CUDA Oracles...</span>
+    </div>
+  </header>
+
+  <div class="wrap">
+    <div class="cards">
+      <div class="stat-card">
+        <div class="k">GPU Adapter &amp; Subgroups</div>
+        <div class="v" id="card-gpu">—</div>
+        <div class="s" id="card-sg">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="k">df64 Hardware Canary</div>
+        <div class="v" id="card-df64">Pending M0...</div>
+        <div class="s" id="card-df64-sub">Auto-detects true FMA vs Dekker fallback</div>
+      </div>
+      <div class="stat-card">
+        <div class="k">Timing &amp; Limits</div>
+        <div class="v" id="card-timing">—</div>
+        <div class="s" id="card-limits">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="k">Suite Progress &amp; Verification</div>
+        <div class="v" id="card-result">Ready</div>
+        <div class="s" id="card-errors">0 uncaptured WebGPU errors</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>1-Click Full Hardware Benchmark &amp; Export (NVIDIA · AMD · Intel · Apple Silicon)</span>
+        <span class="mono muted" style="font-size:0.74rem;text-transform:none;">All benchmarks verify numerical accuracy on-device</span>
+      </h2>
+      <div class="toolbar">
+        <input id="hw-label" type="text" placeholder="Optional GPU / machine label (e.g. MacBook Pro M3 Max, Intel Arc A770)" />
+        <button id="btn-run-complete" class="primary" disabled>▶ Run Complete M0–M11 Suite</button>
+        <button id="btn-download" class="emerald" disabled>⬇ Download Complete JSON</button>
+        <button id="btn-copy" disabled>📋 Copy Complete JSON</button>
+        <button id="btn-select-all" type="button">All</button>
+        <button id="btn-select-none" type="button">None</button>
+        <label class="ms-item" style="margin:0;padding:7px 10px;" title="Caps warmups/reps & yields UI frames so Android/iOS GPUs stay responsive without changing problem sizes or verification">
+          <input id="chk-mobile-safe" type="checkbox" />
+          <span>📱 Mobile-Safe</span>
+        </label>
+      </div>
+
+      <div class="ms-grid" id="ms-grid">
+        <label class="ms-item" data-ms="m0"><input type="checkbox" value="m0" checked /><span class="tag">M0</span> Core, Stream &amp; df64 Canary</label>
+        <label class="ms-item" data-ms="m1"><input type="checkbox" value="m1" checked /><span class="tag">M1</span> wgBLAS &amp; DF64-GEMM</label>
+        <label class="ms-item" data-ms="m2"><input type="checkbox" value="m2" checked /><span class="tag">M2</span> wgSOLVER Dense &amp; Batched</label>
+        <label class="ms-item" data-ms="m3"><input type="checkbox" value="m3" checked /><span class="tag">M3</span> wgSPARSE Core &amp; PCG</label>
+        <label class="ms-item" data-ms="m4"><input type="checkbox" value="m4" checked /><span class="tag">M4</span> wgSPARSE IC(0), SpSV, Color</label>
+        <label class="ms-item" data-ms="m5"><input type="checkbox" value="m5" checked /><span class="tag">M5</span> QR, BiCGSTAB &amp; 4M Sort</label>
+        <label class="ms-item" data-ms="m6"><input type="checkbox" value="m6" checked /><span class="tag">M6</span> wgFFT &amp; SmartPCA / SVD</label>
+        <label class="ms-item" data-ms="m7"><input type="checkbox" value="m7" checked /><span class="tag">M7</span> wgRAND (Philox &amp; Sobol32)</label>
+        <label class="ms-item" data-ms="m8"><input type="checkbox" value="m8" checked /><span class="tag">M8</span> wgTENSOR (Full-Output)</label>
+        <label class="ms-item" data-ms="m9"><input type="checkbox" value="m9" checked /><span class="tag">M9</span> wgDNN &amp; FlashAttention-2</label>
+        <label class="ms-item" data-ms="m9_long"><input type="checkbox" value="m9_long" checked /><span class="tag">M9-L</span> FlashAttention-2 4K / 8K</label>
+        <label class="ms-item" data-ms="m10"><input type="checkbox" value="m10" checked /><span class="tag">M10</span> wgGRAPH &amp; wgSPATIAL</label>
+        <label class="ms-item" data-ms="m11"><input type="checkbox" value="m11" checked /><span class="tag">M11</span> LLM Q4 &amp; Subgroups Decode</label>
+      </div>
+
+      <div class="progress-wrap"><div id="progress-bar" class="progress-bar"></div></div>
+      <div id="status-line" class="status-line">Initializing WebGPU device and RTX 2070 CUDA reference oracles...</div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>Complete Benchmark Results (M0–M11)</span>
+        <span id="row-count" class="mono muted" style="font-size:0.75rem;">0 benchmarks</span>
+      </h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>MS</th>
+              <th>Kernel / Operation</th>
+              <th>Problem Size</th>
+              <th class="num">WebGPU Time</th>
+              <th class="num">WebGPU Metric</th>
+              <th class="num">RTX 2070 CUDA Ref</th>
+              <th class="num">vs RTX 2070</th>
+              <th>Verification</th>
+              <th>Pass</th>
+            </tr>
+          </thead>
+          <tbody id="bench-body"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Live Execution Log &amp; Shareable JSON Report</h2>
+      <div class="split-logs">
+        <pre id="log"></pre>
+        <pre id="json-out">Click "Run Complete M0–M11 Suite" to generate a single cross-vendor benchmark JSON file.</pre>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/wgnum/bench.js"></script>
+</body>
+</html>

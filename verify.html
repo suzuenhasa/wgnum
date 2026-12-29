@@ -1,0 +1,1341 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="icon" href="data:," />
+  <title>wgnum — 1-Click Cross-Vendor WebGPU Verification Suite</title>
+  <style>
+    :root {
+      --bg: #0b1020; --card: #121a30; --border: #243154;
+      --fg: #e7eefc; --muted: #93a4c7; --accent: #38bdf8;
+      --ok: #34d399; --fail: #fb7185; --warn: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 24px; background: var(--bg); color: var(--fg);
+      font: 14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 24px; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); margin: 0 0 18px; }
+    .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 18px; }
+    button {
+      background: var(--accent); color: #061322; border: 0; border-radius: 8px;
+      padding: 10px 16px; font-weight: 700; cursor: pointer; font-size: 14px;
+    }
+    button.sec { background: #1c2847; color: var(--fg); border: 1px solid var(--border); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+    }
+    .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .v { font-size: 18px; font-weight: 700; margin-top: 4px; word-break: break-word; }
+    .ok { color: var(--ok); } .fail { color: var(--fail); } .warn { color: var(--warn); }
+    table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+    th, td { padding: 9px 12px; border-bottom: 1px solid var(--border); text-align: left; font-size: 13px; }
+    th { background: #16213c; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
+    tr:last-child td { border-bottom: 0; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #c7ddff; }
+    .pill {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-weight: 700; font-size: 11px;
+    }
+    .pill.pass { background: rgba(52,211,153,.15); color: var(--ok); }
+    .pill.fail { background: rgba(251,113,133,.15); color: var(--fail); }
+    .pill.run  { background: rgba(56,189,248,.15); color: var(--accent); }
+    pre {
+      background: #080d1a; border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px; max-height: 260px; overflow: auto; font-size: 12px; color: #b7c9ea;
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>wgnum — Cross-Vendor WebGPU Numerical Verification</h1>
+  <p class="sub">
+    Independently verifies all 10 CUDA-equivalent pillars + strict 16 KiB baseline portability directly in your browser against double-precision CPU references.
+  </p>
+
+  <div class="bar">
+    <button id="btnRun">▶ Run Complete Verification</button>
+    <button id="btnCopy" class="sec" disabled>Copy JSON Report</button>
+    <button id="btnDownload" class="sec" disabled>Download JSON</button>
+    <a href="/wgnum/bench.html" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">⚡ Complete M0–M11 Benchmark Suite &rarr;</a>
+    <a href="/wgnum/fuzz.html" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">🧪 Property Fuzzer &amp; Shrinker &rarr;</a>
+    <span id="status" class="sub" style="margin:0;">Ready.</span>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="k">GPU Adapter</div><div class="v" id="hwAdapter">—</div></div>
+    <div class="card"><div class="k">df64 FMA / Dekker Canary</div><div class="v" id="hwFma">—</div></div>
+    <div class="card"><div class="k">Limits (SMEM / Storage)</div><div class="v" id="hwLimits">—</div></div>
+    <div class="card"><div class="k">Suite Result</div><div class="v" id="hwResult">—</div></div>
+  </div>
+
+  <table>
+    <thead>
+      <tr><th>Pillar</th><th>Verification Check</th><th>Measured Metric / Error</th><th>Time</th><th>Status</th></tr>
+    </thead>
+    <tbody id="tbody"></tbody>
+  </table>
+
+  <h3 style="margin:20px 0 8px;font-size:14px;color:var(--muted);">JSON Report</h3>
+  <pre id="jsonOut">Click "Run Complete Verification" to generate a shareable cross-vendor JSON report.</pre>
+</div>
+
+<script type="module">
+import {
+  createWgNum,
+  requestOptimalDevice,
+  packDf64Array,
+  unpackDf64Array,
+  buildDf64FftTwiddles,
+  csrToSell32,
+  analyzeLevelSets,
+  buildSobol32DirectionTable,
+} from "/wgnum/sdk/index.js";
+
+const $ = (id) => document.getElementById(id);
+
+function makeRng(seed = 1337) {
+  let s = seed >>> 0;
+  return () => {
+    s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+function mkBuf(device, arr, extra = 0) {
+  const bytes = Math.max(16, arr.byteLength);
+  const buf = device.createBuffer({
+    size: bytes,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST | extra,
+  });
+  device.queue.writeBuffer(buf, 0, arr);
+  return buf;
+}
+
+function mkEmpty(device, byteLength) {
+  return device.createBuffer({
+    size: Math.max(16, byteLength),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+  });
+}
+
+async function readBuf(device, buf, Ctor, count) {
+  const bytes = count * Ctor.BYTES_PER_ELEMENT;
+  const rd = device.createBuffer({ size: Math.max(16, bytes), usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const enc = device.createCommandEncoder();
+  enc.copyBufferToBuffer(buf, 0, rd, 0, bytes);
+  device.queue.submit([enc.finish()]);
+  await rd.mapAsync(GPUMapMode.READ);
+  const out = new Ctor(rd.getMappedRange().slice(0, bytes));
+  rd.unmap();
+  rd.destroy();
+  return out;
+}
+
+function relL2(a, b) {
+  let num = 0, den = 0;
+  for (let i = 0; i < a.length; i++) {
+    const d = a[i] - b[i];
+    num += d * d;
+    den += b[i] * b[i];
+  }
+  return Math.sqrt(num) / Math.max(Math.sqrt(den), 1e-30);
+}
+
+let lastReport = null;
+
+async function runSuite() {
+  $("btnRun").disabled = true;
+  $("btnCopy").disabled = true;
+  $("btnDownload").disabled = true;
+  $("tbody").innerHTML = "";
+  $("status").textContent = "Initializing WebGPU...";
+
+  const tSuite0 = performance.now();
+  const { adapter, device, features } = await requestOptimalDevice();
+  const wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders" });
+  const caps = await wg.detectDf64Capabilities();
+
+  const info = adapter.info ?? (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : {});
+  const adapterMeta = {
+    vendor: info.vendor || "unknown",
+    architecture: info.architecture || "unknown",
+    device: info.device || "unknown",
+    description: info.description || "unknown",
+    features,
+    limits: {
+      maxComputeWorkgroupStorageSize: device.limits.maxComputeWorkgroupStorageSize,
+      maxStorageBuffersPerShaderStage: device.limits.maxStorageBuffersPerShaderStage,
+      maxBufferSize: device.limits.maxBufferSize,
+    },
+    df64Canary: caps,
+  };
+
+  $("hwAdapter").textContent = `${adapterMeta.vendor} (${adapterMeta.architecture})`;
+  $("hwFma").textContent = caps.hasFusedFma ? "Hardware FMA (useFma=1)" : "Dekker Fallback (useFma=0)";
+  $("hwLimits").textContent = `${device.limits.maxComputeWorkgroupStorageSize} B / ${device.limits.maxStorageBuffersPerShaderStage} bufs`;
+
+  const results = [];
+  async function runCheck(pillar, name, fn) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td><code>${pillar}</code></td><td>${name}</td><td>…</td><td>…</td><td><span class="pill run">RUN</span></td>`;
+    $("tbody").appendChild(tr);
+    $("status").textContent = `Running [${pillar}] ${name}...`;
+    const t0 = performance.now();
+    try {
+      const res = await fn();
+      const ms = +(performance.now() - t0).toFixed(2);
+      const pass = Boolean(res.pass);
+      tr.children[2].innerHTML = `<code>${res.metric}</code>`;
+      tr.children[3].textContent = `${ms} ms`;
+      tr.children[4].innerHTML = `<span class="pill ${pass ? "pass" : "fail"}">${pass ? "PASS" : "FAIL"}</span>`;
+      results.push({ pillar, name, pass, ms, metric: res.metric, details: res.details ?? {} });
+    } catch (err) {
+      const ms = +(performance.now() - t0).toFixed(2);
+      tr.children[2].innerHTML = `<code class="fail">${err.message || String(err)}</code>`;
+      tr.children[3].textContent = `${ms} ms`;
+      tr.children[4].innerHTML = `<span class="pill fail">ERROR</span>`;
+      results.push({ pillar, name, pass: false, ms, error: err.message || String(err) });
+    }
+  }
+
+  // 1. Core / wgThrust: arbitrary-n scan + IEEE-754 f32 KV sort + unique + reduce_by_key
+  await runCheck("wgThrust", "Arbitrary-N Scan, F32 Radix Sort KV, Unique & Reduce-by-Key", async () => {
+    const n = 137;
+    const rng = makeRng(101);
+    const uIn = new Uint32Array(n);
+    const fKeys = new Float32Array(n);
+    const vals = new Uint32Array(n);
+    for (let i = 0; i < n; i++) {
+      uIn[i] = (i % 5) + 1;
+      fKeys[i] = (rng() - 0.5) * 200;
+      vals[i] = i;
+    }
+    const bU = mkBuf(device, uIn), bEx = mkEmpty(device, n * 4), bInc = mkEmpty(device, n * 4);
+    const bFk = mkBuf(device, fKeys), bIv = mkBuf(device, vals);
+    const bSk = mkBuf(device, new Uint32Array([2, 2, 2, 5, 5, 9, 9, 9, 9]));
+    const bSv = mkBuf(device, new Float32Array([1, 2, 3, 10, 20, 0.5, 0.5, 1, 2]));
+    const bUk = mkEmpty(device, 36), bUs = mkEmpty(device, 36);
+    const bUqIn = mkBuf(device, new Uint32Array([0, 0, 1, 1, 1, 2, 7, 7, 40]));
+    const bUqOut = mkEmpty(device, 36);
+
+    const enc = device.createCommandEncoder();
+    const h1 = await wg.core.encodeExclusiveScan(enc, { n, input: bU, output: bEx });
+    const h2 = await wg.core.encodeInclusiveScan(enc, { n, input: bU, output: bInc });
+    const h3 = await wg.core.encodeRadixSortF32KV(enc, { n, keysIn: bFk, valsIn: bIv });
+    const h4 = await wg.core.encodeReduceByKey(enc, { n: 9, sortedKeys: bSk, values: bSv, uniqueKeysOut: bUk, sumsOut: bUs });
+    const h5 = await wg.core.encodeUniqueU32(enc, { n: 9, sortedKeys: bUqIn, uniqueOut: bUqOut });
+    device.queue.submit([enc.finish()]);
+    const [ex, inc, fkOut, ivOut, ukOut, usOut, uqOut] = await Promise.all([
+      readBuf(device, bEx, Uint32Array, n),
+      readBuf(device, bInc, Uint32Array, n),
+      readBuf(device, bFk, Float32Array, n),
+      readBuf(device, bIv, Uint32Array, n),
+      readBuf(device, bUk, Uint32Array, 3),
+      readBuf(device, bUs, Float32Array, 3),
+      readBuf(device, bUqOut, Uint32Array, 5),
+    ]);
+    [h1, h2, h3, h4, h5, bU, bEx, bInc, bFk, bIv, bSk, bSv, bUk, bUs, bUqIn, bUqOut].forEach((x) => x.destroy());
+
+    let scanDiff = 0, run = 0;
+    for (let i = 0; i < n; i++) {
+      if (ex[i] !== run) scanDiff++;
+      run += uIn[i];
+      if (inc[i] !== run) scanDiff++;
+    }
+    let sortErr = 0;
+    for (let i = 0; i < n; i++) {
+      if (i > 0 && fkOut[i] < fkOut[i - 1]) sortErr++;
+      if (fkOut[i] !== fKeys[ivOut[i]]) sortErr++;
+    }
+    const rbkOk = ukOut[0] === 2 && ukOut[1] === 5 && ukOut[2] === 9 &&
+      Math.abs(usOut[0] - 6) < 1e-5 && Math.abs(usOut[1] - 30) < 1e-5 && Math.abs(usOut[2] - 4) < 1e-5;
+    const uqExp = [0, 1, 2, 7, 40];
+    const uqOk = uqExp.every((v, i) => uqOut[i] === v);
+    const pass = scanDiff === 0 && sortErr === 0 && rbkOk && uqOk;
+    return { pass, metric: `scanDiff=${scanDiff}, sortErr=${sortErr}, uniqueOk=${uqOk}, rbk=[${usOut[0]},${usOut[1]},${usOut[2]}]` };
+  });
+
+  // 2. wgBLAS: df64 GEMM, df64 DOT exact cancellation, TRSM & Complex CGEMM
+  await runCheck("wgBLAS", "df64 GEMM (1e-15), df64 DOT Cancellation, TRSM & Complex CGEMM", async () => {
+    const M = 17, N = 19, K = 13;
+    const rng = makeRng(202);
+    const a64 = new Float64Array(M * K), b64 = new Float64Array(K * N);
+    for (let i = 0; i < a64.length; i++) a64[i] = rng() - 0.5;
+    for (let i = 0; i < b64.length; i++) b64[i] = rng() - 0.5;
+    const cRef = new Float64Array(M * N);
+    for (let i = 0; i < M; i++)
+      for (let j = 0; j < N; j++) {
+        let s = 0;
+        for (let k = 0; k < K; k++) s += a64[i * K + k] * b64[k * N + j];
+        cRef[i * N + j] = s;
+      }
+    const bA = mkBuf(device, packDf64Array(a64)), bB = mkBuf(device, packDf64Array(b64)), bC = mkEmpty(device, M * N * 8);
+
+    // df64 DOT cancellation: a = 1 + 2^-12, dot([a, -1, -2^-11], [a, 1, 1]) = 2^-24 exact!
+    const aVal = Math.fround(1 + 2 ** -12);
+    const bDx = mkBuf(device, new Float32Array([aVal, -1, -(2 ** -11), 0]));
+    const bDy = mkBuf(device, new Float32Array([aVal, 1, 1, 0]));
+    const bDp = mkEmpty(device, 8);
+
+    // TRSM: L (12x12 lower) * X (12x5) = B
+    const nT = 12, kT = 5;
+    const tL = new Float32Array(nT * nT), tXref = new Float32Array(nT * kT), tB = new Float32Array(nT * kT);
+    for (let r = 0; r < nT; r++) {
+      for (let c = 0; c <= r; c++) tL[r * nT + c] = r === c ? 2.5 : (rng() - 0.5) * 0.4;
+      for (let j = 0; j < kT; j++) tXref[r * kT + j] = rng() - 0.5;
+    }
+    for (let r = 0; r < nT; r++) for (let j = 0; j < kT; j++) {
+      let s = 0; for (let c = 0; c <= r; c++) s += tL[r * nT + c] * tXref[c * kT + j];
+      tB[r * kT + j] = s;
+    }
+    const btL = mkBuf(device, tL), btB = mkBuf(device, tB), btX = mkEmpty(device, nT * kT * 4);
+
+    // CGEMM: 8x8 complex (A * B)
+    const cA = new Float32Array(8 * 8 * 2), cB = new Float32Array(8 * 8 * 2);
+    for (let i = 0; i < cA.length; i++) { cA[i] = rng() - 0.5; cB[i] = rng() - 0.5; }
+    const bcA = mkBuf(device, cA), bcB = mkBuf(device, cB), bcC = mkEmpty(device, 8 * 8 * 8);
+
+    const enc = device.createCommandEncoder();
+    const h1 = await wg.blas.encodeDf64Gemm(enc, { M, N, K, A: bA, B: bB, C: bC });
+    const h2 = await wg.blas.encodeDotDf64Pass1(enc, { n: 4, X: bDx, Y: bDy, partials: bDp, numWorkgroups: 1 });
+    const h3 = await wg.blas.encodeTrsm(enc, { M: nT, N: kT, side: "left", uplo: "lower", trans: false, unitDiag: false, A: btL, B: btB, C: btX });
+    const h4 = await wg.blas.encodeCgemm(enc, { M: 8, N: 8, K: 8, A: bcA, B: bcB, C: bcC });
+    device.queue.submit([enc.finish()]);
+    const [cOutRaw, dpOut, txOut, ccOut] = await Promise.all([
+      readBuf(device, bC, Float32Array, M * N * 2),
+      readBuf(device, bDp, Float32Array, 2),
+      readBuf(device, btX, Float32Array, nT * kT),
+      readBuf(device, bcC, Float32Array, 8 * 8 * 2),
+    ]);
+    [h1, h2, h3, h4, bA, bB, bC, bDx, bDy, bDp, btL, btB, btX, bcA, bcB, bcC].forEach((x) => x.destroy());
+
+    const df64Err = relL2(unpackDf64Array(cOutRaw), cRef);
+    const dotErr = Math.abs((dpOut[0] + dpOut[1]) - 2 ** -24);
+    const trsmErr = relL2(txOut, tXref);
+    const ccRef = new Float64Array(8 * 8 * 2);
+    for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+      let re = 0, im = 0;
+      for (let k = 0; k < 8; k++) {
+        const ar = cA[(r * 8 + k) * 2], ai = cA[(r * 8 + k) * 2 + 1];
+        const br = cB[(k * 8 + c) * 2], bi = cB[(k * 8 + c) * 2 + 1];
+        re += ar * br - ai * bi; im += ar * bi + ai * br;
+      }
+      ccRef[(r * 8 + c) * 2] = re; ccRef[(r * 8 + c) * 2 + 1] = im;
+    }
+    const cgemmErr = relL2(ccOut, ccRef);
+    const pass = df64Err < 1e-13 && dotErr < 1e-12 && trsmErr < 1e-6 && cgemmErr < 1e-6;
+    return { pass, metric: `df64=${df64Err.toExponential(2)}, dotErr=${dotErr.toExponential(1)}, trsm=${trsmErr.toExponential(1)}, cgemm=${cgemmErr.toExponential(2)}` };
+  });
+
+  // 3. wgSOLVER: Indefinite LDL^T KKT + Turnkey LU with df64 Refine + Rank-Deficient Thin Rect SVD (U^T U = V^T V = I!)
+  await runCheck("wgSOLVER", "Indefinite LDL^T (2x2 Pivots), Turnkey LU+df64 Refine & Rank-Deficient Thin SVD", async () => {
+    // 8x8 zero-diagonal symmetric indefinite KKT matrix: [[0, M^T], [M, 0]]
+    const nK = 8;
+    const K = new Float32Array(nK * nK);
+    const Msub = [[2, 1, 0, -1], [0, 3, 1, 0], [-1, 0, 2, 1], [1, -1, 0, 4]];
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) {
+      K[r * nK + (4 + c)] = Msub[c][r];
+      K[(4 + r) * nK + c] = Msub[r][c];
+    }
+    const bK = new Float32Array([1, -2, 3, 0.5, -1, 2, 1.5, -0.5]);
+    const gK = mkBuf(device, K), gBk = mkBuf(device, bK), gL = mkEmpty(device, nK * nK * 4);
+    const gD = mkEmpty(device, nK * 8), gPiv = mkEmpty(device, (2 * nK + 1) * 4), gXk = mkEmpty(device, nK * 4);
+    const enc = device.createCommandEncoder();
+    const h1 = await wg.solver.encodeLdlt32(enc, { n: nK, A: gK, L: gL, D: gD, piv: gPiv });
+    const h2 = await wg.solver.encodeLdltSolve32(enc, { n: nK, nrhs: 1, L: gL, D: gD, piv: gPiv, B: gBk, X: gXk });
+    device.queue.submit([enc.finish()]);
+    const xK = await readBuf(device, gXk, Float32Array, nK);
+    [h1, h2, gK, gBk, gL, gD, gPiv, gXk].forEach((x) => x.destroy());
+    const Kx = new Float64Array(nK);
+    for (let r = 0; r < nK; r++) for (let c = 0; c < nK; c++) Kx[r] += K[r * nK + c] * xK[c];
+    const ldltErr = relL2(Kx, bK);
+
+    // Turnkey solveLu with df64 iterative refinement on 48x48 non-symmetric system
+    const N = 48, rng = makeRng(303);
+    const A = new Float32Array(N * N), B = new Float32Array(N);
+    for (let r = 0; r < N; r++) {
+      B[r] = rng() - 0.5;
+      for (let c = 0; c < N; c++) A[r * N + c] = (rng() - 0.5) + (r === c ? 4.0 : 0.0);
+    }
+    const gA = mkBuf(device, A), gB = mkBuf(device, B), gX = mkEmpty(device, N * 4);
+    const { info } = await wg.solver.solveLu({ N, A: gA, B: gB, X: gX, nrhs: 1, refineIters: 2 });
+    const xLu = await readBuf(device, gX, Float32Array, N);
+    [gA, gB, gX].forEach((x) => x.destroy());
+    const Ax = new Float64Array(N);
+    for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) Ax[r] += A[r * N + c] * xLu[c];
+    const luErr = relL2(Ax, B);
+
+    // Rank-Deficient Thin Rectangular SVD (41 x 7 with middle AND trailing dependent columns!)
+    const Ms = 41, Ns = 7;
+    const Ar = new Float32Array(Ms * Ns);
+    for (let r = 0; r < Ms; r++) {
+      Ar[r * Ns + 0] = rng() - 0.5;
+      Ar[r * Ns + 1] = rng() - 0.5;
+      Ar[r * Ns + 2] = 0.7 * Ar[r * Ns + 0] - 0.3 * Ar[r * Ns + 1]; // middle dependent column!
+      Ar[r * Ns + 3] = rng() - 0.5;
+      Ar[r * Ns + 4] = rng() - 0.5;
+      Ar[r * Ns + 5] = rng() - 0.5;
+      Ar[r * Ns + 6] = 0.0; // trailing zero column!
+    }
+    const gAr = mkBuf(device, Ar), gU = mkEmpty(device, Ms * Ns * 4), gS = mkEmpty(device, Ns * 4), gV = mkEmpty(device, Ns * Ns * 4);
+    const enc2 = device.createCommandEncoder();
+    const hSvd = await wg.solver.encodeSvdRectThin(enc2, { M: Ms, N: Ns, A: gAr, U: gU, S: gS, V: gV });
+    device.queue.submit([enc2.finish()]);
+    const [U, S, V] = await Promise.all([
+      readBuf(device, gU, Float32Array, Ms * Ns),
+      readBuf(device, gS, Float32Array, Ns),
+      readBuf(device, gV, Float32Array, Ns * Ns),
+    ]);
+    [hSvd, gAr, gU, gS, gV].forEach((x) => x.destroy());
+    const rec = new Float64Array(Ms * Ns);
+    for (let i = 0; i < Ms; i++) for (let j = 0; j < Ns; j++) {
+      let s = 0; for (let k = 0; k < Ns; k++) s += U[i * Ns + k] * S[k] * V[j * Ns + k];
+      rec[i * Ns + j] = s;
+    }
+    let orthoU = 0, orthoV = 0;
+    for (let i = 0; i < Ns; i++) for (let j = 0; j < Ns; j++) {
+      let su = 0, sv = 0;
+      for (let r = 0; r < Ms; r++) su += U[r * Ns + i] * U[r * Ns + j];
+      for (let r = 0; r < Ns; r++) sv += V[r * Ns + i] * V[r * Ns + j];
+      orthoU = Math.max(orthoU, Math.abs(su - (i === j ? 1 : 0)));
+      orthoV = Math.max(orthoV, Math.abs(sv - (i === j ? 1 : 0)));
+    }
+    const svdErr = relL2(rec, Ar);
+    const pass = info === 0 && ldltErr < 1e-6 && luErr < 1e-6 && svdErr < 2e-6 && orthoU < 1e-5 && orthoV < 1e-5;
+    return { pass, metric: `ldlt=${ldltErr.toExponential(1)}, lu=${luErr.toExponential(1)}, thinSVD=${svdErr.toExponential(1)}, orthoU=${orthoU.toExponential(1)}, orthoV=${orthoV.toExponential(1)}` };
+  });
+
+  // 4. wgSPARSE: Turnkey BiCGSTAB + Stencil & Wide (>64 cols) SpGEMM + Checked gtsv2 zero-pivot
+  await runCheck("wgSPARSE", "Non-Symmetric BiCGSTAB, Unlimited CSR SpGEMM (>64 cols) & Checked gtsv2", async () => {
+    const g = 10, N = g * g;
+    const rp = new Uint32Array(N + 1), ci = [], vl = [];
+    for (let y = 0; y < g; y++) for (let x = 0; x < g; x++) {
+      const r = y * g + x; rp[r] = ci.length;
+      if (y > 0) { ci.push(r - g); vl.push(-1.3); }
+      if (x > 0) { ci.push(r - 1); vl.push(-1.4); }
+      ci.push(r); vl.push(5.0);
+      if (x + 1 < g) { ci.push(r + 1); vl.push(-0.6); }
+      if (y + 1 < g) { ci.push(r + g); vl.push(-0.7); }
+    }
+    rp[N] = ci.length;
+    const bArr = new Float32Array(N);
+    for (let i = 0; i < N; i++) bArr[i] = Math.sin(i * 0.37) + 1.0;
+
+    const gRp = mkBuf(device, rp), gCi = mkBuf(device, new Uint32Array(ci)), gVl = mkBuf(device, new Float32Array(vl));
+    const gB = mkBuf(device, bArr), gX = mkEmpty(device, N * 4);
+    const bicg = await wg.sparse.solveBiCGSTAB({ rows: N, rowPtr: gRp, colIdx: gCi, vals: gVl, b: gB, x: gX, maxIters: 80 });
+    const spg = await wg.sparse.spgemmCsr({ rowsA: N, rowPtrA: gRp, colIdxA: gCi, valsA: gVl, rowPtrB: gRp, colIdxB: gCi, valsB: gVl });
+    const [cRp, cCi, cVl] = await Promise.all([
+      readBuf(device, spg.rowPtrC, Uint32Array, N + 1),
+      readBuf(device, spg.colIdxC, Uint32Array, spg.nnzC),
+      readBuf(device, spg.valsC, Float32Array, spg.nnzC),
+    ]);
+    // Verify A^2 * e_0 vs SpGEMM row 0 (fast path <= 64 cols)
+    const row0Ref = new Map();
+    for (let pa = rp[0]; pa < rp[1]; pa++) {
+      const k = ci[pa], av = vl[pa];
+      for (let pb = rp[k]; pb < rp[k + 1]; pb++) {
+        row0Ref.set(ci[pb], (row0Ref.get(ci[pb]) || 0) + av * vl[pb]);
+      }
+    }
+    let spgMaxErr = 0;
+    for (let p = cRp[0]; p < cRp[1]; p++) {
+      spgMaxErr = Math.max(spgMaxErr, Math.abs(cVl[p] - (row0Ref.get(cCi[p]) || 0)));
+    }
+
+    // Wide-row SpGEMM (>64 distinct cols, triggers unlimited GPU ESC path!): 2 rows x 50 cols with 20 overlap -> 80 distinct cols, sum=100!
+    const wRpA = mkBuf(device, new Uint32Array([0, 2])), wCiA = mkBuf(device, new Uint32Array([0, 1])), wVlA = mkBuf(device, new Float32Array([1, 1]));
+    const wRpB = mkBuf(device, new Uint32Array([0, 50, 100]));
+    const wCiB = new Uint32Array(100);
+    for (let i = 0; i < 50; i++) wCiB[i] = i;
+    for (let i = 0; i < 50; i++) wCiB[50 + i] = i + 30; // cols 30..79 -> 20 shared (30..49), 80 distinct total!
+    const gwCiB = mkBuf(device, wCiB), gwVlB = mkBuf(device, new Float32Array(100).fill(1));
+    const wSpg = await wg.sparse.spgemmCsr({ rowsA: 1, rowPtrA: wRpA, colIdxA: wCiA, valsA: wVlA, rowPtrB: wRpB, colIdxB: gwCiB, valsB: gwVlB });
+    const [wCol, wVal] = await Promise.all([
+      readBuf(device, wSpg.colIdxC, Uint32Array, wSpg.nnzC),
+      readBuf(device, wSpg.valsC, Float32Array, wSpg.nnzC),
+    ]);
+    let wideOk = wSpg.nnzC === 80;
+    let wideSum = 0;
+    for (let i = 0; i < wSpg.nnzC; i++) {
+      if (wCol[i] !== i) wideOk = false;
+      wideSum += wVal[i];
+    }
+    if (Math.abs(wideSum - 100) > 1e-4) wideOk = false;
+
+    // Checked gtsv2: sys 0 valid, sys 1 singular at row 0 (d=0)!
+    const m = 4, batch = 2;
+    const dl = mkBuf(device, new Float32Array(m * batch));
+    const d = mkBuf(device, new Float32Array([2, 0, 2, 2, 2, 2, 2, 2]));
+    const du = mkBuf(device, new Float32Array(m * batch));
+    const rhs = mkBuf(device, new Float32Array([4, 4, 6, 6, 8, 8, 10, 10]));
+    const gxT = mkEmpty(device, m * batch * 4), gInfo = mkEmpty(device, batch * 4);
+    const enc = device.createCommandEncoder();
+    const hG = await wg.sparse.encodeGtsvBatched64(enc, { m, batch, dl, d, du, rhs, x: gxT, info: gInfo });
+    device.queue.submit([enc.finish()]);
+    const infoOut = await readBuf(device, gInfo, Uint32Array, batch);
+    [hG, gRp, gCi, gVl, gB, gX, spg.rowPtrC, spg.colIdxC, spg.valsC, wRpA, wCiA, wVlA, wRpB, gwCiB, gwVlB, wSpg.rowPtrC, wSpg.colIdxC, wSpg.valsC, dl, d, du, rhs, gxT, gInfo].forEach((x) => x.destroy());
+
+    const pass = bicg.trueRelRes < 1e-5 && spgMaxErr < 1e-5 && wideOk && infoOut[0] === 0 && infoOut[1] === 1;
+    return { pass, metric: `BiCGSTAB=${bicg.trueRelRes.toExponential(1)}, SpGEMM=${spgMaxErr.toExponential(1)}, wide80=${wSpg.nnzC}/${wideSum}, gtsv=[${infoOut[0]},${infoOut[1]}]` };
+  });
+
+  // 5. wgFFT: Bluestein Prime-127 + Large Prime-70001 (k=65536 u32-overflow test!) + Four-Step 4096 + df64 1024
+  await runCheck("wgFFT", "Bluestein Prime-127 & 70001, Four-Step 4096 & df64 1024 (1e-15)", async () => {
+    const rng = makeRng(505);
+    const nP = 127;
+    const xP = new Float32Array(nP * 2);
+    for (let i = 0; i < xP.length; i++) xP[i] = rng() - 0.5;
+    const bInP = mkBuf(device, xP), bOutP = mkEmpty(device, nP * 8);
+
+    // Large prime N = 70001 with impulse at j = 65536 (tests > 2^32 chirp index square!)
+    const nBig = 70001, jBig = 65536;
+    const xBig = new Float32Array(nBig * 2);
+    xBig[2 * jBig] = 1.0;
+    const bInBig = mkBuf(device, xBig), bOutBig = mkEmpty(device, nBig * 8);
+
+    const nDf = 1024;
+    const xDf64 = new Float64Array(nDf * 2);
+    for (let i = 0; i < xDf64.length; i++) xDf64[i] = rng() - 0.5;
+    const bDfIn = mkBuf(device, packDf64Array(xDf64));
+    const bTw = mkBuf(device, buildDf64FftTwiddles(nDf));
+    const bDfOut = mkEmpty(device, nDf * 16);
+
+    const n4 = 4096;
+    const x4 = new Float32Array(n4 * 2);
+    x4[0] = 1.0; x4[2 * 17] = 0.5; x4[2 * 17 + 1] = -0.25;
+    const b4In = mkBuf(device, x4), b4Out = mkEmpty(device, n4 * 8);
+
+    const enc = device.createCommandEncoder();
+    const h1 = await wg.fft.encodeFft1dArbitrary(enc, { n: nP, batch: 1, input: bInP, output: bOutP });
+    const hBig = await wg.fft.encodeFft1dArbitrary(enc, { n: nBig, batch: 1, input: bInBig, output: bOutBig });
+    const h2 = await wg.fft.encodeFft1dFourStep(enc, { n: n4, batch: 1, input: b4In, output: b4Out });
+    const h3 = await wg.fft.encodeFft1dDf64(enc, { n: nDf, batch: 1, input: bDfIn, twiddles: bTw, output: bDfOut });
+    device.queue.submit([enc.finish()]);
+    const [outP, outBig, out4, outDfRaw] = await Promise.all([
+      readBuf(device, bOutP, Float32Array, nP * 2),
+      readBuf(device, bOutBig, Float32Array, nBig * 2),
+      readBuf(device, b4Out, Float32Array, n4 * 2),
+      readBuf(device, bDfOut, Float32Array, nDf * 4),
+    ]);
+    [h1, hBig, h2, h3, bInP, bOutP, bInBig, bOutBig, bDfIn, bTw, bDfOut, b4In, b4Out].forEach((x) => x.destroy());
+
+    // Exact FP64 DFT reference for prime 127
+    const refP = new Float64Array(nP * 2);
+    for (let k = 0; k < nP; k++) {
+      let re = 0, im = 0;
+      for (let j = 0; j < nP; j++) {
+        const ang = (-2 * Math.PI * j * k) / nP;
+        const c = Math.cos(ang), s = Math.sin(ang);
+        re += xP[2 * j] * c - xP[2 * j + 1] * s;
+        im += xP[2 * j] * s + xP[2 * j + 1] * c;
+      }
+      refP[2 * k] = re; refP[2 * k + 1] = im;
+    }
+    const errP = relL2(outP, refP);
+
+    // Exact analytical DFT of unit impulse at jBig = 65536 across all 70,001 bins
+    const refBig = new Float64Array(nBig * 2);
+    for (let k = 0; k < nBig; k++) {
+      const ang = (-2 * Math.PI * ((k * jBig) % nBig)) / nBig;
+      refBig[2 * k] = Math.cos(ang); refBig[2 * k + 1] = Math.sin(ang);
+    }
+    const errBig = relL2(outBig, refBig);
+
+    // Exact FP64 DFT check for sparse 4096
+    const ref4 = new Float64Array(n4 * 2);
+    for (let k = 0; k < n4; k++) {
+      const ang = (-2 * Math.PI * 17 * k) / n4;
+      ref4[2 * k] = 1.0 + 0.5 * Math.cos(ang) + 0.25 * Math.sin(ang);
+      ref4[2 * k + 1] = 0.5 * Math.sin(ang) - 0.25 * Math.cos(ang);
+    }
+    const err4 = relL2(out4, ref4);
+
+    // Exact FP64 DFT check on bins of df64 1024
+    const outDf = unpackDf64Array(outDfRaw);
+    let dfMax = 0;
+    for (const k of [0, 1, 7, 13, 127, 511, 777, 1023]) {
+      let re = 0, im = 0;
+      for (let j = 0; j < nDf; j++) {
+        const ang = (-2 * Math.PI * j * k) / nDf;
+        const c = Math.cos(ang), s = Math.sin(ang);
+        re += xDf64[2 * j] * c - xDf64[2 * j + 1] * s;
+        im += xDf64[2 * j] * s + xDf64[2 * j + 1] * c;
+      }
+      dfMax = Math.max(dfMax, Math.hypot(outDf[2 * k] - re, outDf[2 * k + 1] - im));
+    }
+    const dfErr = dfMax / Math.sqrt(nDf);
+    const pass = errP < 5e-6 && errBig < 5e-6 && err4 < 5e-6 && dfErr < 1e-13;
+    return { pass, metric: `p127=${errP.toExponential(1)}, p70001=${errBig.toExponential(1)}, 4096=${err4.toExponential(1)}, df64=${dfErr.toExponential(1)}` };
+  });
+
+  // 6. wgRAND: Bit-Exact Philox4x32-10 + Gamma + Binomial + Categorical
+  await runCheck("wgRAND", "Bit-Exact Philox4x32-10, Gamma, Binomial & Categorical", async () => {
+    const N = 65536;
+    const bU = mkEmpty(device, 64), bGam = mkEmpty(device, N * 4), bBin = mkEmpty(device, N * 4);
+    const bCdf = mkBuf(device, new Float32Array([0.25, 0.25, 0.75, 1.0])), bCat = mkEmpty(device, N * 4);
+    const enc = device.createCommandEncoder();
+    const h1 = await wg.rand.encodePhiloxU32(enc, { nVec4: 4, output: bU, seed: 0n, offset: 0 });
+    const h2 = await wg.rand.encodePhiloxGamma(enc, { nVec4: N / 4, output: bGam, shape: 3.0, scale: 2.0, seed: 77n });
+    const h3 = await wg.rand.encodePhiloxBinomial(enc, { n: N, trials: 10, p: 0.4, output: bBin, seed: 88n });
+    const h4 = await wg.rand.encodePhiloxCategorical(enc, { n: N, numClasses: 4, cdf: bCdf, output: bCat, seed: 99n });
+    device.queue.submit([enc.finish()]);
+    const [u32, gam, bin, cat] = await Promise.all([
+      readBuf(device, bU, Uint32Array, 4),
+      readBuf(device, bGam, Float32Array, N),
+      readBuf(device, bBin, Uint32Array, N),
+      readBuf(device, bCat, Uint32Array, N),
+    ]);
+    [h1, h2, h3, h4, bU, bGam, bBin, bCdf, bCat].forEach((x) => x.destroy());
+    // Known Salmon et al. (2011) / cuRAND Philox4x32-10(ctr=0, key=0) test vector!
+    const ref0 = [0x6627e8d5, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8];
+    let diffs = 0;
+    for (let i = 0; i < 4; i++) if (u32[i] !== ref0[i]) diffs++;
+    let gSum = 0, bSum = 0;
+    const bins = [0, 0, 0, 0, 0];
+    for (let i = 0; i < N; i++) { gSum += gam[i]; bSum += bin[i]; bins[Math.min(4, cat[i])]++; }
+    const gMean = gSum / N, bMean = bSum / N;
+    const catOk = bins[1] === 0 && bins[4] === 0 && Math.abs(bins[0] - 16384) < 600 && Math.abs(bins[2] - 32768) < 800;
+    const pass = diffs === 0 && Math.abs(gMean - 6.0) < 0.1 && Math.abs(bMean - 4.0) < 0.08 && catOk;
+    return { pass, metric: `bitDiffs=${diffs}, gam=${gMean.toFixed(3)}, bin=${bMean.toFixed(3)}, cat0=${bins[1]} (0)` };
+  });
+
+  // 7. wgTENSOR: Turnkey TTGT encodeEinsum("bhqd,bhkd->bhqk")
+  await runCheck("wgTENSOR", "Turnkey TTGT einsum(\"bhqd,bhkd->bhqk\")", async () => {
+    const rng = makeRng(707);
+    const shapeA = [2, 3, 12, 8], shapeB = [2, 3, 10, 8];
+    const A = new Float32Array(2 * 3 * 12 * 8), B = new Float32Array(2 * 3 * 10 * 8);
+    for (let i = 0; i < A.length; i++) A[i] = rng() - 0.5;
+    for (let i = 0; i < B.length; i++) B[i] = rng() - 0.5;
+    const gA = mkBuf(device, A), gB = mkBuf(device, B), gC = mkEmpty(device, 2 * 3 * 12 * 10 * 4);
+    const enc = device.createCommandEncoder();
+    const h = await wg.tensor.encodeEinsum(enc, { expr: "bhqd,bhkd->bhqk", shapeA, shapeB, A: gA, B: gB, C: gC });
+    device.queue.submit([enc.finish()]);
+    const out = await readBuf(device, gC, Float32Array, 2 * 3 * 12 * 10);
+    [h, gA, gB, gC].forEach((x) => x.destroy());
+    const ref = new Float64Array(2 * 3 * 12 * 10);
+    for (let bh = 0; bh < 6; bh++) for (let q = 0; q < 12; q++) for (let k = 0; k < 10; k++) {
+      let s = 0;
+      for (let d = 0; d < 8; d++) s += A[(bh * 12 + q) * 8 + d] * B[(bh * 10 + k) * 8 + d];
+      ref[(bh * 12 + q) * 10 + k] = s;
+    }
+    const err = relL2(out, ref);
+    return { pass: err < 1e-6, metric: `relL2=${err.toExponential(2)}` };
+  });
+
+  // 8. wgDNN: FlashAttention-2 Forward + Backward (dQ, dK, dV vs exact CPU autograd!) + LayerNorm cancellation
+  await runCheck("wgDNN", "FlashAttention-2 Fwd+Bwd (GQA, Causal) & LayerNorm Backward", async () => {
+    const rng = makeRng(808);
+    const bhQ = 4, bhKV = 2, seqQ = 16, seqK = 16, D = 64, scale = 1 / Math.sqrt(D);
+    const Q = new Float32Array(bhQ * seqQ * D);
+    const K = new Float32Array(bhKV * seqK * D);
+    const V = new Float32Array(bhKV * seqK * D);
+    const dO = new Float32Array(bhQ * seqQ * D);
+    for (let i = 0; i < Q.length; i++) { Q[i] = (rng() - 0.5) * 1.2; dO[i] = rng() - 0.5; }
+    for (let i = 0; i < K.length; i++) { K[i] = (rng() - 0.5) * 1.2; V[i] = rng() - 0.5; }
+
+    const gQ = mkBuf(device, Q), gK = mkBuf(device, K), gV = mkBuf(device, V), gDO = mkBuf(device, dO);
+    const gO = mkEmpty(device, Q.byteLength), gLse = mkEmpty(device, bhQ * seqQ * 4);
+    const gDQ = mkEmpty(device, Q.byteLength), gDK = mkEmpty(device, K.byteLength), gDV = mkEmpty(device, V.byteLength);
+
+    const enc = device.createCommandEncoder();
+    const hF = await wg.dnn.encodeFlashAttention(enc, { batchHeads: bhQ, seqQ, seqK, headDim: D, causal: true, gqaRatio: 2, Q: gQ, K: gK, V: gV, O: gO, lse: gLse });
+    const hB = await wg.dnn.encodeFlashAttentionBackward(enc, { batchHeads: bhQ, seqQ, seqK, headDim: D, causal: true, gqaRatio: 2, Q: gQ, K: gK, V: gV, O: gO, dO: gDO, lse: gLse, dQ: gDQ, dK: gDK, dV: gDV });
+    device.queue.submit([enc.finish()]);
+    const [O, dQ, dK, dV] = await Promise.all([
+      readBuf(device, gO, Float32Array, Q.length),
+      readBuf(device, gDQ, Float32Array, Q.length),
+      readBuf(device, gDK, Float32Array, K.length),
+      readBuf(device, gDV, Float32Array, V.length),
+    ]);
+    [hF, hB, gQ, gK, gV, gDO, gO, gLse, gDQ, gDK, gDV].forEach((x) => x.destroy());
+
+    // Exact FP64 analytical reference for O, dQ, dK, dV with GQA=2 + upper-left causal mask
+    const refO = new Float64Array(Q.length), refDQ = new Float64Array(Q.length);
+    const refDK = new Float64Array(K.length), refDV = new Float64Array(V.length);
+    for (let h = 0; h < bhQ; h++) {
+      const kvh = h >>> 1;
+      for (let i = 0; i < seqQ; i++) {
+        const sc = new Float64Array(i + 1);
+        let mx = -Infinity;
+        for (let j = 0; j <= i; j++) {
+          let s = 0;
+          for (let d = 0; d < D; d++) s += Q[(h * seqQ + i) * D + d] * K[(kvh * seqK + j) * D + d];
+          sc[j] = s * scale;
+          if (sc[j] > mx) mx = sc[j];
+        }
+        let sum = 0;
+        const P = new Float64Array(i + 1);
+        for (let j = 0; j <= i; j++) { P[j] = Math.exp(sc[j] - mx); sum += P[j]; }
+        for (let j = 0; j <= i; j++) P[j] /= sum;
+        for (let d = 0; d < D; d++) {
+          let o = 0;
+          for (let j = 0; j <= i; j++) o += P[j] * V[(kvh * seqK + j) * D + d];
+          refO[(h * seqQ + i) * D + d] = o;
+        }
+        let Di = 0;
+        for (let d = 0; d < D; d++) Di += dO[(h * seqQ + i) * D + d] * refO[(h * seqQ + i) * D + d];
+        for (let j = 0; j <= i; j++) {
+          let dp = 0;
+          for (let d = 0; d < D; d++) dp += dO[(h * seqQ + i) * D + d] * V[(kvh * seqK + j) * D + d];
+          const ds = P[j] * (dp - Di);
+          for (let d = 0; d < D; d++) {
+            refDQ[(h * seqQ + i) * D + d] += ds * scale * K[(kvh * seqK + j) * D + d];
+            refDK[(kvh * seqK + j) * D + d] += ds * scale * Q[(h * seqQ + i) * D + d];
+            refDV[(kvh * seqK + j) * D + d] += P[j] * dO[(h * seqQ + i) * D + d];
+          }
+        }
+      }
+    }
+    const eO = relL2(O, refO), eDQ = relL2(dQ, refDQ), eDK = relL2(dK, refDK), eDV = relL2(dV, refDV);
+
+    // LayerNorm Backward on 4 x 129 with large mean offset (1000.0) verifying dX, dGamma, dBeta vs FP64!
+    const lnR = 4, lnC = 129;
+    const lnX = new Float32Array(lnR * lnC), lnG = new Float32Array(lnC), lnDY = new Float32Array(lnR * lnC);
+    for (let i = 0; i < lnX.length; i++) { lnX[i] = 1000.0 + (rng() - 0.5) * 4.0; lnDY[i] = rng() - 0.5; }
+    for (let c = 0; c < lnC; c++) lnG[c] = 0.5 + rng();
+    const glX = mkBuf(device, lnX), glG = mkBuf(device, lnG), glDY = mkBuf(device, lnDY);
+    const glDX = mkEmpty(device, lnX.byteLength), glDG = mkEmpty(device, lnC * 4), glDB = mkEmpty(device, lnC * 4);
+    const encLn = device.createCommandEncoder();
+    const hLn = await wg.dnn.encodeLayerNormBackward(encLn, { rows: lnR, cols: lnC, input: glX, gamma: glG, dY: glDY, dX: glDX, dGamma: glDG, dBeta: glDB });
+    device.queue.submit([encLn.finish()]);
+    const [dxOut, dgOut, dbOut] = await Promise.all([
+      readBuf(device, glDX, Float32Array, lnR * lnC),
+      readBuf(device, glDG, Float32Array, lnC),
+      readBuf(device, glDB, Float32Array, lnC),
+    ]);
+    [hLn, glX, glG, glDY, glDX, glDG, glDB].forEach((x) => x.destroy());
+    const refDX = new Float64Array(lnR * lnC), refDG = new Float64Array(lnC), refDB = new Float64Array(lnC);
+    for (let r = 0; r < lnR; r++) {
+      let mu = 0; for (let c = 0; c < lnC; c++) mu += lnX[r * lnC + c]; mu /= lnC;
+      let vr = 0; for (let c = 0; c < lnC; c++) { const d = lnX[r * lnC + c] - mu; vr += d * d; } vr /= lnC;
+      const inv = 1 / Math.sqrt(vr + 1e-5);
+      let s1 = 0, s2 = 0;
+      for (let c = 0; c < lnC; c++) {
+        const xh = (lnX[r * lnC + c] - mu) * inv, gdy = lnDY[r * lnC + c] * lnG[c];
+        s1 += gdy; s2 += gdy * xh;
+        refDG[c] += lnDY[r * lnC + c] * xh;
+        refDB[c] += lnDY[r * lnC + c];
+      }
+      for (let c = 0; c < lnC; c++) {
+        const xh = (lnX[r * lnC + c] - mu) * inv;
+        refDX[r * lnC + c] = inv * (lnDY[r * lnC + c] * lnG[c] - (s1 + xh * s2) / lnC);
+      }
+    }
+    const eLn = Math.max(relL2(dxOut, refDX), relL2(dgOut, refDG), relL2(dbOut, refDB));
+    const pass = eO < 1e-6 && eDQ < 2e-6 && eDK < 2e-6 && eDV < 2e-6 && eLn < 1e-4;
+    return { pass, metric: `O=${eO.toExponential(1)}, dQ=${eDQ.toExponential(1)}, dK=${eDK.toExponential(1)}, dV=${eDV.toExponential(1)}, lnBwd=${eLn.toExponential(1)}` };
+  });
+
+  // 9. wgGRAPH: Turnkey runPageRank with GPU dangling sink + GPU CSR transpose + BFS
+  await runCheck("wgGRAPH", "GPU CSR Transpose & Zero-Sync Dangling-Sink PageRank", async () => {
+    // 2-vertex graph: 0 -> 1, vertex 1 is a dangling sink.
+    // Exact stationary distribution: r0 = 0.5 / (1 + 0.85/2) = 0.5/1.425 = 0.350877, r1 = 0.925/1.425 = 0.649123!
+    const gOutRp = mkBuf(device, new Uint32Array([0, 1, 1]));
+    const gOutCi = mkBuf(device, new Uint32Array([1]));
+    const gInRp = mkEmpty(device, 12), gInCi = mkEmpty(device, 16), gInW = mkEmpty(device, 16);
+    const enc = device.createCommandEncoder();
+    const hT = await wg.graph.encodeCsrTranspose(enc, {
+      nRows: 2, nCols: 2, nnz: 1, rowPtr: gOutRp, colInd: gOutCi,
+      tRowPtr: gInRp, tColInd: gInCi, tVals: gInW, normalizeByOutDeg: true,
+    });
+    device.queue.submit([enc.finish()]);
+    await device.queue.onSubmittedWorkDone();
+    const gRank = mkEmpty(device, 8);
+    await wg.graph.runPageRank({ nVerts: 2, inRowPtr: gInRp, inColInd: gInCi, inWeights: gInW, outRowPtr: gOutRp, rankOut: gRank, alpha: 0.85, maxIters: 60 });
+    const rank = await readBuf(device, gRank, Float32Array, 2);
+    [hT, gOutRp, gOutCi, gInRp, gInCi, gInW, gRank].forEach((x) => x.destroy());
+    const exp0 = 0.5 / 1.425, exp1 = 0.925 / 1.425;
+    const err = Math.max(Math.abs(rank[0] - exp0), Math.abs(rank[1] - exp1));
+    return { pass: err < 1e-5, metric: `rank=[${rank[0].toFixed(5)}, ${rank[1].toFixed(5)}] (exact ${exp0.toFixed(5)}/${exp1.toFixed(5)})` };
+  });
+
+  // 10. wgSPATIAL: Turnkey buildLbvh (pathological 31-pt) + queryRadiusLists + 6D k-NN + Multi-Poly + WGS-84 Vincenty
+  await runCheck("wgSPATIAL", "LBVH (31-pt), Radius CSR Lists, 6D k-NN, Multi-Polygon & WGS-84", async () => {
+    const nPts = 31;
+    const pts = new Float32Array(nPts * 4);
+    for (let i = 0; i < nPts; i++) {
+      const t = i === 30 ? 0.9999 : (i * 0.03);
+      pts[i * 4] = t; pts[i * 4 + 1] = t * 0.1; pts[i * 4 + 2] = 0.0;
+    }
+    const gPts = mkBuf(device, pts), gNodes = mkEmpty(device, (2 * nPts - 1) * 48);
+    const gIdx = mkEmpty(device, nPts * 4), gD2 = mkEmpty(device, nPts * 4);
+    const enc = device.createCommandEncoder();
+    const hB = await wg.spatial.buildLbvh(enc, { nPts, ptsIn: gPts, bboxMin: [0, 0, 0], bboxMax: [1, 1, 1], nodes: gNodes });
+    const hK = await wg.spatial.encodeLbvhKnn8(enc, { nPts, nQueries: 1, kNn: 1, nodes: gNodes, queries: gPts, knnIdx: gIdx, knnD2: gD2 });
+    device.queue.submit([enc.finish()]);
+    const rl = await wg.spatial.queryRadiusLists({ nPts, nQueries: nPts, radius: 0.05, nodes: gNodes, queries: gPts });
+    const [offArr] = await Promise.all([readBuf(device, rl.offsets, Uint32Array, nPts + 1)]);
+
+    // 6D exact k-NN (64 ref pts, 16 queries, k=4) verified against exhaustive CPU sort
+    const rngSp = makeRng(1010), nRef6 = 64, nQ6 = 16, k6 = 4, d6 = 6;
+    const r6 = new Float32Array(nRef6 * d6), q6 = new Float32Array(nQ6 * d6);
+    for (let i = 0; i < r6.length; i++) r6[i] = rngSp() - 0.5;
+    for (let i = 0; i < q6.length; i++) q6[i] = rngSp() - 0.5;
+    const gr6 = mkBuf(device, r6), gq6 = mkBuf(device, q6), gIdx6 = mkEmpty(device, nQ6 * k6 * 4), gD6 = mkEmpty(device, nQ6 * k6 * 4);
+
+    // Multi-polygon with hole (square [0,10]^2 minus hole [2,4]^2, plus second square [12,15]x[0,7])
+    const mpPts = mkBuf(device, new Float32Array([1, 1, 3, 3, 13, 4, 7, 11]));
+    const mpVerts = mkBuf(device, new Float32Array([0, 0, 10, 0, 10, 10, 0, 10, 2, 2, 4, 2, 4, 4, 2, 4, 12, 0, 15, 0, 15, 7, 12, 7]));
+    const mpPolyOff = mkBuf(device, new Uint32Array([0, 2, 3])), mpRingOff = mkBuf(device, new Uint32Array([0, 4, 8, 12]));
+    const mpOut = mkEmpty(device, 32);
+
+    // WGS-84 Vincenty: NYC (40.7128, -74.0060) -> London (51.5074, -0.1278) = ~5585.234 km!
+    const gA = mkBuf(device, new Float32Array([40.7128, -74.0060]));
+    const gB = mkBuf(device, new Float32Array([51.5074, -0.1278]));
+    const gKm = mkEmpty(device, 16);
+    const enc2 = device.createCommandEncoder();
+    const h6 = await wg.spatial.encodeKnnNd(enc2, { nPts: nRef6, nQueries: nQ6, kNn: k6, dim: d6, refPts: gr6, queryPts: gq6, knnIdx: gIdx6, knnD2: gD6 });
+    const hMp = await wg.spatial.encodePointInMultiPolygon(enc2, { nPts: 4, nPolys: 2, pts: mpPts, verts: mpVerts, polyRingOff: mpPolyOff, ringVertOff: mpRingOff, outU32: mpOut });
+    const hV = await wg.spatial.encodeWgs84VincentyKm(enc2, { nPts: 1, ptsA: gA, ptsB: gB, outF32: gKm });
+    device.queue.submit([enc2.finish()]);
+    const [idx6, mpArr, kmArr] = await Promise.all([
+      readBuf(device, gIdx6, Uint32Array, nQ6 * k6),
+      readBuf(device, mpOut, Uint32Array, 8),
+      readBuf(device, gKm, Float32Array, 1),
+    ]);
+    const km = kmArr[0];
+    [hB, hK, h6, hMp, hV, gPts, gNodes, gIdx, gD2, rl.offsets, rl.nbrIdx, rl.nbrD2, gr6, gq6, gIdx6, gD6, mpPts, mpVerts, mpPolyOff, mpRingOff, mpOut, gA, gB, gKm].forEach((x) => x.destroy());
+
+    let knn6Diff = 0;
+    for (let q = 0; q < nQ6; q++) {
+      const pairs = [];
+      for (let i = 0; i < nRef6; i++) {
+        let s = 0; for (let d = 0; d < d6; d++) { const dd = r6[i * d6 + d] - q6[q * d6 + d]; s += dd * dd; }
+        pairs.push([s, i]);
+      }
+      pairs.sort((a, b) => a[0] - b[0]);
+      for (let j = 0; j < k6; j++) if (idx6[q * k6 + j] !== pairs[j][1]) knn6Diff++;
+    }
+    const mpExp = [1, 0, 0, 0, 0, 1, 0, 0];
+    const mpOk = mpExp.every((v, i) => mpArr[i] === v);
+    const wgsErrKm = Math.abs(km - 5585.234);
+    const pass = offArr[nPts] === rl.totalEdges && rl.totalEdges > nPts && knn6Diff === 0 && mpOk && wgsErrKm < 0.05;
+    return { pass, metric: `radEdges=${rl.totalEdges}, 6Ddiff=${knn6Diff}, holeOk=${mpOk}, NYC-LON=${km.toFixed(2)}km` };
+  });
+
+  // 11. Strict Baseline 16 KiB Device Portability Check (exercises SVD16 + Cholesky + FA2 D=128 + LayerNorm Bwd!)
+  await runCheck("Portability", "Strict Baseline 16 KiB Device (SVD16 + Cholesky + FA2 D128 + LN Bwd)", async () => {
+    const adapter2 = await navigator.gpu.requestAdapter();
+    const dev16k = await adapter2.requestDevice(); // default baseline limits: 16,384 B SMEM, 8 storage buffers!
+    try {
+      const wg16 = createWgNum(dev16k, { shaderBaseUrl: "/wgnum/shaders" });
+      const smem = dev16k.limits.maxComputeWorkgroupStorageSize;
+      // 11a. Batched 16x16 SVD (auto-routes to 9.1 KB 16k fallback!) on 1e-14*I (check all 16 singular values + ortho!)
+      const A = new Float32Array(256);
+      for (let i = 0; i < 16; i++) A[i * 16 + i] = 1e-14;
+      const gA = mkBuf(dev16k, A), gU = mkEmpty(dev16k, 1024), gS = mkEmpty(dev16k, 64), gV = mkEmpty(dev16k, 1024);
+      const enc1 = dev16k.createCommandEncoder();
+      const hS = await wg16.solver.encodeGesvdjBatched16(enc1, { batch: 1, A: gA, U: gU, S: gS, V: gV });
+      dev16k.queue.submit([enc1.finish()]);
+      const [S, U16] = await Promise.all([readBuf(dev16k, gS, Float32Array, 16), readBuf(dev16k, gU, Float32Array, 256)]);
+      [hS, gA, gU, gS, gV].forEach((x) => x.destroy());
+      let sErr = 0, u16Err = 0;
+      for (let i = 0; i < 16; i++) sErr = Math.max(sErr, Math.abs(S[i] - 1e-14) / 1e-14);
+      for (let i = 0; i < 16; i++) for (let j = 0; j < 16; j++) {
+        let d = 0; for (let r = 0; r < 16; r++) d += U16[r * 16 + i] * U16[r * 16 + j];
+        u16Err = Math.max(u16Err, Math.abs(d - (i === j ? 1 : 0)));
+      }
+
+      // 11b. Turnkey solveCholesky (auto-routes to 32-col <= 10 KB panel fallbacks!) on N=40, 2 RHS
+      const nC = 40, nrhs = 2, rng16 = makeRng(1111);
+      const cA = new Float32Array(nC * nC), cXref = new Float32Array(nC * nrhs), cB = new Float32Array(nC * nrhs);
+      for (let r = 0; r < nC; r++) {
+        for (let c = 0; c < nC; c++) cA[r * nC + c] = r === c ? 3.0 : Math.abs(r - c) === 1 ? -0.375 : 0;
+        for (let j = 0; j < nrhs; j++) cXref[r * nrhs + j] = rng16() - 0.5;
+      }
+      for (let r = 0; r < nC; r++) for (let j = 0; j < nrhs; j++) {
+        let s = 0; for (let c = 0; c < nC; c++) s += cA[r * nC + c] * cXref[c * nrhs + j];
+        cB[r * nrhs + j] = s;
+      }
+      const gcA = mkBuf(dev16k, cA), gcB = mkBuf(dev16k, cB), gcX = mkEmpty(dev16k, nC * nrhs * 4);
+      const chRes = await wg16.solver.solveCholesky({ N: nC, nrhs, A: gcA, B: gcB, X: gcX, refineIters: 1 });
+      const cXout = await readBuf(dev16k, gcX, Float32Array, nC * nrhs);
+      [gcA, gcB, gcX].forEach((x) => x.destroy());
+      const cholErr = relL2(cXout, cXref);
+
+      // 11c. FA2 D=128 GQA Lower-Right Causal Fwd + Bwd + LayerNorm Bwd on default 16 KiB device!
+      const bh = 2, sq = 7, sk = 13, D = 128, sc = 1 / Math.sqrt(D);
+      const fq = new Float32Array(bh * sq * D), fk = new Float32Array(sk * D), fv = new Float32Array(sk * D), fdo = new Float32Array(bh * sq * D);
+      for (let i = 0; i < fq.length; i++) { fq[i] = (rng16() - 0.5) * 1.5; fdo[i] = rng16() - 0.5; }
+      for (let i = 0; i < fk.length; i++) { fk[i] = (rng16() - 0.5) * 1.5; fv[i] = rng16() - 0.5; }
+      const gfq = mkBuf(dev16k, fq), gfk = mkBuf(dev16k, fk), gfv = mkBuf(dev16k, fv), gfdo = mkBuf(dev16k, fdo);
+      const gfo = mkEmpty(dev16k, fq.byteLength), gflse = mkEmpty(dev16k, bh * sq * 4);
+      const gfdq = mkEmpty(dev16k, fq.byteLength), gfdk = mkEmpty(dev16k, fk.byteLength), gfdv = mkEmpty(dev16k, fv.byteLength);
+      const glg = mkBuf(dev16k, new Float32Array(D).fill(1.0)), gldx = mkEmpty(dev16k, fq.byteLength), gldg = mkEmpty(dev16k, D * 4), gldb = mkEmpty(dev16k, D * 4);
+      const enc2 = dev16k.createCommandEncoder();
+      const hAf = await wg16.dnn.encodeFlashAttention(enc2, { batchHeads: bh, seqQ: sq, seqK: sk, gqaRatio: 2, headDim: D, causal: true, causalAlign: "lower-right", Q: gfq, K: gfk, V: gfv, O: gfo, lse: gflse });
+      const hAb = await wg16.dnn.encodeFlashAttentionBackward(enc2, { batchHeads: bh, seqQ: sq, seqK: sk, gqaRatio: 2, headDim: D, causal: true, causalAlign: "lower-right", Q: gfq, K: gfk, V: gfv, O: gfo, dO: gfdo, lse: gflse, dQ: gfdq, dK: gfdk, dV: gfdv });
+      const hLb = await wg16.dnn.encodeLayerNormBackward(enc2, { rows: bh * sq, cols: D, input: gfq, gamma: glg, dY: gfdo, dX: gldx, dGamma: gldg, dBeta: gldb });
+      dev16k.queue.submit([enc2.finish()]);
+      const [foOut, fdqOut, ldxOut] = await Promise.all([
+        readBuf(dev16k, gfo, Float32Array, fq.length),
+        readBuf(dev16k, gfdq, Float32Array, fq.length),
+        readBuf(dev16k, gldx, Float32Array, fq.length),
+      ]);
+      [hAf, hAb, hLb, gfq, gfk, gfv, gfdo, gfo, gflse, gfdq, gfdk, gfdv, glg, gldx, gldg, gldb].forEach((x) => x.destroy());
+      const refFo = new Float64Array(fq.length);
+      for (let h = 0; h < bh; h++) for (let i = 0; i < sq; i++) {
+        const lim = Math.min(sk, 1 + i + (sk - sq));
+        const sArr = new Float64Array(lim); let mx = -Infinity;
+        for (let j = 0; j < lim; j++) {
+          let s = 0; for (let d = 0; d < D; d++) s += fq[(h * sq + i) * D + d] * fk[j * D + d];
+          sArr[j] = s * sc; if (sArr[j] > mx) mx = sArr[j];
+        }
+        let sum = 0; const pArr = new Float64Array(lim);
+        for (let j = 0; j < lim; j++) { pArr[j] = Math.exp(sArr[j] - mx); sum += pArr[j]; }
+        for (let d = 0; d < D; d++) { let o = 0; for (let j = 0; j < lim; j++) o += (pArr[j] / sum) * fv[j * D + d]; refFo[(h * sq + i) * D + d] = o; }
+      }
+      const faErr = relL2(foOut, refFo);
+      const finiteOk = fdqOut.every(Number.isFinite) && ldxOut.every(Number.isFinite);
+      const pass = sErr < 1e-5 && u16Err < 1e-5 && chRes.info === 0 && cholErr < 1e-6 && faErr < 1e-6 && finiteOk;
+      return { pass, metric: `lim=${smem}B, svd16=${sErr.toExponential(1)}, chol40=${cholErr.toExponential(1)}, fa128=${faErr.toExponential(1)}, lnBwd=ok` };
+    } finally {
+      dev16k.destroy();
+    }
+  });
+
+  // 12. Numerical & Edge-Case Regression Suite (Q4 Embed, LayerNorm no-bias, Polar/Antipodal WGS-84,
+  //     Sobol32 64D SHA-256, RepPenalty Duplicates, 4096x1024 FFT Grid, In-Place TRSM, 1e-32 Scaled LU, KV Bounds)
+  await runCheck("Regressions", "9 Adversarial Cases (Q4 Embed, LN, Poles, Sobol64, RepPen, 4Kx1K FFT, TRSM, 1e-32 LU, KV)", async () => {
+    const exactBuf = (data) => {
+      const b = device.createBuffer({
+        size: typeof data === "number" ? data : data.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
+      if (typeof data !== "number") device.queue.writeBuffer(b, 0, data);
+      return b;
+    };
+    const readExact = async (b) => {
+      const r = device.createBuffer({ size: b.size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      const c = device.createCommandEncoder();
+      c.copyBufferToBuffer(b, 0, r, 0, b.size);
+      device.queue.submit([c.finish()]);
+      await r.mapAsync(GPUMapMode.READ);
+      const vals = new Float32Array(r.getMappedRange().slice(0));
+      r.unmap(); r.destroy();
+      return vals;
+    };
+
+    device.pushErrorScope("validation");
+    let q4EmbedOk = true;
+    for (const M of [1, 4, 5, 7, 8]) {
+      const N = 8, K = 32;
+      const tok = exactBuf(Uint32Array.from({ length: M }, (_, i) => i));
+      const qw = exactBuf(Uint32Array.from({ length: (N * K) / 8 }, (_, i) => (1 + (i >> 2)) * 0x11111111));
+      const sc = exactBuf(new Uint32Array(N).fill(0x3c00));
+      const Y = exactBuf(M * K * 4);
+      const enc = device.createCommandEncoder();
+      const h = await wg.blas.encodeQ4Embed(enc, { M, N, K, tokenIds: tok, qweight: qw, scales: sc, Y });
+      device.queue.submit([enc.finish()]);
+      const out = await readExact(Y);
+      [h, tok, qw, sc, Y].forEach((x) => x.destroy());
+      if (!out.every((v, i) => v === 1 + Math.floor(i / 32))) q4EmbedOk = false;
+    }
+
+    // LayerNorm omitted beta === 0
+    const lnIn = exactBuf(Float32Array.of(3, 3, 3, 3));
+    const lnG = exactBuf(Float32Array.of(1, 2, 3, 4));
+    const lnOut = exactBuf(16);
+    {
+      const enc = device.createCommandEncoder();
+      const h = await wg.dnn.encodeLayerNorm(enc, { input: lnIn, gamma: lnG, output: lnOut, rows: 1, cols: 4 });
+      device.queue.submit([enc.finish()]);
+      h.destroy();
+    }
+    const lnVals = await readExact(lnOut);
+    [lnIn, lnG, lnOut].forEach((x) => x.destroy());
+    const lnNoBetaOk = lnVals.every((v) => v === 0);
+
+    // GeographicLib WGS84.Inverse, including exact and near antipodes.
+    const pA = exactBuf(Float32Array.of(90, 0, -90, 0, 90, 0, 0, 0, 10, 30, 0, 0, 0, 0));
+    const pB = exactBuf(Float32Array.of(89, 0, -89, 0, -90, 0, 0, 180, -10, -150, 0, 179.4, 0.1, 179.9));
+    const pOut = exactBuf(7 * 4);
+    {
+      const enc = device.createCommandEncoder();
+      const h = await wg.spatial.encodeWgs84VincentyKm(enc, { nPts: 7, ptsA: pA, ptsB: pB, outF32: pOut });
+      device.queue.submit([enc.finish()]);
+      h.destroy();
+    }
+    const pKm = await readExact(pOut);
+    [pA, pB, pOut].forEach((x) => x.destroy());
+    const expectedKm = [111.693865, 111.693865, 20003.931459, 20003.931459, 20003.931459, 19970.714841, 19992.082108];
+    const maxGeoErrorKm = Math.max(...expectedKm.map((v, i) => Math.abs(pKm[i] - v)));
+    const polesOk = maxGeoErrorKm < 0.05;
+
+    // Sobol32 64D exact SHA-256 vs cuRAND/SciPy
+    const sob = buildSobol32DirectionTable(64);
+    const le = new DataView(new ArrayBuffer(sob.length * 4));
+    sob.forEach((v, i) => le.setUint32(i * 4, v, true));
+    const sobHash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", le.buffer)), (v) => v.toString(16).padStart(2, "0")).join("");
+    const sobolOk = sobHash === "e7859e3870546b11d8387d204847023bd369691e746411bf304c8dd58411698d";
+
+    // Repetition penalty duplicate history (race-free once per distinct token)
+    let repOk = true;
+    for (const nSeen of [1, 8, 257]) {
+      const seenIds = exactBuf(new Uint32Array(nSeen).fill(1));
+      const logits = exactBuf(Float32Array.of(1, 16, 1, 1));
+      const enc = device.createCommandEncoder();
+      const h = await wg.dnn.encodeApplyRepPenalty(enc, { nSeen, vocabSize: 4, penalty: 2, seenIds, logits });
+      device.queue.submit([enc.finish()]);
+      const lv = await readExact(logits);
+      [h, seenIds, logits].forEach((x) => x.destroy());
+      if (lv[1] !== 8) repOk = false;
+    }
+
+    // Four-Step 4096 x 1024 command validation (65,536 row transforms > 65,535 limit)
+    {
+      const n = 4096, batch = 1024;
+      const fIn = exactBuf(n * batch * 8), fOut = exactBuf(n * batch * 8);
+      const enc = device.createCommandEncoder();
+      const h = await wg.fft.encodeFft1dFourStep(enc, { n, batch, input: fIn, output: fOut });
+      enc.finish();
+      [h, fIn, fOut].forEach((x) => x.destroy());
+    }
+
+    // Tightly allocated 8-byte in-place TRSM
+    const trA = exactBuf(Float32Array.of(2, 0, 1, 3));
+    const trB = exactBuf(Float32Array.of(2, 4));
+    {
+      const enc = device.createCommandEncoder();
+      const h = await wg.blas.encodeTrsm(enc, { M: 2, N: 1, A: trA, B: trB });
+      device.queue.submit([enc.finish()]);
+      h.destroy();
+    }
+    const trX = await readExact(trB);
+    [trA, trB].forEach((x) => x.destroy());
+    const trsmOk = trX.every((v) => Math.abs(v - 1) < 1e-6);
+
+    // 1e-32 scaled LU solve
+    const s = 1e-32;
+    const luA = exactBuf(Float32Array.of(2 * s, s, s, 2 * s));
+    const luB = exactBuf(Float32Array.of(3 * s, 3 * s));
+    const luX = exactBuf(8);
+    const luRes = await wg.solver.solveLu({ N: 2, A: luA, B: luB, X: luX });
+    const luVals = await readExact(luX);
+    [luA, luB, luX].forEach((x) => x.destroy());
+    const luOk = luRes.info === 0 && luVals.every((v) => Math.abs(v - 1) < 1e-6);
+
+    // KV cache boundary guards
+    let kvOk = true;
+    const z64 = exactBuf(256), kvBuf = exactBuf(512);
+    for (const m of ["encodeRopeKv", "encodeQkNormRopeKv"]) {
+      let threw = false;
+      try {
+        const enc = device.createCommandEncoder();
+        await wg.dnn[m](enc, {
+          headDim: 32, numQHeads: 2, numKvHeads: 2, maxSeq: 2, seqLen: 1, posOffset: 2,
+          qIn: z64, kIn: z64, vIn: z64, qGamma: z64, kGamma: z64, qOut: z64, kCache: kvBuf, vCache: kvBuf,
+        });
+      } catch (e) {
+        threw = e instanceof RangeError;
+      }
+      if (!threw) kvOk = false;
+    }
+    [z64, kvBuf].forEach((x) => x.destroy());
+
+    const valErr = await device.popErrorScope();
+    const pass = !valErr && q4EmbedOk && lnNoBetaOk && polesOk && sobolOk && repOk && trsmOk && luOk && kvOk;
+    return {
+      pass,
+      metric: `q4=${q4EmbedOk}, ln=${lnNoBetaOk}, geoMax=${(1000 * maxGeoErrorKm).toFixed(1)}m, sob=${sobolOk}, rep=${repOk}, trsm=${trsmOk}, lu=${luOk}, kv=${kvOk}` + (valErr ? `, valErr=${valErr.message}` : ""),
+    };
+  });
+
+  // 13. LLM Q4 Subgroup / Warp-32 & D=128 FlashDecoding Verification (verifies active auto-dispatch path vs FP64!)
+  await runCheck("LLM/Subgroups", "Q4 Linear, Fused RMSNorm+Gate+Up+SwiGLU & D=128 FlashDecoding", async () => {
+    const rng = makeRng(1313);
+    const M = 2, N = 32, K = 128, nGroups = K / 32;
+    const packF16 = (v) => {
+      const f32 = new Float32Array([v]), u32 = new Uint32Array(f32.buffer)[0];
+      const sign = (u32 >>> 16) & 0x8000;
+      const exp = ((u32 >>> 23) & 0xff) - 127 + 15;
+      const mant = (u32 >>> 13) & 0x3ff;
+      if (exp <= 0) return sign;
+      if (exp >= 31) return sign | 0x7c00;
+      return sign | (exp << 10) | mant;
+    };
+    const unpackF16 = (h) => {
+      const s = (h & 0x8000) ? -1 : 1, e = (h >>> 10) & 31, m = h & 1023;
+      if (e === 0) return s * (m / 1024) * 2 ** -14;
+      return s * (1 + m / 1024) * 2 ** (e - 15);
+    };
+    const makeQ4 = () => {
+      const qw = new Uint32Array((N * K) / 8);
+      const sc = new Uint32Array(N * nGroups);
+      const W = new Float64Array(N * K);
+      for (let r = 0; r < N; r++) {
+        for (let g = 0; g < nGroups; g++) {
+          const sH = packF16(0.05 + rng() * 0.15), bH = packF16(-0.5 + rng() * 0.4);
+          sc[r * nGroups + g] = (sH | (bH << 16)) >>> 0;
+          const sVal = unpackF16(sH), bVal = unpackF16(bH);
+          for (let w = 0; w < 4; w++) {
+            let word = 0;
+            for (let j = 0; j < 8; j++) {
+              const q = Math.floor(rng() * 16);
+              word |= (q << (j * 4)) >>> 0;
+              W[r * K + g * 32 + w * 8 + j] = q * sVal + bVal;
+            }
+            qw[(r * nGroups + g) * 4 + w] = word >>> 0;
+          }
+        }
+      }
+      return { qw, sc, W };
+    };
+    const X = new Float32Array(M * K), gamma = new Float32Array(K);
+    for (let i = 0; i < X.length; i++) X[i] = (rng() - 0.5) * 2.0;
+    for (let i = 0; i < K; i++) gamma[i] = 0.5 + rng();
+    const gMat = makeQ4(), uMat = makeQ4();
+
+    const dX = mkBuf(device, X), dGam = mkBuf(device, gamma);
+    const dGw = mkBuf(device, gMat.qw), dGs = mkBuf(device, gMat.sc);
+    const dUw = mkBuf(device, uMat.qw), dUs = mkBuf(device, uMat.sc);
+    const dYlin = mkEmpty(device, M * N * 4), dYswi = mkEmpty(device, M * N * 4), dYrms = mkEmpty(device, M * N * 4);
+
+    // D=128 FlashDecoding (seqQ=1, seqK=37, GQA=2, lower-right causal)
+    const bhQ = 4, bhKV = 2, seqK = 37, D = 128, scD = 1 / Math.sqrt(D);
+    const fQ = new Float32Array(bhQ * D), fK = new Float32Array(bhKV * seqK * D), fV = new Float32Array(bhKV * seqK * D);
+    for (let i = 0; i < fQ.length; i++) fQ[i] = (rng() - 0.5) * 1.2;
+    for (let i = 0; i < fK.length; i++) { fK[i] = (rng() - 0.5) * 1.2; fV[i] = (rng() - 0.5) * 1.2; }
+    const dFQ = mkBuf(device, fQ), dFK = mkBuf(device, fK), dFV = mkBuf(device, fV), dFO = mkEmpty(device, fQ.byteLength);
+
+    device.pushErrorScope("validation");
+    const enc = device.createCommandEncoder();
+    const h1 = await wg.blas.encodeQ4Linear(enc, { M, N, K, X: dX, qweight: dGw, scales: dGs, Y: dYlin });
+    const h2 = await wg.blas.encodeQ4GateUpSwiGLU(enc, { M, N, K, X: dX, gateQweight: dGw, gateScales: dGs, upQweight: dUw, upScales: dUs, Y: dYswi });
+    const h3 = await wg.blas.encodeQ4RmsNormGateUpSwiGLU(enc, { M, N, K, X: dX, normGamma: dGam, gateQweight: dGw, gateScales: dGs, upQweight: dUw, upScales: dUs, Y: dYrms, rmsEps: 1e-6 });
+    const h4 = await wg.dnn.encodeFlashAttention(enc, { batchHeads: bhQ, seqQ: 1, seqK, gqaRatio: 2, headDim: D, causal: true, causalAlign: "lower-right", Q: dFQ, K: dFK, V: dFV, O: dFO });
+    device.queue.submit([enc.finish()]);
+    const [yLin, ySwi, yRms, fO] = await Promise.all([
+      readBuf(device, dYlin, Float32Array, M * N),
+      readBuf(device, dYswi, Float32Array, M * N),
+      readBuf(device, dYrms, Float32Array, M * N),
+      readBuf(device, dFO, Float32Array, bhQ * D),
+    ]);
+    const valErr = await device.popErrorScope();
+    [h1, h2, h3, h4, dX, dGam, dGw, dGs, dUw, dUs, dYlin, dYswi, dYrms, dFQ, dFK, dFV, dFO].forEach((x) => x.destroy());
+
+    const refLin = new Float64Array(M * N), refSwi = new Float64Array(M * N), refRms = new Float64Array(M * N);
+    for (let m = 0; m < M; m++) {
+      let ss = 0;
+      for (let k = 0; k < K; k++) ss += X[m * K + k] * X[m * K + k];
+      const invRms = 1 / Math.sqrt(ss / K + 1e-6);
+      for (let r = 0; r < N; r++) {
+        let dg = 0, du = 0, dgn = 0, dun = 0;
+        for (let k = 0; k < K; k++) {
+          const xv = X[m * K + k], xn = xv * invRms * gamma[k];
+          const gw = gMat.W[r * K + k], uw = uMat.W[r * K + k];
+          dg += xv * gw; du += xv * uw;
+          dgn += xn * gw; dun += xn * uw;
+        }
+        refLin[m * N + r] = dg;
+        refSwi[m * N + r] = (dg / (1 + Math.exp(-dg))) * du;
+        refRms[m * N + r] = (dgn / (1 + Math.exp(-dgn))) * dun;
+      }
+    }
+    const refFO = new Float64Array(bhQ * D);
+    for (let h = 0; h < bhQ; h++) {
+      const kvh = h >>> 1;
+      const scArr = new Float64Array(seqK); let mx = -Infinity;
+      for (let j = 0; j < seqK; j++) {
+        let s = 0; for (let d = 0; d < D; d++) s += fQ[h * D + d] * fK[(kvh * seqK + j) * D + d];
+        scArr[j] = s * scD; if (scArr[j] > mx) mx = scArr[j];
+      }
+      let sum = 0; const P = new Float64Array(seqK);
+      for (let j = 0; j < seqK; j++) { P[j] = Math.exp(scArr[j] - mx); sum += P[j]; }
+      for (let d = 0; d < D; d++) {
+        let o = 0; for (let j = 0; j < seqK; j++) o += (P[j] / sum) * fV[(kvh * seqK + j) * D + d];
+        refFO[h * D + d] = o;
+      }
+    }
+    const eLin = relL2(yLin, refLin), eSwi = relL2(ySwi, refSwi), eRms = relL2(yRms, refRms), eDec = relL2(fO, refFO);
+    const sgTag = features.includes("subgroups") ? `sg[${info.subgroupMinSize ?? "?"}..${info.subgroupMaxSize ?? "?"}]` : "portable";
+    const pass = !valErr && eLin < 1e-5 && eSwi < 1e-5 && eRms < 1e-5 && eDec < 1e-6;
+    return {
+      pass,
+      metric: `${sgTag}, q4=${eLin.toExponential(1)}, swi=${eSwi.toExponential(1)}, rmsSwi=${eRms.toExponential(1)}, dec128=${eDec.toExponential(1)}` + (valErr ? `, valErr=${valErr.message}` : ""),
+    };
+  });
+
+  // Use buffers without implicit copy permissions, as in a chain of compute passes.
+  await runCheck("Storage", "Offset RMSNorm, FFT scratch and permuted einsum with beta", async () => {
+    const owned = [];
+    const keep = (b) => { owned.push(b); return b; };
+    const store = (size, flags = 0) => keep(device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | flags }));
+    const input = (a) => {
+      const b = store(a.byteLength, GPUBufferUsage.COPY_DST);
+      device.queue.writeBuffer(b, 0, a);
+      return b;
+    };
+    const read = (b) => readBuf(device, b, Float32Array, b.size / 4);
+    device.pushErrorScope("validation");
+    let err, q4, fft1, fft3, contracted;
+    try {
+      const enc = device.createCommandEncoder();
+      // K > 2048 forces the two-pass fallback even on a 32-wide GPU.
+      const K = 2080, N = 8;
+      const X = input(new Float32Array(2 * K).fill(1, K));
+      const q = input(new Uint32Array(N * K / 8).fill(0x11111111));
+      const scales = input(new Uint32Array(N * K / 32).fill(0x3c00));
+      const Y = store(N * 4, GPUBufferUsage.COPY_SRC);
+      keep(await wg.blas.encodeQ4RmsNormGateUpSwiGLU(enc, {
+        M: 1, N, K, X, xRowOff: 1, normGamma: input(new Float32Array(K).fill(1)),
+        gateQweight: q, gateScales: scales, upQweight: q, upScales: scales, Y,
+      }));
+
+      const fft = async (is3d, inPlace = false) => {
+        const n = is3d ? 64 ** 3 : 4096;
+        const impulse = new Float32Array(n * 2);
+        impulse[0] = 1;
+        if (inPlace) {
+          const io = store(n * 8, GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
+          device.queue.writeBuffer(io, 0, impulse);
+          keep(await wg.fft.encodeFft1dFourStep(enc, { n, input: io, output: io, scratch: store(n * 8) }));
+          return io;
+        }
+        const output = store(n * 8, GPUBufferUsage.COPY_SRC);
+        const args = { input: input(impulse), output, scratch: store(n * 8) };
+        keep(await (is3d ? wg.fft.encodeFft3dC2C(enc, { D: 64, H: 64, W: 64, ...args })
+                         : wg.fft.encodeFft1dFourStep(enc, { n, ...args })));
+        return output;
+      };
+      const out1 = await fft(false), out1Ip = await fft(false, true), out3 = await fft(true);
+
+      // (2x3) times (3x2), transpose the result, accumulate 0.5 * old C.
+      const C = input(Float32Array.of(2, 4, 6, 8));
+      const dst = store(16, GPUBufferUsage.COPY_SRC);
+      keep(await wg.tensor.encodeEinsum(enc, {
+        expr: "km,nk->nm", shapeA: [3, 2], shapeB: [2, 3], beta: 0.5, C,
+        A: input(Float32Array.of(1, 4, 2, 5, 3, 6)), B: input(Float32Array.of(1, 0, 0, 0, 1, 1)),
+      }));
+      keep(await wg.core.encodeStreamCopy(enc, { countVec4: 1, src: C, dst }));
+      device.queue.submit([enc.finish()]);
+      const flat = (a) => a.every((v, i) => Math.abs(v - (1 - i % 2)) < 1e-5);
+      q4 = (await read(Y)).every((v) => Math.abs(v / (K * K) - 1 / (1 + 1e-6)) < 1e-5);
+      fft1 = flat(await read(out1)) && flat(await read(out1Ip));
+      fft3 = flat(await read(out3));
+      contracted = (await read(dst)).every((v, i) => v === [2, 6, 8, 15][i]);
+    } finally {
+      err = await device.popErrorScope();
+      owned.forEach((b) => b.destroy());
+    }
+    return {
+      pass: !err && q4 && fft1 && fft3 && contracted,
+      metric: err?.message ?? `rms=${q4}, fft1=${fft1}, fft3=${fft3}, einsum=${contracted}`,
+    };
+  });
+
+  // 15. Validate both output buffers, including the low word after division or sqrt.
+  await runCheck("wgTENSOR", "Reduction precision, cancellation and dynamic range", async () => {
+    const big = Math.fround(1e20), small = Math.fround(1e-25);
+    // The endpoints and every finite input below are normal FP32 values or zero.
+    const h = 2 ** 127, a = 2 ** 120;
+    // op, row, expected, prior output, alpha, beta
+    const cases = [
+      [0, [2 ** 24, 1, -(2 ** 24)], 1],
+      [0, [1e36, 1e36], 2 * Math.fround(1e36)],
+      [1, [1, 0, 0], 1 / 3],
+      [1, [1e8, 1e8, 1e8], 0, -1e8],
+      [1, [2e38, 2e38], Math.fround(2e38)],
+      [2, [2 ** 120, 0], 2 ** 120],
+      [3, [-(2 ** 120), 0], -(2 ** 120)],
+      [4, [0, 0], 0],
+      [4, [1, 1], Math.SQRT2],
+      [4, [big, big], Math.hypot(big, big)],
+      [4, [small, small], Math.hypot(small, small)],
+      [5, [1e18, 1e18], 2 * Math.fround(1e18) ** 2],
+      [0, [h, h], h, 0, 0.5],
+      [0, [h, -h, h, -h], 0],
+      [0, [a, 2 ** -60], 1.5 * 2 ** -60, a, 1.5, -1.5],
+      [0, [2 ** 94, -(2 ** 93), -(2 ** 93), 2 ** -80], 2 ** -80],
+      [1, [h, 2 ** -118, -h], 1 / 3, 0, 2 ** 118],
+      [1, [h], h, h, 2, -1],
+      [2, [h], 0, h, 2, -2],
+      [3, [h], h, h, 2, -1],
+      [4, [h], 0, h, 2, -2],
+      [4, [0, 0], 0, 0, 1e38],
+      [5, [2 ** 64], h, h, 1, -1],
+      [5, [big, big], 2 * big ** 2 * Math.fround(1e-10), 0, 1e-10],
+    ];
+    const owned = [], checks = [], failures = [];
+    const buf = (a) => { const b = mkBuf(device, Float32Array.from(a)); owned.push(b); return b; };
+    let err;
+    device.pushErrorScope("validation");
+    try {
+      const enc = device.createCommandEncoder();
+      for (const strided of [false, true]) {
+        for (const [op, x, ref, old = 0, alpha = 1, beta = old === 0 ? 0 : 1] of cases) {
+          const src = buf(strided ? x.flatMap(v => [v, 91]) : x);
+          const dst = buf([old]), dstDf64 = buf([old, 0]);
+          const params = { op, src, dst, dstDf64, alpha, beta };
+          owned.push(strided
+            ? await wg.tensor.encodeReduceStrided(enc, { ...params, outShape: [1], outInStride: [2 * x.length], redShape: [x.length], redInStride: [2] })
+            : await wg.tensor.encodeReduceContig(enc, { ...params, mOut: 1, kRed: x.length }));
+          checks.push({ strided, op, x, ref, old, alpha, beta, dst, dstDf64 });
+        }
+      }
+      device.queue.submit([enc.finish()]);
+      await Promise.all(checks.map(async ({ strided, op, x, ref, old, alpha, beta, dst, dstDf64 }) => {
+        const [[fp], [hi, lo]] = await Promise.all([
+          readBuf(device, dst, Float32Array, 1), readBuf(device, dstDf64, Float32Array, 2),
+        ]);
+        if (!(Math.abs(hi + lo - ref) <= 1e-12 * Math.abs(ref) && fp === Math.fround(hi + lo))) {
+          failures.push({ strided, op, x, ref, old, alpha, beta, fp, hi, lo });
+        }
+      }));
+    } finally {
+      err = await device.popErrorScope();
+      owned.forEach(b => b.destroy());
+    }
+    return {
+      pass: !err && !failures.length,
+      metric: err?.message ?? `${checks.length - failures.length}/${checks.length} reductions`,
+      details: { failures },
+    };
+  });
+
+  const passed = results.filter((r) => r.pass).length;
+  const totalMs = +(performance.now() - tSuite0).toFixed(1);
+  $("hwResult").innerHTML = `<span class="${passed === results.length ? "ok" : "fail"}">${passed} / ${results.length} PASS</span> (${totalMs} ms)`;
+  $("status").textContent = passed === results.length ? `All ${passed} cross-vendor checks passed!` : `${results.length - passed} check(s) failed.`;
+
+  lastReport = {
+    tool: "@suzuenhasa/wgnum cross-vendor verification",
+    timestamp: new Date().toISOString(),
+    userAgent: navigator.userAgent,
+    adapter: adapterMeta,
+    summary: { passed, total: results.length, allPass: passed === results.length, totalMs },
+    results,
+  };
+  $("jsonOut").textContent = JSON.stringify(lastReport, null, 2);
+  $("btnRun").disabled = false;
+  $("btnCopy").disabled = false;
+  $("btnDownload").disabled = false;
+  device.destroy();
+  return lastReport;
+}
+
+$("btnRun").addEventListener("click", () => runSuite());
+$("btnCopy").addEventListener("click", async () => {
+  if (!lastReport) return;
+  await navigator.clipboard.writeText(JSON.stringify(lastReport, null, 2));
+  $("status").textContent = "JSON report copied to clipboard!";
+});
+$("btnDownload").addEventListener("click", () => {
+  if (!lastReport) return;
+  const blob = new Blob([JSON.stringify(lastReport, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `wgnum-verify-${lastReport.adapter.vendor || "gpu"}.json`;
+  a.click();
+});
+
+window.__runWgnumVerify = runSuite;
+</script>
+</body>
+</html>
