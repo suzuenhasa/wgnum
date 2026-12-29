@@ -9,6 +9,8 @@ export const SHADER_MANIFEST = {
     trig_exact:       { path: "core/trig_exact.wgsl",       entryPoints: [], library: true },
     df64_trig:        { path: "core/df64_trig.wgsl",        entryPoints: [], library: true, prepend: ["core/df64.wgsl"] },
     trig_exact_batch: { path: "core/trig_exact_batch.wgsl", entryPoints: ["trig_f32_sincos", "trig_f32_atan2", "trig_f32_asin_acos", "trig_df64_sincos", "trig_df64_atan2", "trig_df64_asin_acos"], prepend: ["core/df64.wgsl", "core/trig_exact.wgsl", "core/df64_trig.wgsl"] },
+    tf72:             { path: "core/tf72.wgsl",             entryPoints: [], library: true, prepend: ["core/df64.wgsl"] },
+    tf72_ops:         { path: "core/tf72_ops.wgsl",         entryPoints: ["tf72_arith_batch", "tf72_dot_pass1", "tf72_gemm", "tf72_potrf_solve"], prepend: ["core/df64.wgsl", "core/tf72.wgsl"] },
     df64_canary:      { path: "core/df64_canary.wgsl",      entryPoints: ["main"], prepend: ["core/df64.wgsl"] },
     stream_copy:      { path: "core/stream_copy.wgsl",      entryPoints: ["main"] },
     exclusive_scan:   { path: "core/exclusive_scan_u32.wgsl", entryPoints: ["scan_local", "add_offsets"] },
@@ -27,6 +29,7 @@ export const SHADER_MANIFEST = {
     strsm_rlt_diag:   { path: "blas/strsm_rlt_diag.wgsl",   entryPoints: ["main"] },
     q4_linear:        { path: "blas/q4_linear.wgsl",        entryPoints: ["q4_gemv", "q4_gate_up_swiglu", "q4_gemm", "q4_embed"] },
     q4_linear_subgroups: { path: "blas/q4_linear_subgroups.wgsl", entryPoints: ["q4_gemv_sg", "q4_gate_up_swiglu_sg", "q4_gemv_w32_sg", "q4_gemv_w32_r8_sg", "q4_gate_up_swiglu_w32_sg", "q4_rmsnorm_gate_up_swiglu_w32_sg"], optionalFeature: "subgroups" },
+    hgemm_f16:        { path: "blas/hgemm_f16.wgsl",        entryPoints: ["cast_f32_to_f16", "cast_f16_to_f32", "hgemm_nn_f16", "hgemm_general_f16"], optionalFeature: "shader-f16" },
   },
   solver: {
     polar3x3_batched: { path: "solver/polar3x3_batched.wgsl", entryPoints: ["main"] },
@@ -65,6 +68,7 @@ export const SHADER_MANIFEST = {
     fft_2d_c2c:       { path: "fft/fft_2d_c2c.wgsl",        entryPoints: ["transpose_c2c", "transpose_twiddle_c2c"] },
     fft_1d_df64:      { path: "fft/fft_1d_df64.wgsl",       entryPoints: ["main"], prepend: ["core/df64.wgsl"] },
     fft_bluestein:    { path: "fft/fft_bluestein.wgsl",     entryPoints: ["bluestein_prep_a", "bluestein_prep_b", "bluestein_cmul", "bluestein_post"] },
+    fft_1d_c2c_f16:   { path: "fft/fft_1d_c2c_f16.wgsl",    entryPoints: ["fft_1d_f16_smem"], optionalFeature: "shader-f16" },
   },
   rand: {
     philox4x32:       { path: "rand/philox4x32.wgsl",       entryPoints: ["philox_u32", "philox_uniform", "philox_uniform_df64", "philox_normal", "philox_lognormal", "philox_poisson", "philox_gamma_exp"] },
@@ -86,6 +90,7 @@ export const SHADER_MANIFEST = {
     activation:       { path: "dnn/activation.wgsl",        entryPoints: ["main"] },
     flash_attention:  { path: "dnn/flash_attention.wgsl",   entryPoints: ["main", "fa2_d32", "fa2_d64", "fa2_d128", "fa2_d32_lse", "fa2_d64_lse", "fa2_d128_lse", "fa2_d32_decode", "fa2_d64_decode", "fa2_d128_decode"] },
     flash_attention_subgroups: { path: "dnn/flash_attention_subgroups.wgsl", entryPoints: ["fa2_d128_decode_w32_sg"], optionalFeature: "subgroups" },
+    flash_attention_f16: { path: "dnn/flash_attention_f16.wgsl", entryPoints: ["fa2_f16_d32", "fa2_f16_d64", "fa2_f16_d128"], optionalFeature: "shader-f16" },
     dnn_training:     { path: "dnn/dnn_training.wgsl",      entryPoints: ["layernorm_backward_dx", "layernorm_backward_dgb", "swiglu_backward", "pool2d_backward", "batchnorm2d_backward_dgb", "batchnorm2d_backward_dx", "dropout_fwd_bwd", "fa2_bwd_dq", "fa2_bwd_dkv"] },
     rope_kv:          { path: "dnn/rope_kv.wgsl",           entryPoints: ["rope_kv_scatter", "head_merge", "apply_rep_penalty", "apply_rep_penalty_distinct", "logit_argmax_reduce", "qk_norm_rope_kv"] },
   },

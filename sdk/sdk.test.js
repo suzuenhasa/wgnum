@@ -13,6 +13,18 @@ import {
   parseEinsumPlan,
   bvhBufferSizes,
   computeMeshBounds,
+  f32ToF16Bits,
+  f16BitsToF32,
+  packF16Array,
+  unpackF16Array,
+  rationalToTf72,
+  decimalToTf72,
+  f64ToTf72,
+  tf72ToF64,
+  tf72ToExactRational,
+  tf72ToDecimal,
+  packTf72Array,
+  unpackTf72Array,
   createWgNum,
 } from "./index.js";
 
@@ -785,5 +797,77 @@ describe("@suzuenhasa/wgnum SDK integrity & math helpers", () => {
     (await wgW32.core.encodeDf64AsinAcos(enc32, { n: 256, input: mk(2048), output: mk(4096) })).destroy();
     expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/trig_exact_batch:trig_df64_asin_acos");
     await expect(wgW32.core.encodeDf64Sincos(enc32, { n: 64, input: mk(512), output: mk(64) })).rejects.toThrow(RangeError);
+
+    // 11. IEEE-754 FP16 host packers & feature-gated shader-f16 dispatch (HGEMM, FlashAttention-2, FFT)
+    expect(f32ToF16Bits(0)).toBe(0x0000);
+    expect(f32ToF16Bits(-0)).toBe(0x8000);
+    expect(f32ToF16Bits(1.0)).toBe(0x3c00);
+    expect(f32ToF16Bits(-2.0)).toBe(0xc000);
+    expect(f32ToF16Bits(65504.0)).toBe(0x7bff);
+    expect(f32ToF16Bits(Infinity)).toBe(0x7c00);
+    expect(f16BitsToF32(0x0001)).toBe(2 ** -24);
+    expect(f16BitsToF32(0x3c00)).toBe(1.0);
+    const f16Vals = new Float32Array([-3.5, 0, 0.125, 1.5, 1024, 65504]);
+    expect(Array.from(unpackF16Array(packF16Array(f16Vals)))).toEqual(Array.from(f16Vals));
+
+    // Device WITHOUT shader-f16 rejects FP16 encoders cleanly
+    expect(wgW32.hasF16).toBe(false);
+    await expect(wgW32.blas.encodeHgemm(enc32, { M: 16, N: 16, K: 16, A: mk(512), B: mk(512), C: mk(512) })).rejects.toThrow(/shader-f16/);
+    await expect(wgW32.dnn.encodeFlashAttentionF16(enc32, { batchHeads: 1, seqQ: 8, seqK: 8, headDim: 64, Q: mk(1024), K: mk(1024), V: mk(1024), O: mk(1024) })).rejects.toThrow(/shader-f16/);
+    await expect(wgW32.fft.encodeFft1dC2CF16(enc32, { n: 64, batch: 1, input: mk(256), output: mk(256) })).rejects.toThrow(/shader-f16/);
+
+    // Device WITH shader-f16 dispatches aligned HGEMM -> hgemm_nn_f16 (BM=128, BN=128, BK=32), irregular -> hgemm_general_f16
+    const f16Mock = makeMock(["shader-f16"]);
+    const wgF16 = createWgNum(f16Mock.device, { loadShaderText, useFma: true });
+    const encF16 = f16Mock.device.createCommandEncoder();
+    expect(wgF16.hasF16).toBe(true);
+    (await wgF16.blas.encodeCastF32ToF16(encF16, { n: 65536 * 256, input: mk(65536 * 256 * 4), output: mk(65536 * 256 * 2) })).destroy();
+    expect(f16Mock.dispatchedPipes.at(-1)).toBe("wgnum:blas/hgemm_f16:cast_f32_to_f16");
+    expect(f16Mock.dispatchedGrids.at(-1)).toEqual([32768, 2, 1]);
+    (await wgF16.blas.encodeCastF16ToF32(encF16, { n: 1024, input: mk(2048), output: mk(4096) })).destroy();
+    expect(f16Mock.dispatchedPipes.at(-1)).toBe("wgnum:blas/hgemm_f16:cast_f16_to_f32");
+
+    (await wgF16.blas.encodeHgemm(encF16, { M: 256, N: 256, K: 128, A: mk(256 * 128 * 2), B: mk(128 * 256 * 2), C: mk(256 * 256 * 2) })).destroy();
+    expect(f16Mock.dispatchedPipes.at(-1)).toBe("wgnum:blas/hgemm_f16:hgemm_nn_f16");
+    expect(f16Mock.dispatchedGrids.at(-1)).toEqual([2, 2, 1]);
+
+    (await wgF16.blas.encodeHgemm(encF16, { M: 17, N: 19, K: 13, A: mk(1024), B: mk(1024), C: mk(1024), transB: true })).destroy();
+    expect(f16Mock.dispatchedPipes.at(-1)).toBe("wgnum:blas/hgemm_f16:hgemm_general_f16");
+    expect(f16Mock.dispatchedGrids.at(-1)).toEqual([2, 2, 1]);
+
+    for (const d of [32, 64, 128]) {
+      (await wgF16.dnn.encodeFlashAttentionF16(encF16, { batchHeads: 4, seqQ: 64, seqK: 64, headDim: d, Q: mk(4 * 64 * d * 2), K: mk(4 * 64 * d * 2), V: mk(4 * 64 * d * 2), O: mk(4 * 64 * d * 2) })).destroy();
+      expect(f16Mock.dispatchedPipes.at(-1)).toBe(`wgnum:dnn/flash_attention_f16:fa2_f16_d${d}`);
+    }
+    (await wgF16.fft.encodeFft1dC2CF16(encF16, { n: 256, batch: 65537, input: mk(65537 * 256 * 4), output: mk(65537 * 256 * 4) })).destroy();
+    expect(f16Mock.dispatchedPipes.at(-1)).toBe("wgnum:fft/fft_1d_c2c_f16:fft_1d_f16_smem");
+    expect(f16Mock.dispatchedGrids.at(-1)).toEqual([32769, 2, 1]);
+
+    // 12. 72-bit Triple-Float (tf72) exact BigInt packers (> 21 decimal digits!) & GPU dispatch contracts
+    const piStr = "3.14159265358979323846264338";
+    const piTf = decimalToTf72(piStr);
+    const piDec = tf72ToDecimal(piTf[0], piTf[1], piTf[2], 22);
+    expect(piDec.startsWith("3.14159265358979323846")).toBe(true); // 21+ exact digits (exceeds f64's 16!)
+    const seventh = rationalToTf72(1n, 7n);
+    const seventhRat = tf72ToExactRational(seventh[0], seventh[1], seventh[2]);
+    // Verify |7 * (num * 2^exp2) - 1| < 1e-21 in exact BigInt!
+    const scaled7 = (seventhRat.num * 7n) - (1n << BigInt(-seventhRat.exp2));
+    const absScaled7 = scaled7 < 0n ? -scaled7 : scaled7;
+    expect(Number((absScaled7 * (10n ** 24n)) >> BigInt(-seventhRat.exp2)) / 1e24).toBeLessThan(1e-21);
+    const f64Pi = f64ToTf72(Math.PI);
+    expect(tf72ToF64(f64Pi[0], f64Pi[1], f64Pi[2])).toBe(Math.PI);
+    const packedTf = packTf72Array([piTf, seventh]);
+    expect(packedTf.length).toBe(8);
+    expect(unpackTf72Array(packedTf)).toEqual([piTf, seventh]);
+
+    (await wgW32.core.encodeTf72Arith(enc32, { n: 64, op: "mul", a: mk(1024), b: mk(1024), out: mk(1024) })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/tf72_ops:tf72_arith_batch");
+    (await wgW32.core.encodeTf72DotPass1(enc32, { n: 512, a: mk(512 * 16), b: mk(512 * 16), partials: mk(64) })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/tf72_ops:tf72_dot_pass1");
+    (await wgW32.core.encodeTf72Gemm(enc32, { M: 16, N: 16, K: 16, A: mk(4096), B: mk(4096), C: mk(4096) })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/tf72_ops:tf72_gemm");
+    (await wgW32.core.encodeTf72PotrfSolve(enc32, { n: 14, A: mk(14 * 14 * 16), b: mk(14 * 16), L: mk(14 * 14 * 16), x: mk(14 * 16), status: mk(16) })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/tf72_ops:tf72_potrf_solve");
+    await expect(wgW32.core.encodeTf72PotrfSolve(enc32, { n: 33, A: mk(33 * 33 * 16), b: mk(33 * 16), L: mk(33 * 33 * 16), x: mk(33 * 16), status: mk(16) })).rejects.toThrow(RangeError);
   });
 });

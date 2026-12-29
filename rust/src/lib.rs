@@ -1,9 +1,10 @@
 //! `wgnum` — Zero-Dependency, Cross-Vendor Pure-WGSL GPU Numerics Library
 //!
-//! Embeds the exact same 87 `.wgsl` compute & render kernels verified across
+//! Embeds the exact same 92 `.wgsl` compute & render kernels verified across
 //! Dawn/DX12, Vulkan, and Apple Silicon Metal across all 10 CUDA-equivalent pillars
-//! (`wgBLAS`, `df64`, `wgSOLVER`, `wgSPARSE`, `wgFFT`, `wgThrust`, `wgRAND`,
-//! `wgTENSOR`, `wgDNN`, `wgGRAPH`, `wgSPATIAL` incl. triangle BVH raytracing) plus pure-Rust host helpers for
+//! (`wgBLAS` incl. FP16 HGEMM, `df64` + 72-bit `tf72`, `wgSOLVER`, `wgSPARSE`,
+//! `wgFFT` incl. FP16 C2C, `wgThrust`, `wgRAND`, `wgTENSOR`, `wgDNN` incl. FP16 FlashAttention-2,
+//! `wgGRAPH`, `wgSPATIAL` incl. triangle BVH raytracing) plus pure-Rust host helpers for
 //! `df64` packing/unpacking, exact FP64-split FFT twiddles, CUDA 12/13 `SELL-32` conversion,
 //! DAG Topological Level-Set analysis, 64D Joe–Kuo 6 `Sobol32` direction tables,
 //! and binary TTGT `einsum` planning.
@@ -14,6 +15,8 @@ pub mod core {
     pub const TRIG_EXACT_LIB: &str = include_str!("../shaders/core/trig_exact.wgsl");
     pub const DF64_TRIG_LIB: &str = include_str!("../shaders/core/df64_trig.wgsl");
     pub const TRIG_EXACT_BATCH_BODY: &str = include_str!("../shaders/core/trig_exact_batch.wgsl");
+    pub const TF72_LIB: &str = include_str!("../shaders/core/tf72.wgsl");
+    pub const TF72_OPS_BODY: &str = include_str!("../shaders/core/tf72_ops.wgsl");
     pub const DF64_CANARY_BODY: &str = include_str!("../shaders/core/df64_canary.wgsl");
     pub const STREAM_COPY: &str = include_str!("../shaders/core/stream_copy.wgsl");
     pub const EXCLUSIVE_SCAN_U32: &str = include_str!("../shaders/core/exclusive_scan_u32.wgsl");
@@ -33,6 +36,11 @@ pub mod core {
     /// Compose `df64.wgsl` + `trig_exact.wgsl` + `df64_trig.wgsl` with a downstream shader body.
     pub fn compose_df64_trig(body: &str) -> String {
         format!("{DF64_LIB}\n{TRIG_EXACT_LIB}\n{DF64_TRIG_LIB}\n{body}")
+    }
+
+    /// Compose `df64.wgsl` + `tf72.wgsl` (72-bit triple-float library) with any downstream `tf72` shader body.
+    pub fn compose_tf72(body: &str) -> String {
+        format!("{DF64_LIB}\n{TF72_LIB}\n{body}")
     }
 
     /// Prepare a WebGPU `enable subgroups;` WGSL shader for native `wgpu` / `naga`.
@@ -61,6 +69,7 @@ pub mod blas {
     pub const STRSM_RLT_DIAG: &str = include_str!("../shaders/blas/strsm_rlt_diag.wgsl");
     pub const Q4_LINEAR: &str = include_str!("../shaders/blas/q4_linear.wgsl");
     pub const Q4_LINEAR_SUBGROUPS: &str = include_str!("../shaders/blas/q4_linear_subgroups.wgsl");
+    pub const HGEMM_F16: &str = include_str!("../shaders/blas/hgemm_f16.wgsl");
 }
 
 /// `wgSOLVER` (`cuSOLVER` / LAPACK) dense & batched WGSL sources.
@@ -105,6 +114,7 @@ pub mod fft {
     pub const FFT_2D_C2C: &str = include_str!("../shaders/fft/fft_2d_c2c.wgsl");
     pub const FFT_1D_DF64_BODY: &str = include_str!("../shaders/fft/fft_1d_df64.wgsl");
     pub const FFT_BLUESTEIN: &str = include_str!("../shaders/fft/fft_bluestein.wgsl");
+    pub const FFT_1D_C2C_F16: &str = include_str!("../shaders/fft/fft_1d_c2c_f16.wgsl");
 }
 
 /// `wgRAND` (`cuRAND` pillar: bit-exact Philox4x32-10, Uniform/df64/Normal/LogNormal/Poisson/Gamma/Bernoulli/Binomial/Categorical, Sobol32 QMC).
@@ -132,6 +142,7 @@ pub mod dnn {
     pub const ACTIVATION: &str = include_str!("../shaders/dnn/activation.wgsl");
     pub const FLASH_ATTENTION: &str = include_str!("../shaders/dnn/flash_attention.wgsl");
     pub const FLASH_ATTENTION_SUBGROUPS: &str = include_str!("../shaders/dnn/flash_attention_subgroups.wgsl");
+    pub const FLASH_ATTENTION_F16: &str = include_str!("../shaders/dnn/flash_attention_f16.wgsl");
     pub const DNN_TRAINING: &str = include_str!("../shaders/dnn/dnn_training.wgsl");
     pub const ROPE_KV: &str = include_str!("../shaders/dnn/rope_kv.wgsl");
 }
@@ -177,6 +188,88 @@ pub fn f64_to_df64(x: f64) -> [f32; 2] {
     let hi = x as f32;
     let lo = (x - hi as f64) as f32;
     [hi, lo]
+}
+
+/// Split an IEEE-754 `f64` scalar into a 3-limb triple-float (`tf72`) `[x0, x1, x2]`.
+#[inline]
+pub fn f64_to_tf72(x: f64) -> [f32; 3] {
+    if !x.is_finite() || x == 0.0 {
+        return [x as f32, 0.0, 0.0];
+    }
+    let x0 = x as f32;
+    let r1 = x - x0 as f64;
+    let x1 = r1 as f32;
+    let x2 = (r1 - x1 as f64) as f32;
+    [x0, x1, x2]
+}
+
+/// Collapse a triple-float `[x0, x1, x2]` back to `f64`.
+#[inline]
+pub fn tf72_to_f64(x: [f32; 3]) -> f64 {
+    (x[0] as f64 + x[1] as f64) + x[2] as f64
+}
+
+/// Convert an `f32` to IEEE-754 binary16 bit pattern (`u16`, round-to-nearest-even).
+pub fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return if mant != 0 { sign | 0x7e00 | ((mant >> 13) as u16) | 1 } else { sign | 0x7c00 };
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased >= -14 {
+        let h_exp = ((unbiased + 15) as u16) << 10;
+        let half_mant = (mant >> 13) as u16;
+        let round_bit = (mant >> 12) & 1;
+        let sticky = mant & 0x0fff;
+        let mut res = sign | h_exp | half_mant;
+        if round_bit != 0 && (sticky != 0 || (half_mant & 1) != 0) {
+            res = res.wrapping_add(1);
+        }
+        return res;
+    }
+    if unbiased >= -25 {
+        let full_mant = 0x0080_0000 | mant;
+        let shift = (-14 - unbiased + 13) as u32;
+        let sub_mant = (full_mant >> shift) as u16;
+        let rem = full_mant & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let mut res = sign | sub_mant;
+        if rem > half || (rem == half && (sub_mant & 1) != 0) {
+            res = res.wrapping_add(1);
+        }
+        return res;
+    }
+    sign
+}
+
+/// Convert an IEEE-754 binary16 bit pattern (`u16`) back to an exact `f32`.
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = if (h & 0x8000) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let mant = (h & 0x03ff) as u32;
+    if exp == 0 {
+        return sign * (mant as f32) * 2.0f32.powi(-24);
+    }
+    if exp == 31 {
+        return if mant == 0 { sign * f32::INFINITY } else { f32::NAN };
+    }
+    sign * (1.0 + (mant as f32) / 1024.0) * 2.0f32.powi(exp - 15)
+}
+
+/// Pack an `f32` slice into IEEE-754 binary16 `Vec<u16>`.
+pub fn pack_f16_array(src: &[f32]) -> Vec<u16> {
+    src.iter().copied().map(f32_to_f16_bits).collect()
+}
+
+/// Unpack an IEEE-754 binary16 `u16` slice back into `Vec<f32>`.
+pub fn unpack_f16_array(src: &[u16]) -> Vec<f32> {
+    src.iter().copied().map(f16_bits_to_f32).collect()
 }
 
 /// Pack a slice of `f64` values into an interleaved `df64` `Vec<f32>` (`[hi0, lo0, hi1, lo1, ...]`).
@@ -621,27 +714,34 @@ mod tests {
     }
 
     #[test]
-    fn all_87_wgsl_shader_files_parse_and_validate_with_naga() {
+    fn all_92_wgsl_shader_files_parse_and_validate_with_naga() {
         let df64_canary = core::compose_df64(core::DF64_CANARY_BODY);
         let df64_trig_lib = core::compose_df64(core::DF64_TRIG_LIB);
         let trig_exact_batch = core::compose_df64_trig(core::TRIG_EXACT_BATCH_BODY);
+        let tf72_lib = core::compose_df64(core::TF72_LIB);
+        let tf72_ops = core::compose_tf72(core::TF72_OPS_BODY);
         let orbital_fit = core::compose_df64(demos::ORBITAL_FIT_BODY);
         let fft_1d_df64 = core::compose_df64(fft::FFT_1D_DF64_BODY);
         let tensor_reduce = core::compose_df64(tensor::TENSOR_REDUCE_BODY);
         let bvh_raytrace = spatial::compose_bvh_rt(spatial::BVH_RAYTRACE_BODY);
         assert!(blas::Q4_LINEAR_SUBGROUPS.contains("enable subgroups;"));
         assert!(dnn::FLASH_ATTENTION_SUBGROUPS.contains("enable subgroups;"));
+        assert!(blas::HGEMM_F16.contains("enable f16;"));
+        assert!(dnn::FLASH_ATTENTION_F16.contains("enable f16;"));
+        assert!(fft::FFT_1D_C2C_F16.contains("enable f16;"));
         let q4_linear_sg_naga = core::strip_enable_subgroups(blas::Q4_LINEAR_SUBGROUPS);
         let flash_attn_sg_naga = core::strip_enable_subgroups(dnn::FLASH_ATTENTION_SUBGROUPS);
 
         // Also verify standalone library modules parse & validate cleanly on their own!
         validate_wgsl("core/trig_exact", core::TRIG_EXACT_LIB);
         validate_wgsl("core/df64_trig", &df64_trig_lib);
+        validate_wgsl("core/tf72", &tf72_lib);
         validate_wgsl("spatial/bvh_ray_lib", spatial::BVH_RAY_LIB);
 
         let all: &[(&str, &str)] = &[
             ("core/df64_canary", &df64_canary),
             ("core/trig_exact_batch", &trig_exact_batch),
+            ("core/tf72_ops", &tf72_ops),
             ("core/stream_copy", core::STREAM_COPY),
             ("core/exclusive_scan_u32", core::EXCLUSIVE_SCAN_U32),
             ("core/radix_sort_u32", core::RADIX_SORT_U32),
@@ -657,6 +757,7 @@ mod tests {
             ("blas/strsm_rlt_diag", blas::STRSM_RLT_DIAG),
             ("blas/q4_linear", blas::Q4_LINEAR),
             ("blas/q4_linear_subgroups", &q4_linear_sg_naga),
+            ("blas/hgemm_f16", blas::HGEMM_F16),
             ("solver/polar3x3_batched", solver::POLAR3X3_BATCHED),
             ("solver/potrf_batched_16", solver::POTRF_BATCHED_16),
             ("solver/syevj_batched_16", solver::SYEVJ_BATCHED_16),
@@ -689,6 +790,7 @@ mod tests {
             ("fft/fft_2d_c2c", fft::FFT_2D_C2C),
             ("fft/fft_1d_df64", &fft_1d_df64),
             ("fft/fft_bluestein", fft::FFT_BLUESTEIN),
+            ("fft/fft_1d_c2c_f16", fft::FFT_1D_C2C_F16),
             ("rand/philox4x32", rand::PHILOX4X32),
             ("rand/sobol32_qmc", rand::SOBOL32_QMC),
             ("rand/rand_extended", rand::RAND_EXTENDED),
@@ -704,6 +806,7 @@ mod tests {
             ("dnn/activation", dnn::ACTIVATION),
             ("dnn/flash_attention", dnn::FLASH_ATTENTION),
             ("dnn/flash_attention_subgroups", &flash_attn_sg_naga),
+            ("dnn/flash_attention_f16", dnn::FLASH_ATTENTION_F16),
             ("dnn/dnn_training", dnn::DNN_TRAINING),
             ("dnn/rope_kv", dnn::ROPE_KV),
             ("graph/graph_traverse", graph::GRAPH_TRAVERSE),
@@ -724,7 +827,7 @@ mod tests {
             ("demos/fft_spectral_lab", demos::FFT_SPECTRAL_LAB),
             ("demos/fft_spectral_render", demos::FFT_SPECTRAL_RENDER),
         ];
-        assert_eq!(all.len(), 83); // 83 modules + 4 shared libraries (df64, trig_exact, df64_trig, bvh_ray_lib) = 87 .wgsl files
+        assert_eq!(all.len(), 87); // 87 modules + 5 shared libraries (df64, trig_exact, df64_trig, tf72, bvh_ray_lib) = 92 .wgsl files
 
         for (name, src) in all {
             validate_wgsl(name, src);
@@ -771,6 +874,22 @@ mod tests {
         let unpacked = unpack_df64_array(&packed);
         for (a, b) in vals.iter().zip(unpacked.iter()) {
             assert!((a - b).abs() / a.abs() < 1e-14);
+        }
+
+        // FP16 round-trip + special values + subnormals
+        assert_eq!(f32_to_f16_bits(1.0), 0x3c00);
+        assert_eq!(f32_to_f16_bits(-2.0), 0xc000);
+        assert_eq!(f32_to_f16_bits(65504.0), 0x7bff);
+        assert_eq!(f16_bits_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_bits_to_f32(0x0001), 2.0f32.powi(-24));
+        let f16_in = [-3.5f32, 0.0, 0.125, 1.5, 1024.0];
+        let f16_rt = unpack_f16_array(&pack_f16_array(&f16_in));
+        assert_eq!(f16_rt, f16_in);
+
+        // tf72 split round-trip matches full 53-bit f64 bit-for-bit!
+        for &v in &vals {
+            let t = f64_to_tf72(v);
+            assert_eq!(tf72_to_f64(t), v);
         }
     }
 
