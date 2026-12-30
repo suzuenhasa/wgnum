@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="icon" href="data:," />
-  <title>wgnum — Complete Cross-Vendor WebGPU Benchmark Suite (M0–M11)</title>
+  <title>wgnum — Complete Cross-Vendor WebGPU Benchmark Suite (M0–M12)</title>
   <style>
     :root {
       --bg: #070b14; --panel: #0e1525; --panel2: #131d33; --border: #1f2d4a;
@@ -120,13 +120,12 @@
   <header>
     <div>
       <div class="nav">
-        <a href="/">&larr; Main Arena (M0–M6)</a>
-        <a href="/m7_m10.html">M7–M10 Arena</a>
-        <a href="/verify.html">15/15 Verifier</a>
+        <a href="/">&larr; Home</a>
+        <a href="/examples/">🎨 Demos &amp; Labs</a>
         <a href="/fuzz.html">🧪 Property Fuzzer</a>
-        <a href="/examples/">Examples</a>
+        <a href="/verify.html">✅ Verifier</a>
       </div>
-      <h1><span>wgnum</span> Complete Cross-Vendor Hardware Benchmark Suite (M0–M11)</h1>
+      <h1><span>wgnum</span> Complete Cross-Vendor Hardware Benchmark Suite (M0–M12)</h1>
     </div>
     <div class="badges">
       <span id="gpu-badge" class="badge">Probing WebGPU...</span>
@@ -165,9 +164,11 @@
       </h2>
       <div class="toolbar">
         <input id="hw-label" type="text" placeholder="Optional GPU / machine label (e.g. MacBook Pro M3 Max, Intel Arc A770)" />
-        <button id="btn-run-complete" class="primary" disabled>▶ Run Complete M0–M11 Suite</button>
+        <button id="btn-run-complete" class="primary" disabled>▶ Run Complete M0–M12 Suite</button>
         <button id="btn-download" class="emerald" disabled>⬇ Download Complete JSON</button>
         <button id="btn-copy" disabled>📋 Copy Complete JSON</button>
+        <button id="btn-preset-desktop" type="button" title="Desktop mode: full bursts & FA2 4K/8K enabled">🖥️ Desktop</button>
+        <button id="btn-preset-mobile" type="button" title="Mobile-Safe pacing: shorter bursts, UI frame yields, FA2 4K/8K skipped by default">📱 Mobile</button>
         <button id="btn-select-all" type="button">All</button>
         <button id="btn-select-none" type="button">None</button>
         <label class="ms-item" style="margin:0;padding:7px 10px;" title="Caps warmups/reps & yields UI frames so Android/iOS GPUs stay responsive without changing problem sizes or verification">
@@ -190,6 +191,7 @@
         <label class="ms-item" data-ms="m9_long"><input type="checkbox" value="m9_long" checked /><span class="tag">M9-L</span> FlashAttention-2 4K / 8K</label>
         <label class="ms-item" data-ms="m10"><input type="checkbox" value="m10" checked /><span class="tag">M10</span> wgGRAPH &amp; wgSPATIAL</label>
         <label class="ms-item" data-ms="m11"><input type="checkbox" value="m11" checked /><span class="tag">M11</span> LLM Q4 &amp; Subgroups Decode</label>
+        <label class="ms-item" data-ms="m12"><input type="checkbox" value="m12" checked /><span class="tag">M12</span> tf72, FP16, Trig &amp; BVH RT</label>
       </div>
 
       <div class="progress-wrap"><div id="progress-bar" class="progress-bar"></div></div>
@@ -198,7 +200,7 @@
 
     <div class="card">
       <h2>
-        <span>Complete Benchmark Results (M0–M11)</span>
+        <span>Complete Benchmark Results (M0–M12)</span>
         <span id="row-count" class="mono muted" style="font-size:0.75rem;">0 benchmarks</span>
       </h2>
       <div class="table-wrap">
@@ -225,7 +227,7 @@
       <h2>Live Execution Log &amp; Shareable JSON Report</h2>
       <div class="split-logs">
         <pre id="log"></pre>
-        <pre id="json-out">Click "Run Complete M0–M11 Suite" to generate a single cross-vendor benchmark JSON file.</pre>
+        <pre id="json-out">Click "Run Complete M0–M12 Suite" to generate a single cross-vendor benchmark JSON file.</pre>
       </div>
     </div>
   </div>

@@ -5,7 +5,7 @@
 
 A zero-dependency WebGPU numerical computing library written in pure WGSL (`92` shaders), with a browser/Bun JavaScript & TypeScript SDK (`sdk/`) and a native Rust `wgpu` crate (`rust/`) sharing the same shader source.
 
-**Try it live in your browser (GitHub Pages):** [M0–M11 Benchmark](https://suzuenhasa.github.io/wgnum/bench.html) ([Mobile-Safe](https://suzuenhasa.github.io/wgnum/bench.html?mode=mobile)) · [15-Test Verifier](https://suzuenhasa.github.io/wgnum/verify.html) · [Live GPU Property Fuzzer](https://suzuenhasa.github.io/wgnum/fuzz.html) · [72-Bit `tf72` & FP16 Lab](https://suzuenhasa.github.io/wgnum/examples/13_fp16_tf72_lab.html) · [13 Standalone Demos & Labs](https://suzuenhasa.github.io/wgnum/examples/)
+**Try it live in your browser (GitHub Pages):** [Hub](https://suzuenhasa.github.io/wgnum/) · [M0–M12 Benchmark](https://suzuenhasa.github.io/wgnum/bench.html) ([Mobile-Safe](https://suzuenhasa.github.io/wgnum/bench.html?mode=mobile)) · [13 Demos & Labs](https://suzuenhasa.github.io/wgnum/examples/) · [14-Property Fuzzer](https://suzuenhasa.github.io/wgnum/fuzz.html) · [15-Test Verifier](https://suzuenhasa.github.io/wgnum/verify.html)
 
 Built by `@suzuenhasa`.
 
@@ -48,12 +48,11 @@ Host helpers included in both `sdk/` and `rust/`: `f64ToDf64` / `packDf64Array` 
 ```bash
 bun run web/server.ts
 ```
-- `http://localhost:8787/verify.html` — **1-click cross-vendor verification page**: runs 15 independent FP64-checked tests across all 10 pillars + strict `16 KiB` baseline device portability and exports a shareable JSON hardware/accuracy report
-- `http://localhost:8787/fuzz.html` — **live WebGPU property-based fuzzer & automatic shrinker**: fuzzes all 14 properties (all 10 compute pillars + triangle BVH raytracing + ULP-checked zero-SFU `f32`/`df64` trig + 72-bit `tf72` + FP16 `shader-f16`) with randomized irregular shapes, strides, and extreme IEEE-754 magnitudes against exact `BigInt` & 106-bit compensated FP64 oracles, shrinking any failure to a minimal seed-reproducible counterexample
-- `http://localhost:8787/bench.html` — **complete M0–M11 hardware benchmark suite** (with auto-detected Mobile-Safe pacing mode) and shareable JSON export
-- `http://localhost:8787/examples/` — 13 standalone HTML examples (4 CPU-to-GPU tutorials, 8 interactive 3D/physics/raytracing demos, and the live **72-bit `tf72` vs. CPU `float64` Hilbert ladder & FP16 shootout lab** at `examples/13_fp16_tf72_lab.html`)
-- `http://localhost:8787/` — M0–M6 interactive demos and benchmark suite
-- `http://localhost:8787/m7_m10.html` — M7–M10 verification and benchmark suite
+- `http://localhost:8787/` — **Clean `wgnum` Hub** with live GPU feature detection and direct links to Benchmarks, Demos, Fuzzer & Verifier
+- `http://localhost:8787/bench.html` — **complete M0–M12 hardware benchmark suite** (Desktop & Mobile-Safe presets, including `tf72`, FP16 `shader-f16`, zero-SFU trig & BVH raytracing) with 1-click JSON export
+- `http://localhost:8787/examples/` — **13 standalone HTML demos & labs** (4 CPU-to-GPU tutorials, 8 interactive 3D/physics/raytracing demos, and the live 72-bit `tf72` vs. CPU `float64` & FP16 shootout lab at `examples/13_fp16_tf72_lab.html`)
+- `http://localhost:8787/fuzz.html` — **live 14-property WebGPU fuzzer & automatic shrinker** (all 10 compute pillars + triangle BVH raytracing + ULP-checked zero-SFU trig + 72-bit `tf72` + FP16 `shader-f16`)
+- `http://localhost:8787/verify.html` — **1-click cross-vendor verification page**: 15 independent FP64-checked tests across all 10 pillars + strict `16 KiB` baseline portability
 
 ### Run automated tests
 ```bash
@@ -129,8 +128,8 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 
 *Benchmark qualifications:*
 - On Turing (SM75), PyTorch 2.10 / cuDNN 9 fused SDPA requires SM80+, so the reproducible `1K` CUDA baseline ([`oracle_m9_pytorch.py`](benchmarks/cuda_oracle/oracle_m9_pytorch.py), `fp32`, `TF32=off`) runs PyTorch's CUTLASS `EFFICIENT_ATTENTION` (`1.284 ms`; PyTorch `MATH` takes `5.386 ms`). Attention accuracy values (`2.30e-8` at 1K, `4.35e-9` at 4K, `2.14e-9` at 8K) are **sampled** checks against FP64 (6 query rows in head 0 for 1K; 4 query rows in head 0 for 4K/8K). `wgnum`'s attention implementation provides FlashAttention-2–style FP32 and optional `shader-f16` FP16 forward (`HFMA2` tile compute with `f32` online softmax & accumulators), Warp-32 subgroup FlashDecoding, and race-free backward (`dQ`, `dK`, `dV`) kernels (`D ∈ {32, 64, 128}`, MHA/GQA/MQA, full / upper-left / lower-right causal, LSE).
-- The archived M8 run ([`benchmarks/webgpu_rtx2070_m7_m10.json`](benchmarks/webgpu_rtx2070_m7_m10.json), `m8Run`) checks every output outside the timing brackets (`16,777,216` permute outputs, `16,384` reduction rows, `65,536` 4D contraction outputs, and `6,291,456` batched `QKᵀ` outputs) and times direct `encodeBatchedSgemm` and `encodeEinsum` separately (`0 bitDiffs` on both contractions). Reduction GB/s counts each input byte once. The CUDA reduction baseline (`0.508 ms`) uses a handwritten FP32 sum kernel on zero-filled inputs.
-- The 4D permutation CUDA baseline (`1.759 ms`) is a **handwritten naive CUDA kernel** (`oracle_m7_m10.cu::permute_nchw_nhwc_kernel`), not `cuTENSOR`. For `bhqd,bhkd->bhqk`, [`benchmarks/webgpu_rtx2070_m7_m10.json`](benchmarks/webgpu_rtx2070_m7_m10.json) records both direct `encodeBatchedSgemm(..., transB: true)` (`0.309 ms`, `2.60 TF`) and isolated `encodeEinsum("bhqd,bhkd->bhqk")` into its own output buffer (`0.318 ms`, `2.54 TF`, full-output `rel L2 = 1.40e-7`, `0 bitDiffs`) via automatic zero-copy `canTransB` detection.
+- The archived M8 run ([`benchmarks/webgpu_rtx2070_complete.json`](benchmarks/webgpu_rtx2070_complete.json), `milestones.m8Run`) checks every output outside the timing brackets (`16,777,216` permute outputs, `16,384` reduction rows, `65,536` 4D contraction outputs, and `6,291,456` batched `QKᵀ` outputs) and times direct `encodeBatchedSgemm` and `encodeEinsum` separately (`0 bitDiffs` on both contractions). Reduction GB/s counts each input byte once. The CUDA reduction baseline (`0.508 ms`) uses a handwritten FP32 sum kernel on zero-filled inputs.
+- The 4D permutation CUDA baseline (`1.759 ms`) is a **handwritten naive CUDA kernel** (`oracle_m7_m10.cu::permute_nchw_nhwc_kernel`), not `cuTENSOR`. For `bhqd,bhkd->bhqk`, [`benchmarks/webgpu_rtx2070_complete.json`](benchmarks/webgpu_rtx2070_complete.json) records both direct `encodeBatchedSgemm(..., transB: true)` and isolated `encodeEinsum("bhqd,bhkd->bhqk")` into its own output buffer (`rel L2 = 1.40e-7`, `0 bitDiffs`) via automatic zero-copy `canTransB` detection.
 - `SELL-32` SpMV benchmarks prepacked `SELL-32` (excluding packing time) against CSR `cuSPARSE`; `gtsv2` uses a structure-of-arrays no-pivot Thomas solver (requires diagonally dominant systems) vs. contiguous `gtsv2StridedBatch`.
 - Randomized top-$K$ symmetric eigensolver (`syevdx` / SmartPCA, subspace iteration + Rayleigh–Ritz) and randomized rank-16 SVD (`gesvdr`) compare rank-16 approximation times against full dense `Ssyevd`/`Sgesvd` baselines rather than matched randomized CUDA solvers.
 - `R2C / C2R` timings bracket the forward `R2C` pass (matching the CUDA `R2C` oracle); `df64` compares emulated double-float (`~48`-bit mantissa) against native `FP64` `DGEMM`/`Z2Z`; full dense factorizations (`potrf`/`getrf`/`geqrf` at `2048²`) and host-synchronized dynamic BFS are slower in WebGPU than CUDA.

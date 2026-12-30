@@ -118,7 +118,7 @@ level[r] = 0                          if row r has no off-diagonal dependencies
 level[r] = 1 + max(level[c] for c<r)  otherwise
 ```
 Every row in the same level is **100% mathematically independent** and executes completely in parallel with **ZERO spin-waits and ZERO deadlocks across NVIDIA, AMD, Intel & Apple Metal**!
-- **Real-World Proof:** On a `262,144`-unknown 3D PDE (`64³` grid), `analyzeLevelSets()` finds `190` diagonal waves. Level-Set **`IC(0)` factors all 262k rows in `1.71 ms`** (`604 Mnnz/s`). In a separate 110,592-unknown `kx=100:1` anisotropic test ([M4 data](../benchmarks/webgpu_rtx2070_m4.json)), the recursive residual first fell below `1e-6` at sampled iteration 16 for IC(0) vs. 24 for Jacobi, while the fresh-SpMV **true** relative residual leveled off at the FP32 rounding floor (`6.92e-6`, `16.7%` lower than Jacobi's `8.30e-6`, with solution error `2.67e-7` vs. `2.92e-7` — never crossing `1e-6` in FP32). The live dashboard samples and plots the recomputed true residual every 4 iterations.
+- **Real-World Proof:** On a `262,144`-unknown 3D PDE (`64³` grid), `analyzeLevelSets()` finds `190` diagonal waves. Level-Set **`IC(0)` factors all 262k rows in `1.71 ms`** (`604 Mnnz/s`). In a separate 110,592-unknown `kx=100:1` anisotropic test (recorded under `milestones.m4` in [`webgpu_rtx2070_complete.json`](../benchmarks/webgpu_rtx2070_complete.json)), the recursive residual first fell below `1e-6` at sampled iteration 16 for IC(0) vs. 24 for Jacobi, while the fresh-SpMV **true** relative residual leveled off at the FP32 rounding floor (`6.92e-6`, `16.7%` lower than Jacobi's `8.30e-6`, with solution error `2.67e-7` vs. `2.92e-7` — never crossing `1e-6` in FP32).
 
 ---
 

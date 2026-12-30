@@ -248,7 +248,7 @@ Run the built-in `naga` validator test suite at any time to confirm all 92 `.wgs
 cd rust && cargo test
 ```
 
-And to verify or fuzz your live WebGPU hardware directly in the browser, run `bun run web/server.ts` and open `/verify.html` (15-test FP64 verification), `/fuzz.html` (live 14-property fuzzer & automatic shrinker covering all 10 pillars + BVH raytracing + ULP-checked zero-SFU trig + 72-bit `tf72` + FP16), `/examples/13_fp16_tf72_lab.html` (Hilbert `H₆–H₁₅` Cholesky & FP16 shootout), or `/bench.html` (complete M0–M11 hardware benchmark suite with Mobile-Safe mode).
+And to verify or fuzz your live WebGPU hardware directly in the browser, run `bun run web/server.ts` and open `/` (Hub), `/bench.html` (complete M0–M12 Desktop & Mobile-Safe benchmark suite), `/examples/` (13 demos & labs including `13_fp16_tf72_lab.html`), `/fuzz.html` (live 14-property fuzzer & automatic shrinker), or `/verify.html` (15-test cross-vendor check).
 
 ---
 

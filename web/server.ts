@@ -83,4 +83,4 @@ const server = Bun.serve({
   },
 });
 
-console.log(`[wgnum] Serving Live Arena (/) & Standalone Examples (/examples/) on http://localhost:${server.port}`);
+console.log(`[wgnum] Serving Hub (/), Benchmarks (/bench.html), Demos (/examples/), Fuzzer (/fuzz.html) & Verifier (/verify.html) on http://localhost:${server.port}`);
