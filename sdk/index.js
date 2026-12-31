@@ -729,7 +729,7 @@ export function createWgNum(device, options = {}) {
       return r.text();
     }
     let r = await fetch(`${pkgShaderBase}/${relPath}`, { cache: "no-store" });
-    if (!r.ok) r = await fetch(`/wgnum/shaders/${relPath}`, { cache: "no-store" });
+    if (!r.ok) r = await fetch(`/shaders/${relPath}`, { cache: "no-store" });
     if (!r.ok) throw new Error(`HTTP ${r.status} loading WGSL shader ${relPath}`);
     return r.text();
   });
@@ -1637,6 +1637,115 @@ export function createWgNum(device, options = {}) {
       pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(1); pass.end();
       return u;
     },
+
+    // ---------------- Bit-Exact Emulated IEEE-754 binary64 (soft_f64 — Zero-Copy Float64Array!) ----------------
+
+    _packSoftF64(p0, p1, p2, p3 = 0, p4 = 0, p5 = 0, alpha = 1.0, beta = 0.0) {
+      const ab = new ArrayBuffer(48), dv = new DataView(ab);
+      dv.setUint32(0, p0 >>> 0, true);
+      dv.setUint32(4, p1 >>> 0, true);
+      dv.setUint32(8, p2 >>> 0, true);
+      dv.setUint32(12, p3 >>> 0, true);
+      dv.setUint32(16, p4 >>> 0, true);
+      dv.setUint32(20, p5 >>> 0, true);
+      dv.setFloat64(24, alpha, true);
+      dv.setFloat64(32, beta, true);
+      return makeUniform(new Uint8Array(ab));
+    },
+
+    /** Batch bit-exact IEEE-754 binary64 arithmetic (`op`: `"add"|"sub"|"mul"|"div"|"sqrt"` or `0..4`) on raw `Float64Array` buffers. */
+    async encodeF64Arith(encoder, { n, op, a, b, out }) {
+      const opMap = { add: 0, sub: 1, mul: 2, div: 3, sqrt: 4 };
+      const opCode = typeof op === "number" ? op : opMap[op];
+      if (opCode === undefined || opCode < 0 || opCode > 4) {
+        throw new RangeError(`encodeF64Arith: unsupported op "${op}"`);
+      }
+      if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeF64Arith: invalid n (${n})`);
+      if (n === 0) return { destroy() {} };
+      assertMinBufSize("encodeF64Arith", "a", a, n * 8);
+      assertMinBufSize("encodeF64Arith", "out", out, n * 8);
+      if (opCode !== 4) assertMinBufSize("encodeF64Arith", "b", b, n * 8);
+      const pipe = await getPipeline("core", "soft_f64_ops", "f64_arith_batch");
+      const u = this._packSoftF64(n, opCode, 0);
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: a } },
+          { binding: 2, resource: { buffer: b ?? a } },
+          { binding: 3, resource: { buffer: out } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    /** Exact widening GPU cast `f32[n] -> raw IEEE-754 Float64Array[n]` (`vec2<u32>`). */
+    async encodeCastF32ToF64(encoder, { n, input, output }) {
+      if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeCastF32ToF64: invalid n (${n})`);
+      if (n === 0) return { destroy() {} };
+      assertMinBufSize("encodeCastF32ToF64", "input", input, n * 4);
+      assertMinBufSize("encodeCastF32ToF64", "output", output, n * 8);
+      const pipe = await getPipeline("core", "soft_f64_ops", "f64_from_f32_batch");
+      const u = this._packSoftF64(n, 0, 0);
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 3, resource: { buffer: output } },
+          { binding: 4, resource: { buffer: input } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    /** Exact RNE narrowing GPU cast `raw IEEE-754 Float64Array[n] -> f32[n]`. */
+    async encodeCastF64ToF32(encoder, { n, input, output }) {
+      if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeCastF64ToF32: invalid n (${n})`);
+      if (n === 0) return { destroy() {} };
+      assertMinBufSize("encodeCastF64ToF32", "input", input, n * 8);
+      assertMinBufSize("encodeCastF64ToF32", "output", output, n * 4);
+      const pipe = await getPipeline("core", "soft_f64_ops", "f64_to_f32_batch");
+      const u = this._packSoftF64(n, 0, 0);
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: input } },
+          { binding: 5, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    /** Bit-exact IEEE-754 binary64 dot product pass 1 on raw `Float64Array`s (`10^+-308` safe). */
+    async encodeF64DotPass1(encoder, { n, a, b, partials, numWorkgroups }) {
+      if (!Number.isInteger(n) || n <= 0) throw new RangeError(`encodeF64DotPass1: invalid n (${n})`);
+      const wgs = numWorkgroups ?? Math.min(256, Math.max(1, Math.ceil(n / 256)));
+      assertMinBufSize("encodeF64DotPass1", "a", a, n * 8);
+      assertMinBufSize("encodeF64DotPass1", "b", b, n * 8);
+      assertMinBufSize("encodeF64DotPass1", "partials", partials, wgs * 8);
+      const pipe = await getPipeline("core", "soft_f64_ops", "f64_dot_pass1");
+      const u = this._packSoftF64(n, 0, 0);
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: a } },
+          { binding: 2, resource: { buffer: b } },
+          { binding: 3, resource: { buffer: partials } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(wgs); pass.end();
+      u.numWorkgroups = wgs;
+      return u;
+    },
   };
 
   function assertWorkgroupStorage(fnName, requiredBytes) {
@@ -1766,6 +1875,229 @@ export function createWgNum(device, options = {}) {
         pass.dispatchWorkgroups(Math.ceil(N / 16), Math.ceil(M / 16));
         pass.end();
         return u;
+      },
+
+      /**
+       * Bit-exact IEEE-754 binary64 DGEMM (`C = alpha * A * B + beta * C`) directly on raw
+       * `Float64Array` GPU buffers (`vec2<u32>`). Zero host packing, full `10^+-308` range!
+       */
+      async encodeDgemmExact(encoder, { M, N, K, A, B, C, alpha = 1.0, beta = 0.0 }) {
+        if (!Number.isInteger(M) || !Number.isInteger(N) || !Number.isInteger(K) || M <= 0 || N <= 0 || K <= 0) {
+          throw new RangeError(`encodeDgemmExact: invalid dimensions (${M}x${N}x${K})`);
+        }
+        assertMinBufSize("encodeDgemmExact", "A", A, M * K * 8);
+        assertMinBufSize("encodeDgemmExact", "B", B, K * N * 8);
+        assertMinBufSize("encodeDgemmExact", "C", C, M * N * 8);
+        const pipe = await getPipeline("core", "soft_f64_ops", "f64_gemm_exact");
+        const u = coreApi._packSoftF64(M, N, K, 0, 0, 0, alpha, beta);
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: A } },
+            { binding: 2, resource: { buffer: B } },
+            { binding: 3, resource: { buffer: C } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(Math.ceil(N / 16), Math.ceil(M / 16));
+        pass.end();
+        return u;
+      },
+
+      /**
+       * CUDA-style Ozaki Scheme Emulated FP64 DGEMM (`C = alpha * A * B + beta * C`) on raw
+       * zero-copy `Float64Array` GPU buffers! Splits A/B into 7 exact signed 8-bit integer
+       * slices + shared 11-bit exponents (`10^+-308` safe!), runs exact `sgemm_v2_tiled` on
+       * the 28 triangular slice pairs (`p + q <= 6`), and accumulates planes in `soft_f64`
+       * for ~5e-16 IEEE-754 accuracy at high throughput!
+       */
+      async encodeDgemmOzaki(encoder, { M, N, K, A, B, C, alpha = 1.0, beta = 0.0, maxDiag = 6, kBlock = 512 }) {
+        if (!Number.isInteger(M) || !Number.isInteger(N) || !Number.isInteger(K) || M <= 0 || N <= 0 || K <= 0) {
+          throw new RangeError(`encodeDgemmOzaki: invalid dimensions (${M}x${N}x${K})`);
+        }
+        assertMinBufSize("encodeDgemmOzaki", "A", A, M * K * 8);
+        assertMinBufSize("encodeDgemmOzaki", "B", B, K * N * 8);
+        assertMinBufSize("encodeDgemmOzaki", "C", C, M * N * 8);
+        const S = 7;
+        const kBlkMax = Math.min(K, Math.max(4, Math.min(512, kBlock)));
+        const kPadMax = Math.ceil(kBlkMax / 4) * 4;
+        const nPad = Math.ceil(N / 4) * 4;
+        const SU = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+        const maxStorageBind = device.limits?.maxStorageBufferBindingSize ?? 134217728;
+        const planeSizeC = M * nPad;
+        const planeBytes = Math.max(16, planeSizeC * 4);
+        const maxSlots = Math.min(S, Math.max(1, Math.floor(maxStorageBind / planeBytes)));
+
+        const dExpA = device.createBuffer({ size: Math.max(16, M * 4), usage: SU });
+        const dExpB = device.createBuffer({ size: Math.max(16, N * 4), usage: SU });
+        const dAs   = device.createBuffer({ size: Math.max(16, S * M * kPadMax * 4), usage: SU });
+        const dBs   = device.createBuffer({ size: Math.max(16, S * kPadMax * nPad * 4), usage: SU });
+        const dP    = device.createBuffer({ size: Math.max(16, maxSlots * planeBytes), usage: SU });
+        const needFinal = (alpha !== 1.0) || (beta !== 0.0);
+        const dAcc  = needFinal ? device.createBuffer({ size: Math.max(16, M * N * 8), usage: SU }) : C;
+        const cleanup = [dExpA, dExpB, dAs, dBs, dP];
+        if (needFinal) cleanup.push(dAcc);
+
+        const pRowExp = await getPipeline("core", "soft_f64_ops", "ozaki_row_max_exp");
+        const pColExp = await getPipeline("core", "soft_f64_ops", "ozaki_col_max_exp");
+        const pSlA    = await getPipeline("core", "soft_f64_ops", "ozaki_slice_a");
+        const pSlB    = await getPipeline("core", "soft_f64_ops", "ozaki_slice_b");
+        const pSgemm  = await getPipeline("blas", "sgemm_nn");
+        const pAccum  = await getPipeline("core", "soft_f64_ops", "ozaki_accum_plane");
+        const wgX = Math.ceil(nPad / 128);
+        const wgY = Math.ceil(M / 128);
+
+        let isFirstPlane = true;
+        for (let kOff = 0; kOff < K; kOff += kBlkMax) {
+          const kBlk = Math.min(kBlkMax, K - kOff);
+          const kPad = Math.ceil(kBlk / 4) * 4;
+
+          const uRow = coreApi._packSoftF64(M, N, K, kOff, kBlk, kPad);
+          const uCol = coreApi._packSoftF64(M, N, K, kOff, kBlk, kPad);
+          const uSlA = coreApi._packSoftF64(M, N, K, kOff, kBlk, kPad);
+          const uSlB = coreApi._packSoftF64(nPad, N, K, kOff, kBlk, kPad);
+          cleanup.push(uRow, uCol, uSlA, uSlB);
+
+          {
+            const bg = device.createBindGroup({
+              layout: pRowExp.getBindGroupLayout(0),
+              entries: [
+                { binding: 0, resource: { buffer: uRow } },
+                { binding: 1, resource: { buffer: A } },
+                { binding: 6, resource: { buffer: dExpA } },
+              ],
+            });
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(pRowExp); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(M); pass.end();
+          }
+          {
+            const bg = device.createBindGroup({
+              layout: pColExp.getBindGroupLayout(0),
+              entries: [
+                { binding: 0, resource: { buffer: uCol } },
+                { binding: 2, resource: { buffer: B } },
+                { binding: 6, resource: { buffer: dExpB } },
+              ],
+            });
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(pColExp); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(N); pass.end();
+          }
+          {
+            const bg = device.createBindGroup({
+              layout: pSlA.getBindGroupLayout(0),
+              entries: [
+                { binding: 0, resource: { buffer: uSlA } },
+                { binding: 1, resource: { buffer: A } },
+                { binding: 5, resource: { buffer: dAs } },
+                { binding: 7, resource: { buffer: dExpA } },
+              ],
+            });
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(pSlA); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil((M * kPad) / 256)); pass.end();
+          }
+          {
+            const bg = device.createBindGroup({
+              layout: pSlB.getBindGroupLayout(0),
+              entries: [
+                { binding: 0, resource: { buffer: uSlB } },
+                { binding: 2, resource: { buffer: B } },
+                { binding: 5, resource: { buffer: dBs } },
+                { binding: 8, resource: { buffer: dExpB } },
+              ],
+            });
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(pSlB); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil((kPad * nPad) / 256)); pass.end();
+          }
+
+          const planeSizeA = M * kPad;
+          const planeSizeB = kPad * nPad;
+          const dLim = Math.min(2 * (S - 1), maxDiag);
+          for (let d = 0; d <= dLim; d++) {
+            const pStart = Math.max(0, d - (S - 1));
+            const pEnd = Math.min(S - 1, d);
+            const pairs = [];
+            for (let p = pStart; p <= pEnd; p++) pairs.push([p, d - p]);
+            const shift = -(8 * (d + 2));
+
+            for (let off = 0; off < pairs.length; off += maxSlots) {
+              const chunk = pairs.slice(off, off + maxSlots);
+              // Single compute pass for all SGEMMs in this diagonal chunk into disjoint dP slots
+              const passSg = encoder.beginComputePass();
+              passSg.setPipeline(pSgemm);
+              for (let slot = 0; slot < chunk.length; slot++) {
+                const [p, q] = chunk[slot];
+                const ab = new ArrayBuffer(48), dv = new DataView(ab);
+                dv.setUint32(0, M, true); dv.setUint32(4, nPad, true); dv.setUint32(8, kPad, true);
+                dv.setUint32(12, kPad, true); dv.setUint32(16, nPad, true); dv.setUint32(20, nPad, true);
+                dv.setUint32(24, p * planeSizeA, true);
+                dv.setUint32(28, q * planeSizeB, true);
+                dv.setUint32(32, slot * planeSizeC, true);
+                dv.setFloat32(36, 1.0, true); dv.setFloat32(40, 0.0, true); dv.setUint32(44, 0, true);
+                const uSg = makeUniform(new Uint8Array(ab));
+                cleanup.push(uSg);
+                const bgSg = device.createBindGroup({
+                  layout: pSgemm.getBindGroupLayout(0),
+                  entries: [
+                    { binding: 0, resource: { buffer: uSg } },
+                    { binding: 1, resource: { buffer: dAs } },
+                    { binding: 2, resource: { buffer: dBs } },
+                    { binding: 3, resource: { buffer: dP } },
+                  ],
+                });
+                passSg.setBindGroup(0, bgSg);
+                passSg.dispatchWorkgroups(wgX, wgY);
+              }
+              passSg.end();
+
+              // Sum all `chunk.length` planes of diagonal d in exact i32 -> ONE soft_f64 add!
+              const uAcc = coreApi._packSoftF64(M, N, nPad, shift >>> 0, isFirstPlane ? 1 : 0, chunk.length);
+              cleanup.push(uAcc);
+              const bgAcc = device.createBindGroup({
+                layout: pAccum.getBindGroupLayout(0),
+                entries: [
+                  { binding: 0, resource: { buffer: uAcc } },
+                  { binding: 3, resource: { buffer: dAcc } },
+                  { binding: 4, resource: { buffer: dP } },
+                  { binding: 7, resource: { buffer: dExpA } },
+                  { binding: 8, resource: { buffer: dExpB } },
+                ],
+              });
+              const passAcc = encoder.beginComputePass();
+              passAcc.setPipeline(pAccum); passAcc.setBindGroup(0, bgAcc); dispatchLinear(passAcc, Math.ceil((M * N) / 256)); passAcc.end();
+              isFirstPlane = false;
+            }
+          }
+        }
+
+        if (needFinal) {
+          const pFin = await getPipeline("core", "soft_f64_ops", "ozaki_finalize_c");
+          const uFin = coreApi._packSoftF64(M, N, K, 0, 0, 0, alpha, beta);
+          cleanup.push(uFin);
+          const bgFin = device.createBindGroup({
+            layout: pFin.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: uFin } },
+              { binding: 1, resource: { buffer: dAcc } },
+              { binding: 3, resource: { buffer: C } },
+            ],
+          });
+          const pass = encoder.beginComputePass();
+          pass.setPipeline(pFin); pass.setBindGroup(0, bgFin); dispatchLinear(pass, Math.ceil((M * N) / 256)); pass.end();
+        }
+        return makeCompositeHandle(cleanup);
+      },
+
+      /**
+       * Emulated IEEE-754 binary64 DGEMM (`C = alpha * A * B + beta * C`) on raw `Float64Array` buffers.
+       * Automatically selects bit-exact `encodeDgemmExact` for small shapes (`M*N*K <= 65536`) or
+       * CUDA-style Ozaki `encodeDgemmOzaki` for large matrices (override with `mode: "exact" | "ozaki"`).
+       */
+      async encodeDgemm(encoder, args) {
+        const mode = args.mode ?? ((args.M * args.N * args.K <= 65536) ? "exact" : "ozaki");
+        if (mode === "exact") return this.encodeDgemmExact(encoder, args);
+        return this.encodeDgemmOzaki(encoder, args);
       },
 
       async encodeSgemm(encoder, { M, N, K, A, B, C, alpha = 1.0, beta = 0.0, ldA = K, ldB = N, ldC = N, offA = 0, offB = 0, offC = 0 }) {

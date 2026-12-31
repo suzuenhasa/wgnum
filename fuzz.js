@@ -1558,6 +1558,143 @@ function buildProperties(device, wg, { injectFault = false } = {}) {
         return { pass: true, metric: `hgemm=${hRel.toExponential(1)} fa=${faRel.toExponential(1)} fft=${fRel.toExponential(1)}` };
       },
     },
+
+    // 15. Bit-Exact Emulated IEEE-754 binary64 (soft_f64) & CUDA-Style Ozaki DGEMM (0 ULP + 10^+-301!)
+    {
+      id: "core_soft_f64_ozaki",
+      pillar: "Core/FP64",
+      name: "Emulated IEEE-754 FP64: 0-ULP Bit-Exact Ops & CUDA-Style Ozaki DGEMM (1e±300)",
+      gen: gen.record({
+        M: gen.int(5, 39),
+        N: gen.int(5, 39),
+        K: gen.int(5, 39),
+        scaleExp: gen.oneOf([0, 480, -480]),
+        alpha: gen.oneOf([1.0, -1.5, 2.25]),
+        beta: gen.oneOf([0.0, 0.5, -0.75]),
+        seed: gen.int(1, 1000000),
+      }),
+      async prop({ M, N, K, scaleExp, alpha, beta, seed }) {
+        const r = createRng(seed);
+
+        // Part A: 128 bit-exact IEEE-754 binary64 scalar tests (normals, subnormals, 1e+-300, Inf, NaN, -0.0)
+        const nAr = 128;
+        const a64 = new Float64Array(nAr), b64 = new Float64Array(nAr);
+        const a32 = new Float32Array(nAr);
+        const specials = [0, -0, 1, -1, Infinity, -Infinity, NaN, 5e-324, 2.225073858507201e-308, 2.2250738585072014e-308, 1.7976931348623157e308, -1.7976931348623157e308, 1e300, -1e300, 1e-300, -1e-300];
+        for (let i = 0; i < nAr; i++) {
+          if (i < specials.length) {
+            a64[i] = specials[i];
+            b64[i] = specials[(i * 5 + 3) % specials.length];
+          } else {
+            const e1 = r.int(-1000, 1000);
+            const e2 = (i & 1) ? (e1 + r.int(-55, 55)) : r.int(-1000, 1000);
+            a64[i] = (r.f64() * 2 - 1) * (2 ** e1);
+            b64[i] = (r.f64() * 2 - 1) * (2 ** e2);
+          }
+          a32[i] = Math.fround((r.f64() * 2 - 1) * (2 ** r.int(-145, 120)));
+        }
+        a32[0] = 0; a32[1] = -0; a32[2] = 1.401298464324817e-45; a32[3] = Infinity; a32[4] = NaN;
+
+        // Part B: Irregular M x N x K Float64 matrices at 2^scaleExp (tests 2^960 ~ 1e289 & 2^-960 ~ 1e-289!)
+        const sc = 2 ** scaleExp;
+        const mA = new Float64Array(M * K), mB = new Float64Array(K * N);
+        const mC0 = new Float64Array(M * N);
+        for (let i = 0; i < mA.length; i++) mA[i] = (r.f64() * 2 - 1) * sc;
+        for (let i = 0; i < mB.length; i++) mB[i] = (r.f64() * 2 - 1) * sc;
+        for (let i = 0; i < mC0.length; i++) mC0[i] = (r.f64() * 2 - 1) * sc * sc;
+
+        const gA = mkBuf(device, a64), gB = mkBuf(device, b64), gA32 = mkBuf(device, a32);
+        const gAdd = mkEmpty(device, nAr * 8), gSub = mkEmpty(device, nAr * 8);
+        const gMul = mkEmpty(device, nAr * 8), gDiv = mkEmpty(device, nAr * 8), gSq = mkEmpty(device, nAr * 8);
+        const gWiden = mkEmpty(device, nAr * 8), gNarrow = mkEmpty(device, nAr * 4);
+        const gMA = mkBuf(device, mA), gMB = mkBuf(device, mB);
+        const gCExact = mkBuf(device, mC0), gCOzaki = mkBuf(device, mC0);
+
+        const enc = device.createCommandEncoder();
+        const hs = [
+          await wg.core.encodeF64Arith(enc, { n: nAr, op: "add", a: gA, b: gB, out: gAdd }),
+          await wg.core.encodeF64Arith(enc, { n: nAr, op: "sub", a: gA, b: gB, out: gSub }),
+          await wg.core.encodeF64Arith(enc, { n: nAr, op: "mul", a: gA, b: gB, out: gMul }),
+          await wg.core.encodeF64Arith(enc, { n: nAr, op: "div", a: gA, b: gB, out: gDiv }),
+          await wg.core.encodeF64Arith(enc, { n: nAr, op: "sqrt", a: gA, out: gSq }),
+          await wg.core.encodeCastF32ToF64(enc, { n: nAr, input: gA32, output: gWiden }),
+          await wg.core.encodeCastF64ToF32(enc, { n: nAr, input: gA, output: gNarrow }),
+          await wg.blas.encodeDgemmExact(enc, { M, N, K, A: gMA, B: gMB, C: gCExact, alpha, beta }),
+          await wg.blas.encodeDgemmOzaki(enc, { M, N, K, A: gMA, B: gMB, C: gCOzaki, alpha, beta }),
+        ];
+        device.queue.submit([enc.finish()]);
+
+        const [oAdd, oSub, oMul, oDiv, oSq, oWiden, oNarrow, oExact, oOzaki] = await Promise.all([
+          readBuf(device, gAdd, Float64Array, nAr),
+          readBuf(device, gSub, Float64Array, nAr),
+          readBuf(device, gMul, Float64Array, nAr),
+          readBuf(device, gDiv, Float64Array, nAr),
+          readBuf(device, gSq, Float64Array, nAr),
+          readBuf(device, gWiden, Float64Array, nAr),
+          readBuf(device, gNarrow, Float32Array, nAr),
+          readBuf(device, gCExact, Float64Array, M * N),
+          readBuf(device, gCOzaki, Float64Array, M * N),
+        ]);
+        [...hs, gA, gB, gA32, gAdd, gSub, gMul, gDiv, gSq, gWiden, gNarrow, gMA, gMB, gCExact, gCOzaki].forEach((b) => b.destroy());
+
+        // Check LITERAL 0-ULP BIT-FOR-BIT EQUALITY on all 128 x 7 scalar ops!
+        const f64BitsEq = (x, y) => {
+          if (Number.isNaN(y)) return Number.isNaN(x);
+          const bx = new BigUint64Array(new Float64Array([x]).buffer)[0];
+          const by = new BigUint64Array(new Float64Array([y]).buffer)[0];
+          return bx === by;
+        };
+        const f32BitsEq = (x, y) => {
+          if (Number.isNaN(y)) return Number.isNaN(x);
+          const bx = new Uint32Array(new Float32Array([x]).buffer)[0];
+          const by = new Uint32Array(new Float32Array([y]).buffer)[0];
+          return bx === by;
+        };
+        for (let i = 0; i < nAr; i++) {
+          const checks = [
+            ["add", oAdd[i], a64[i] + b64[i]],
+            ["sub", oSub[i], a64[i] - b64[i]],
+            ["mul", oMul[i], a64[i] * b64[i]],
+            ["div", oDiv[i], a64[i] / b64[i]],
+            ["sqrt", oSq[i], Math.sqrt(a64[i])],
+            ["f32->f64", oWiden[i], Number(a32[i])],
+          ];
+          for (const [opName, got, ref] of checks) {
+            if (!f64BitsEq(got, ref)) {
+              return { pass: false, reason: `soft_f64 ${opName}[${i}] BIT DIFF: a=${a64[i]} b=${b64[i]} got=${got} ref=${ref}` };
+            }
+          }
+          if (!f32BitsEq(oNarrow[i], Math.fround(a64[i]))) {
+            return { pass: false, reason: `soft_f64 f64->f32[${i}] BIT DIFF: a=${a64[i]} got=${oNarrow[i]} ref=${Math.fround(a64[i])}` };
+          }
+        }
+
+        // Check both exact DGEMM and CUDA-style Ozaki DGEMM (scaled comparison avoids overflow at 2^960!)
+        const invSc2 = 2 ** (-2 * scaleExp);
+        let eEx2 = 0, eOz2 = 0, r2 = 0;
+        for (let i = 0; i < M; i++) {
+          for (let j = 0; j < N; j++) {
+            let s = 0;
+            for (let k = 0; k < K; k++) s += mA[i * K + k] * mB[k * N + j];
+            const ref = alpha * s + beta * mC0[i * N + j];
+            const idx = i * N + j;
+            const dEx = (oExact[idx] - ref) * invSc2;
+            const dOz = (oOzaki[idx] - ref) * invSc2;
+            const rv = ref * invSc2;
+            eEx2 += dEx * dEx; eOz2 += dOz * dOz; r2 += rv * rv;
+          }
+        }
+        const relEx = Math.sqrt(eEx2 / Math.max(r2, 1e-30));
+        const relOz = Math.sqrt(eOz2 / Math.max(r2, 1e-30));
+        if (!Number.isFinite(relEx) || relEx > 5e-15) {
+          return { pass: false, reason: `encodeDgemmExact(${M}x${N}x${K}, 2^${scaleExp}) relL2=${relEx.toExponential(2)}` };
+        }
+        if (!Number.isFinite(relOz) || relOz > 1e-14) {
+          return { pass: false, reason: `encodeDgemmOzaki(${M}x${N}x${K}, 2^${scaleExp}) relL2=${relOz.toExponential(2)}` };
+        }
+        return { pass: true, metric: `0-ULP scalar · exact=${relEx.toExponential(1)} ozaki=${relOz.toExponential(1)} (2^${scaleExp})` };
+      },
+    },
   ];
 }
 

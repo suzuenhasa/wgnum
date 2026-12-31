@@ -1,18 +1,32 @@
 // ============================================================================
-// wgnum — Unified Cross-Vendor Hardware Benchmark Runner (Milestones 0–11)
+// wgnum — Unified Cross-Vendor Hardware Benchmark Runner (Milestones 0–12)
 //   Runs every benchmark across M0..M10 + FlashAttention-2 4K/8K + M11 LLM
-//   Q4/Subgroups Decode in a single click, verifies numerical accuracy on the
-//   target GPU, and exports ONE clean self-contained JSON report for sharing
-//   across NVIDIA, AMD, Intel, Apple Silicon, and Qualcomm adapters.
+//   Q4/Subgroups Decode + M12 Precision (tf72, <=1.29 ULP Trig), FP16
+//   (shader-f16 HGEMM/FA2/FFT) & Pure-WGSL Triangle BVH Raytracing in one click,
+//   verifies numerical accuracy on-device, and exports ONE clean JSON report.
 // ============================================================================
 
-import { requestOptimalDevice, createWgNum } from "/wgnum/sdk/index.js";
-import { OrbitalFitDemo, runMilestone1Suite } from "/m1.js";
-import { runMilestone2Suite } from "/m2.js";
-import { runMilestone3Suite } from "/m3.js";
-import { runAnisotropicRace, runMilestone4Suite } from "/m4.js";
-import { runMilestone5Suite } from "/m5.js";
-import { runMilestone6Suite } from "/m6.js";
+import {
+  requestOptimalDevice,
+  createWgNum,
+  f32ToF16Bits,
+  f16BitsToF32,
+  packF16Array,
+  unpackF16Array,
+  rationalToTf72,
+  f64ToTf72,
+  tf72ToExactRational,
+  packTf72Array,
+  unpackTf72Array,
+  bvhBufferSizes,
+  computeMeshBounds,
+} from "/wgnum/sdk/index.js";
+import { OrbitalFitDemo, runMilestone1Suite } from "/wgnum/m1.js";
+import { runMilestone2Suite } from "/wgnum/m2.js";
+import { runMilestone3Suite } from "/wgnum/m3.js";
+import { runAnisotropicRace, runMilestone4Suite } from "/wgnum/m4.js";
+import { runMilestone5Suite } from "/wgnum/m5.js";
+import { runMilestone6Suite } from "/wgnum/m6.js";
 import {
   configureM7M10Runtime,
   getM7M10Report,
@@ -21,7 +35,7 @@ import {
   runMilestone9,
   runFlashAttentionLongContext,
   runMilestone10,
-} from "/m7_m10.js";
+} from "/wgnum/m7_m10.js";
 
 const $ = (id) => document.getElementById(id);
 const logEl = $("log");
@@ -49,28 +63,8 @@ function median(arr) {
   return s.length % 2 ? s[m] : 0.5 * (s[m - 1] + s[m]);
 }
 
-function f32ToF16Bits(val) {
-  const f32 = new Float32Array([val]);
-  const u32 = new Uint32Array(f32.buffer)[0];
-  const sign = (u32 >>> 16) & 0x8000;
-  let exp = ((u32 >>> 23) & 0xff) - 127 + 15;
-  let mant = u32 & 0x7fffff;
-  if (exp <= 0) return sign;
-  if (exp >= 31) return sign | 0x7c00;
-  return sign | (exp << 10) | ((mant + 0x1000) >>> 13);
-}
-
 function packF16Pair(lo, hi) {
   return (f32ToF16Bits(lo) | (f32ToF16Bits(hi) << 16)) >>> 0;
-}
-
-function f16BitsToF32(h) {
-  const s = (h & 0x8000) ? -1 : 1;
-  const e = (h >>> 10) & 0x1f;
-  const m = h & 0x3ff;
-  if (e === 0) return s * Math.pow(2, -14) * (m / 1024);
-  if (e === 31) return m ? NaN : s * Infinity;
-  return s * Math.pow(2, e - 15) * (1 + m / 1024);
 }
 
 let device = null;
@@ -839,6 +833,410 @@ async function runMilestone11Suite() {
 }
 
 // ============================================================================
+// Milestone 12: Zero-SFU Trig, 72-Bit tf72 (> f64), BVH Raytracing & FP16 (shader-f16)
+// ============================================================================
+async function runMilestone12Suite() {
+  const m12 = {};
+  const mob = Boolean(globalThis.__wgnumMobileSafe);
+  const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+  const mkBuf = (arr) => {
+    const aligned = Math.max(16, (arr.byteLength + 3) & ~3);
+    const b = device.createBuffer({ size: aligned, usage: S });
+    if ((arr.byteLength & 3) === 0) device.queue.writeBuffer(b, 0, arr);
+    else {
+      const pad = new Uint8Array(aligned);
+      pad.set(new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength));
+      device.queue.writeBuffer(b, 0, pad);
+    }
+    return b;
+  };
+  const mkEmpty = (bytes) => device.createBuffer({ size: Math.max(16, (bytes + 3) & ~3), usage: S });
+  const readCtor = async (buf, count, Ctor) => {
+    const bytes = count * Ctor.BYTES_PER_ELEMENT;
+    const copyBytes = Math.max(4, (bytes + 3) & ~3);
+    const rd = device.createBuffer({ size: Math.max(16, copyBytes), usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const enc = device.createCommandEncoder();
+    enc.copyBufferToBuffer(buf, 0, rd, 0, copyBytes);
+    device.queue.submit([enc.finish()]);
+    await rd.mapAsync(GPUMapMode.READ);
+    const out = new Ctor(rd.getMappedRange().slice(0, bytes));
+    rd.unmap();
+    rd.destroy();
+    return out;
+  };
+  const f32UlpErr = (got, exactF64) => {
+    if (!Number.isFinite(got)) return Infinity;
+    if (exactF64 === 0) return got === 0 ? 0 : Infinity;
+    const exp = Math.floor(Math.log2(Math.abs(exactF64)));
+    return Math.abs(got - exactF64) / (2 ** Math.max(exp - 23, -149));
+  };
+  const gcdBig = (a, b) => {
+    let x = a < 0n ? -a : a, y = b < 0n ? -b : b;
+    while (y !== 0n) { const t = x % y; x = y; y = t; }
+    return x;
+  };
+  const addRat = (an, ad, bn, bd) => {
+    const n = an * bd + bn * ad, d = ad * bd;
+    const g = gcdBig(n, d);
+    return [n / g, d / g];
+  };
+
+  // 12.1 Zero-SFU Compensated 6-Part Cody-Waite Exact Trig (1M angles incl. adversarial k*pi/2 straddles)
+  {
+    const n = 1048576;
+    const ang = new Float32Array(n);
+    const adv = [0, 48039.664, -48039.664, 8092.7427, -8092.7427, 52516.43359375, 9580.537109375, 18022.810546875];
+    for (let i = 0; i < n; i++) {
+      ang[i] = i < adv.length ? Math.fround(adv[i]) : Math.fround((((i * 2654435761 >>> 0) / 4294967296) * 2 - 1) * 100000.0);
+    }
+    const dIn = mkBuf(ang), dOut = mkEmpty(n * 8);
+    const t = await timeBracketedOp((enc) => wg.core.encodeSincosExact(enc, { n, input: dIn, output: dOut }), { warmups: 6, runs: 10, repsPerRun: 12 });
+    const out = await readCtor(dOut, 4096 * 2, Float32Array);
+    let maxUlp = 0;
+    for (let i = 0; i < 4096; i++) {
+      maxUlp = Math.max(maxUlp, f32UlpErr(out[2 * i], Math.sin(ang[i])), f32UlpErr(out[2 * i + 1], Math.cos(ang[i])));
+    }
+    const gops = (n / (t.medianMs * 1e6));
+    const gbps = (n * 12) / (t.medianMs * 1e6);
+    const pass = maxUlp <= 1.5;
+    m12.trig_exact_f32_1m = { n, ms: t.medianMs, minMs: t.minMs, gops, gbps, maxUlp, method: t.method, pass };
+    addSummaryRow({
+      milestone: "M12", key: "trig_exact_f32_1m", name: "wgCore Zero-SFU Exact Trig (sincos)", size: "1,048,576 angles",
+      wgMs: t.medianMs, metricStr: `${gops.toFixed(1)} Gops/s (${gbps.toFixed(0)} GB/s)`, refLabel: "6-part Cody-Waite ±102K",
+      pctText: `≤${maxUlp.toFixed(2)} ULP`, pctClass: pass ? "good" : "err", accuracy: `maxUlp=${maxUlp.toFixed(2)}`, pass,
+    });
+    log(`[M12] Zero-SFU sincos_exact 1M: ${t.medianMs.toFixed(3)} ms (${gops.toFixed(1)} Gops/s, maxUlp=${maxUlp.toFixed(2)})`);
+    dIn.destroy(); dOut.destroy();
+  }
+
+  // 12.2 72-Bit Triple-Float (tf72) Hilbert H14 Cholesky Solve (kappa = 2.5e19 — crashes native CPU float64!)
+  {
+    const n = 14;
+    const hTris = [], rhsTris = [], rhsRats = [];
+    for (let i = 0; i < n; i++) {
+      let bn = 0n, bd = 1n;
+      for (let j = 0; j < n; j++) {
+        const d = BigInt(i + j + 1);
+        hTris.push(rationalToTf72(1n, d));
+        [bn, bd] = addRat(bn, bd, 1n, d);
+      }
+      rhsRats.push([bn, bd]);
+      rhsTris.push(rationalToTf72(bn, bd));
+    }
+    const dH = mkBuf(packTf72Array(hTris)), dRhs = mkBuf(packTf72Array(rhsTris));
+    const dL = mkEmpty(n * n * 16), dX = mkEmpty(n * 16), dStat = mkEmpty(16);
+    const t = await timeBracketedOp(
+      (enc) => wg.core.encodeTf72PotrfSolve(enc, { n, A: dH, b: dRhs, L: dL, x: dX, status: dStat }),
+      { warmups: 3, runs: 8, repsPerRun: 4 }
+    );
+    const [rX, rStat] = await Promise.all([readCtor(dX, n * 4, Float32Array), readCtor(dStat, 1, Uint32Array)]);
+    let maxBwd = NaN;
+    if (rStat[0] === 0) {
+      const xTris = unpackTf72Array(rX);
+      maxBwd = 0;
+      for (let i = 0; i < n; i++) {
+        let axN = 0n, axD = 1n;
+        for (let j = 0; j < n; j++) {
+          const xr = tf72ToExactRational(xTris[j][0], xTris[j][1], xTris[j][2]);
+          let tn = xr.num, td = BigInt(i + j + 1);
+          if (xr.exp2 >= 0) tn <<= BigInt(xr.exp2); else td <<= BigInt(-xr.exp2);
+          [axN, axD] = addRat(axN, axD, tn, td);
+        }
+        const [rn, rd] = addRat(axN, axD, -rhsRats[i][0], rhsRats[i][1]);
+        const rAbs = rn < 0n ? -rn : rn;
+        const bAbs = rhsRats[i][0] < 0n ? -rhsRats[i][0] : rhsRats[i][0];
+        const e = Number((rAbs * rhsRats[i][1] * (10n ** 24n)) / (rd * bAbs)) / 1e24;
+        if (e > maxBwd) maxBwd = e;
+      }
+    }
+    const pass = rStat[0] === 0 && Number.isFinite(maxBwd) && maxBwd < 1e-18;
+    m12.tf72_hilbert_h14 = { n, kappa: 2.5e19, ms: t.medianMs, status: rStat[0], exactBwdErr: maxBwd, method: t.method, pass };
+    addSummaryRow({
+      milestone: "M12", key: "tf72_hilbert_h14", name: "wgCore 72-Bit tf72 Cholesky (Hilbert H₁₄)", size: "14×14 (κ=2.5e19)",
+      wgMs: t.medianMs, metricStr: pass ? "SOLVED (> float64!)" : `FAIL @ row ${rStat[0]}`, refLabel: "CPU float64 crashes @ row 14",
+      pctText: "72-bit (~21.7d)", pctClass: pass ? "good" : "err", accuracy: `bwd=${fmtSci(maxBwd)}`, pass,
+    });
+    log(`[M12] 72-bit tf72 Hilbert H14: ${t.medianMs.toFixed(3)} ms (status=${rStat[0]}, exactBwd=${fmtSci(maxBwd)})`);
+    dH.destroy(); dRhs.destroy(); dL.destroy(); dX.destroy(); dStat.destroy();
+  }
+
+  // 12.3 72-Bit Triple-Float (tf72) Tiled GEMM
+  {
+    const N = mob ? 128 : 256;
+    const a64 = new Float64Array(N * N), b64 = new Float64Array(N * N);
+    const aTris = new Array(N * N), bTris = new Array(N * N);
+    for (let i = 0; i < N * N; i++) {
+      a64[i] = Math.sin(i * 0.123456789) * 0.5;
+      b64[i] = Math.cos(i * 0.987654321) * 0.5;
+      aTris[i] = f64ToTf72(a64[i]);
+      bTris[i] = f64ToTf72(b64[i]);
+    }
+    const dA = mkBuf(packTf72Array(aTris)), dB = mkBuf(packTf72Array(bTris)), dC = mkEmpty(N * N * 16);
+    const t = await timeBracketedOp((enc) => wg.core.encodeTf72Gemm(enc, { M: N, N, K: N, A: dA, B: dB, C: dC }), { warmups: 2, runs: 6, repsPerRun: 1 });
+    const cRaw = await readCtor(dC, 4 * N * 4, Float32Array);
+    const cTris = unpackTf72Array(cRaw);
+    let e2 = 0, r2 = 0;
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < N; c++) {
+        let s = 0;
+        for (let k = 0; k < N; k++) s += a64[r * N + k] * b64[k * N + c];
+        const got = (cTris[r * N + c][0] + cTris[r * N + c][1]) + cTris[r * N + c][2];
+        e2 += (got - s) ** 2; r2 += s * s;
+      }
+    }
+    const relL2 = Math.sqrt(e2 / Math.max(r2, 1e-30));
+    const gflops = (2 * N * N * N) / (t.medianMs * 1e6);
+    const pass = relL2 < 1e-14;
+    m12.tf72_gemm = { N, ms: t.medianMs, gflops, relL2, method: t.method, pass };
+    addSummaryRow({
+      milestone: "M12", key: "tf72_gemm", name: "wgCore 72-Bit tf72 Tiled GEMM", size: `${N}×${N}`,
+      wgMs: t.medianMs, metricStr: `${gflops.toFixed(1)} GFLOPS (72b)`, refLabel: "Pure f32 · >53b float64",
+      pctText: "Exact 21.7d", pctClass: pass ? "good" : "err", accuracy: `relL2=${fmtSci(relL2)}`, pass,
+    });
+    log(`[M12] 72-bit tf72 GEMM ${N}x${N}: ${t.medianMs.toFixed(3)} ms (${gflops.toFixed(1)} GFLOPS, relL2=${fmtSci(relL2)})`);
+    dA.destroy(); dB.destroy(); dC.destroy();
+  }
+
+  // 12.3b Emulated IEEE-754 binary64 (soft_f64 0-ULP + CUDA-Style Ozaki DGEMM on raw Float64Array!)
+  {
+    const N = mob ? 256 : 1024;
+    const a64 = new Float64Array(N * N), b64 = new Float64Array(N * N);
+    for (let i = 0; i < N * N; i++) {
+      a64[i] = Math.sin(i * 0.1234567890123) * 0.75;
+      b64[i] = Math.cos(i * 0.9876543210987) * 0.75;
+    }
+    const dA = mkBuf(a64), dB = mkBuf(b64), dC = mkEmpty(N * N * 8);
+    const t = await timeBracketedOp(
+      (enc) => wg.blas.encodeDgemmOzaki(enc, { M: N, N, K: N, A: dA, B: dB, C: dC }),
+      { warmups: 1, runs: mob ? 3 : 5, repsPerRun: 1 }
+    );
+    const cOut = await readCtor(dC, 2 * N, Float64Array);
+    let e2 = 0, r2 = 0;
+    for (let r = 0; r < 2; r++) {
+      for (let c = 0; c < N; c++) {
+        let s = 0;
+        for (let k = 0; k < N; k++) s += a64[r * N + k] * b64[k * N + c];
+        const d = cOut[r * N + c] - s;
+        e2 += d * d; r2 += s * s;
+      }
+    }
+    const relL2 = Math.sqrt(e2 / Math.max(r2, 1e-30));
+    const gflops = (2 * N * N * N) / (t.medianMs * 1e6);
+    const pass = relL2 < 1e-14;
+    m12.dgemm_ozaki = { N, ms: t.medianMs, minMs: t.minMs, gflops, relL2, method: t.method, pass };
+    addSummaryRow({
+      milestone: "M12", key: `dgemm_ozaki_${N}`, name: "wgBLAS Ozaki Emulated FP64 DGEMM", size: `${N}×${N} (Float64Array)`,
+      wgMs: t.medianMs, metricStr: `${gflops.toFixed(1)} GFLOPS (f64)`,
+      cudaKey: N === 1024 ? "cublas_dgemm_1024" : null,
+      refLabel: N === 1024 ? undefined : "53b IEEE-754 · 10^±308",
+      accuracy: `relL2=${fmtSci(relL2)}`, pass,
+    });
+    log(`[M12] Ozaki Emulated FP64 DGEMM ${N}x${N}: ${t.medianMs.toFixed(3)} ms (${gflops.toFixed(1)} GFLOPS, relL2=${fmtSci(relL2)})`);
+    dA.destroy(); dB.destroy(); dC.destroy();
+  }
+
+  // 12.4 Pure-WGSL Triangle BVH Build + Closest-Hit Raytracing (4,608 tris × 65,536 rays)
+  {
+    const grid = 48;
+    const verts = new Float32Array((grid + 1) * (grid + 1) * 3);
+    for (let z = 0; z <= grid; z++) {
+      for (let x = 0; x <= grid; x++) {
+        const idx = (z * (grid + 1) + x) * 3;
+        verts[idx] = (x / grid) * 2 - 1;
+        verts[idx + 1] = 0.0;
+        verts[idx + 2] = (z / grid) * 2 - 1;
+      }
+    }
+    const nTris = grid * grid * 2;
+    const indices = new Uint32Array(nTris * 3);
+    let ptr = 0;
+    for (let z = 0; z < grid; z++) {
+      for (let x = 0; x < grid; x++) {
+        const a = z * (grid + 1) + x, b = a + 1, c = a + (grid + 1), d = c + 1;
+        indices[ptr++] = a; indices[ptr++] = c; indices[ptr++] = b;
+        indices[ptr++] = b; indices[ptr++] = c; indices[ptr++] = d;
+      }
+    }
+    const bounds = computeMeshBounds(verts, indices, 3);
+    const sz = bvhBufferSizes(nTris);
+    const dVerts = mkBuf(verts), dIdx = mkBuf(indices);
+    const dNodes = mkEmpty(sz.nodeBytes), dTris = mkEmpty(sz.triBytes);
+    const dReadyA = mkEmpty(sz.refitFlagBytes), dReadyB = mkEmpty(sz.refitFlagBytes);
+    {
+      const enc = device.createCommandEncoder();
+      const h = await wg.spatial.buildTriangleBvh(enc, {
+        nTris, vertices: dVerts, indices: dIdx, vertexStride: 3,
+        bboxMin: bounds.bboxMin, bboxMax: bounds.bboxMax,
+        nodes: dNodes, tris: dTris, readyA: dReadyA, readyB: dReadyB,
+      });
+      device.queue.submit([enc.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      h.destroy();
+    }
+    const nRays = 65536;
+    const rays = new Float32Array(nRays * 8);
+    for (let i = 0; i < nRays; i++) {
+      const rx = ((i & 255) + 0.5) / 256 * 1.96 - 0.98;
+      const rz = ((i >>> 8) + 0.5) / 256 * 1.96 - 0.98;
+      const o = i * 8;
+      rays[o] = rx; rays[o + 1] = 2.0; rays[o + 2] = rz; rays[o + 3] = 0.001;
+      rays[o + 4] = 0.0; rays[o + 5] = -1.0; rays[o + 6] = 0.0; rays[o + 7] = 100.0;
+    }
+    const dRays = mkBuf(rays), dHits = mkEmpty(nRays * 16);
+    const t = await timeBracketedOp(
+      (enc) => wg.spatial.encodeTraceClosest(enc, { nTris, nRays, nodes: dNodes, tris: dTris, rays: dRays, hits: dHits }),
+      { warmups: 6, runs: 10, repsPerRun: 8 }
+    );
+    const hits = await readCtor(dHits, 2048 * 4, Float32Array);
+    let maxErr = 0, hitCount = 0;
+    for (let i = 0; i < 2048; i++) {
+      const tHit = hits[i * 4];
+      if (tHit < 100.0) { hitCount++; maxErr = Math.max(maxErr, Math.abs(tHit - 2.0)); }
+    }
+    const mrays = (nRays / (t.medianMs * 1e3));
+    const pass = hitCount === 2048 && maxErr < 1e-4;
+    m12.bvh_raytrace_64k = { nTris, nRays, ms: t.medianMs, minMs: t.minMs, mraysPerSec: mrays, hitCount, maxErr, method: t.method, pass };
+    addSummaryRow({
+      milestone: "M12", key: "bvh_raytrace_64k", name: "wgSPATIAL Triangle BVH Raytrace", size: `${nTris.toLocaleString()} tris × 65K rays`,
+      wgMs: t.medianMs, metricStr: `${mrays.toFixed(1)} MRays/s`, refLabel: "8 KiB SMEM stack · pure WGSL",
+      pctText: "100% hits", pctClass: pass ? "good" : "err", accuracy: `hits=${hitCount}/2048 err=${fmtSci(maxErr)}`, pass,
+    });
+    log(`[M12] Triangle BVH Raytrace (${nTris} tris, 65K rays): ${t.medianMs.toFixed(3)} ms (${mrays.toFixed(1)} MRays/s, err=${fmtSci(maxErr)})`);
+    dVerts.destroy(); dIdx.destroy(); dNodes.destroy(); dTris.destroy(); dReadyA.destroy(); dReadyB.destroy(); dRays.destroy(); dHits.destroy();
+  }
+
+  // 12.5 Optional FP16 (shader-f16) Mixed-Precision Benchmarks (HGEMM, FlashAttention-2, 1D FFT)
+  if (!wg.hasF16) {
+    m12.fp16 = { supported: false, skipped: true };
+    log(`[M12] Optional feature "shader-f16" not supported on this adapter — FP16 benchmarks skipped cleanly.`);
+  } else {
+    m12.fp16 = { supported: true };
+    // HGEMM 1024 & 2048
+    for (const N of [1024, 2048]) {
+      const aF = new Float32Array(N * N), bF = new Float32Array(N * N);
+      for (let i = 0; i < N * N; i++) {
+        aF[i] = ((i * 2654435761 >>> 0) / 4294967296 - 0.5) * 0.5;
+        bF[i] = (((i + 17) * 2246822519 >>> 0) / 4294967296 - 0.5) * 0.5;
+      }
+      const aH = packF16Array(aF), bH = packF16Array(bF);
+      const aQ = unpackF16Array(aH), bQ = unpackF16Array(bH);
+      const dA = mkBuf(aH), dB = mkBuf(bH), dC = mkEmpty(N * N * 2);
+      const t = await timeBracketedOp(
+        (enc) => wg.blas.encodeHgemm(enc, { M: N, N, K: N, A: dA, B: dB, C: dC }),
+        { warmups: N === 2048 ? 3 : 6, runs: N === 2048 ? 8 : 10, repsPerRun: N === 2048 ? 3 : 8 }
+      );
+      const cOut = unpackF16Array(await readCtor(dC, 2 * N, Uint16Array));
+      let e2 = 0, r2 = 0;
+      for (let r = 0; r < 2; r++) {
+        for (let c = 0; c < N; c++) {
+          let s = 0;
+          for (let k = 0; k < N; k++) s += aQ[r * N + k] * bQ[k * N + c];
+          const d = cOut[r * N + c] - s;
+          e2 += d * d; r2 += s * s;
+        }
+      }
+      const relL2 = Math.sqrt(e2 / Math.max(r2, 1e-12));
+      const tflops = (2 * N * N * N) / (t.medianMs * 1e9);
+      const pass = relL2 < 2e-3;
+      const cudaKey = N === 1024 ? "cublas_sgemm_1024" : "cublas_sgemm_2048";
+      m12.fp16[`hgemm_${N}`] = { N, ms: t.medianMs, minMs: t.minMs, tflops, relL2, method: t.method, pass };
+      addSummaryRow({
+        milestone: "M12", key: `hgemm_f16_${N}`, name: "wgBLAS FP16 HGEMM (shader-f16)", size: `${N}×${N}`,
+        wgMs: t.medianMs, metricStr: `${tflops.toFixed(3)} TFLOPS`, cudaKey, accuracy: `relL2=${fmtSci(relL2)}`, pass,
+      });
+      log(`[M12] FP16 HGEMM ${N}x${N}: ${t.medianMs.toFixed(3)} ms (${tflops.toFixed(3)} TFLOPS, relL2=${fmtSci(relL2)})`);
+      dA.destroy(); dB.destroy(); dC.destroy();
+    }
+
+    // FlashAttention-2 F16 (D=64 & D=128)
+    for (const cfg of [{ bh: 32, seq: 1024, d: 64, cudaKey: "cuda_flashattn_4x8x1024x64" }, { bh: 16, seq: 512, d: 128, cudaKey: null }]) {
+      const { bh, seq, d, cudaKey } = cfg;
+      const tot = bh * seq * d;
+      const qF = new Float32Array(tot), kF = new Float32Array(tot), vF = new Float32Array(tot);
+      for (let i = 0; i < tot; i++) {
+        qF[i] = Math.sin(i * 0.13) * 0.6;
+        kF[i] = Math.cos(i * 0.17) * 0.6;
+        vF[i] = Math.sin(i * 0.07 + 1.0) * 0.6;
+      }
+      const qH = packF16Array(qF), kH = packF16Array(kF), vH = packF16Array(vF);
+      const qQ = unpackF16Array(qH), kQ = unpackF16Array(kH), vQ = unpackF16Array(vH);
+      const dQ = mkBuf(qH), dK = mkBuf(kH), dV = mkBuf(vH), dO = mkEmpty(tot * 2);
+      const t = await timeBracketedOp(
+        (enc) => wg.dnn.encodeFlashAttentionF16(enc, { batchHeads: bh, seqQ: seq, seqK: seq, headDim: d, causal: true, Q: dQ, K: dK, V: dV, O: dO }),
+        { warmups: 4, runs: 8, repsPerRun: 4 }
+      );
+      const oOut = unpackF16Array(await readCtor(dO, 4 * d, Uint16Array));
+      const sc = 1 / Math.sqrt(d);
+      let e2 = 0, r2 = 0;
+      for (let qi = 0; qi < 4; qi++) {
+        const vis = qi + 1;
+        const scores = new Float64Array(vis);
+        let mx = -Infinity;
+        for (let ki = 0; ki < vis; ki++) {
+          let dot = 0;
+          for (let j = 0; j < d; j++) dot += qQ[qi * d + j] * kQ[ki * d + j];
+          scores[ki] = dot * sc;
+          if (scores[ki] > mx) mx = scores[ki];
+        }
+        let sw = 0;
+        for (let ki = 0; ki < vis; ki++) { scores[ki] = Math.exp(scores[ki] - mx); sw += scores[ki]; }
+        for (let j = 0; j < d; j++) {
+          let acc = 0;
+          for (let ki = 0; ki < vis; ki++) acc += scores[ki] * vQ[ki * d + j];
+          const ref = acc / sw, got = oOut[qi * d + j];
+          e2 += (got - ref) ** 2; r2 += ref * ref;
+        }
+      }
+      const relL2 = Math.sqrt(e2 / Math.max(r2, 1e-12));
+      const tflops = (2 * bh * seq * seq * d) / (t.medianMs * 1e9);
+      const pass = relL2 < 3e-3;
+      m12.fp16[`fa2_d${d}`] = { bh, seq, d, ms: t.medianMs, minMs: t.minMs, tflops, relL2, method: t.method, pass };
+      addSummaryRow({
+        milestone: "M12", key: `fa2_f16_d${d}`, name: `wgDNN FP16 FlashAttention-2 (D=${d})`, size: `${bh}×${seq}×${d}`,
+        wgMs: t.medianMs, metricStr: `${tflops.toFixed(2)} TFLOPS`,
+        cudaKey, refLabel: cudaKey ? undefined : "HFMA2 + f32 softmax",
+        accuracy: `relL2=${fmtSci(relL2)}`, pass,
+      });
+      log(`[M12] FP16 FlashAttention-2 D=${d}: ${t.medianMs.toFixed(3)} ms (${tflops.toFixed(2)} TFLOPS, relL2=${fmtSci(relL2)})`);
+      dQ.destroy(); dK.destroy(); dV.destroy(); dO.destroy();
+    }
+
+    // 1D C2C FFT F16 (1024 x 4096)
+    {
+      const N = 1024, B = 4096, tot = N * B * 2;
+      const sigF = new Float32Array(tot);
+      for (let i = 0; i < tot; i++) sigF[i] = Math.sin(i * 0.031) * 0.8;
+      const sigH = packF16Array(sigF), sigQ = unpackF16Array(sigH);
+      const dIn = mkBuf(sigH), dFreq = mkEmpty(tot * 2), dInv = mkEmpty(tot * 2);
+      const t = await timeBracketedOp(
+        (enc) => wg.fft.encodeFft1dC2CF16(enc, { n: N, batch: B, input: dIn, output: dFreq }),
+        { warmups: 6, runs: 10, repsPerRun: 12 }
+      );
+      const encRt = device.createCommandEncoder();
+      const hRt = await wg.fft.encodeFft1dC2CF16(encRt, { n: N, batch: B, input: dFreq, output: dInv, inverse: true });
+      device.queue.submit([encRt.finish()]);
+      const invOut = unpackF16Array(await readCtor(dInv, N * 8, Uint16Array));
+      hRt.destroy();
+      let e2 = 0, r2 = 0;
+      for (let i = 0; i < invOut.length; i++) { e2 += (invOut[i] - sigQ[i]) ** 2; r2 += sigQ[i] * sigQ[i]; }
+      const relL2 = Math.sqrt(e2 / Math.max(r2, 1e-12));
+      const gflops = (5 * N * Math.log2(N) * B) / (t.medianMs * 1e6);
+      const pass = relL2 < 2e-2;
+      m12.fp16.fft_1024x4096 = { N, B, ms: t.medianMs, minMs: t.minMs, gflops, relL2, method: t.method, pass };
+      addSummaryRow({
+        milestone: "M12", key: "fft_f16_1024x4096", name: "wgFFT FP16 1D C2C FFT", size: "1024 × 4,096",
+        wgMs: t.medianMs, metricStr: `${gflops.toFixed(1)} GFLOPS`, cudaKey: "cufft_c2c_1024x4096",
+        accuracy: `rt relL2=${fmtSci(relL2)}`, pass,
+      });
+      log(`[M12] FP16 1D FFT 1024x4096: ${t.medianMs.toFixed(3)} ms (${gflops.toFixed(1)} GFLOPS, rt=${fmtSci(relL2)})`);
+      dIn.destroy(); dFreq.destroy(); dInv.destroy();
+    }
+  }
+
+  return m12;
+}
+
+// ============================================================================
 // Summarize M1–M6 results cleanly into the unified summary table
 // ============================================================================
 function appendM1Rows(r) {
@@ -1059,6 +1457,10 @@ async function runCompleteSuite() {
       await runStep(i, id, "M11 LLM Q4 & Auto-Subgroups Decode", async () => {
         milestones.m11_llm_subgroups = await runMilestone11Suite();
       });
+    } else if (id === "m12") {
+      await runStep(i, id, "M12 tf72, FP16, Zero-SFU Trig & BVH Raytracing", async () => {
+        milestones.m12_precision_fp16_rt = await runMilestone12Suite();
+      });
     }
   }
 
@@ -1174,10 +1576,20 @@ async function init() {
     $("card-timing").textContent = hasTimestamp ? "GPU timestamp-query" : "Wall-clock fallback";
     $("card-limits").textContent = `SMEM ${adapterSummary.limits.maxComputeWorkgroupStorageKB} KiB · Buffer ${adapterSummary.limits.maxBufferSizeMB} MB · ${res.features.join(", ") || "core"}`;
 
-    statusLine.textContent = "Ready! Click 'Run Complete M0–M11 Suite' (~45–90s) to benchmark & verify everything and export one JSON.";
+    statusLine.textContent = "Ready! Click 'Run Complete M0–M12 Suite' (~50–95s) to benchmark & verify everything and export one JSON.";
     $("btn-run-complete").disabled = false;
 
+    const applyModePreset = (isMobile) => {
+      if ($("chk-mobile-safe")) $("chk-mobile-safe").checked = isMobile;
+      const m9l = document.querySelector('#ms-grid input[value="m9_long"]');
+      if (m9l) m9l.checked = !isMobile;
+      statusLine.textContent = isMobile
+        ? "Mobile-Safe Mode selected (shorter bursts, UI frame yields, FA2 4K/8K unchecked). Tap Run to start!"
+        : "Desktop Mode selected (full M0–M12 bursts & FA2 4K/8K enabled). Click Run to start!";
+    };
     $("btn-run-complete").onclick = runCompleteSuite;
+    $("btn-preset-desktop").onclick = () => applyModePreset(false);
+    $("btn-preset-mobile").onclick = () => applyModePreset(true);
     $("btn-select-all").onclick = () => document.querySelectorAll("#ms-grid input").forEach((c) => { c.checked = true; });
     $("btn-select-none").onclick = () => document.querySelectorAll("#ms-grid input").forEach((c) => { c.checked = false; });
     $("btn-copy").onclick = async () => {

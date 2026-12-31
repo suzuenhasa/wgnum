@@ -71,9 +71,9 @@
         <p class="desc">Full pure-WGSL real-time raytracing engine: animated Karras Triangle BVH (<code>buildTriangleBvh</code> + zero-alloc <code>refitTriangleBvh</code>), smooth interpolated normals, Cook-Torrance GGX PBR, 1-bounce colored RTGI, 3 area lights (<code>Sobol32</code> QMC), reflecting pool, temporal reprojection + 3-pass albedo-demodulated SVGF denoiser &amp; AgX filmic bloom.</p>
       </a>
       <a class="card cinema" href="./13_fp16_tf72_lab.html">
-        <div class="tag cinema">13 &bull; Core 72-Bit tf72 (&gt; native f64!) &amp; FP16 (shader-f16) Benchmark Lab</div>
-        <h2>72-Bit Triple-Float vs. Native <code>float64</code> &amp; FP16 Speedup Shootout</h2>
-        <p class="desc">Interactive precision &amp; performance lab: runs a live Hilbert Cholesky ladder (<code>H₆&ndash;H₁₅</code>) proving WebGPU <code>tf72</code> (~21.6 digits) solves <code>H₁₄</code> (&kappa; &approx; 2.5&times;10<sup>19</sup>) where native CPU <code>float64</code> crashes, plus live GPU-timestamped <code>shader-f16</code> vs. <code>f32</code> speedups for HGEMM, FlashAttention-2 &amp; 1D FFT.</p>
+        <div class="tag cinema">13 &bull; FP16 (shader-f16) &bull; Emulated IEEE-754 FP64 (Ozaki &amp; 0-ULP) &bull; 72-Bit tf72</div>
+        <h2>Precision &amp; Speed Ladder: FP16, Emulated <code>binary64</code> Ozaki <code>DGEMM</code> &amp; 72-Bit <code>tf72</code></h2>
+        <p class="desc">Interactive precision &amp; performance lab: runs a live Hilbert Cholesky ladder (<code>H₆&ndash;H₁₅</code>) proving WebGPU <code>tf72</code> (~21.6 digits) solves <code>H₁₄&ndash;H₁₅</code> where CPU <code>float64</code> crashes, verifies <strong>0-ULP bit-exact <code>soft_f64</code></strong> &amp; <strong>CUDA-style Ozaki <code>DGEMM</code></strong> on raw <code>Float64Array</code>s at <code>1e+301</code> (100+ GFLOPS), plus GPU-timestamped <code>shader-f16</code> vs. <code>f32</code> speedups.</p>
       </a>
     </div>
 
@@ -101,8 +101,10 @@
       </a>
     </div>
     <footer>
-      <a href="/">&larr; Back to M0–M6 Interactive Showcases Arena</a> &nbsp;&bull;&nbsp;
-      <a href="/wgnum/m7_m10.html">M7–M10 Complete CUDA Kit Arena (wgRAND · wgTENSOR · wgDNN · wgGRAPH · wgSPATIAL) &rarr;</a>
+      <a href="/wgnum/">&larr; Home</a> &nbsp;&bull;&nbsp;
+      <a href="/wgnum/bench.html">⚡ Complete Benchmarks (M0–M12)</a> &nbsp;&bull;&nbsp;
+      <a href="/wgnum/fuzz.html">🧪 Property Fuzzer</a> &nbsp;&bull;&nbsp;
+      <a href="/wgnum/verify.html">✅ Cross-Vendor Verifier</a>
     </footer>
   </main>
 </body>
