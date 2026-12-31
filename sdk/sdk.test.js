@@ -869,5 +869,24 @@ describe("@suzuenhasa/wgnum SDK integrity & math helpers", () => {
     (await wgW32.core.encodeTf72PotrfSolve(enc32, { n: 14, A: mk(14 * 14 * 16), b: mk(14 * 16), L: mk(14 * 14 * 16), x: mk(14 * 16), status: mk(16) })).destroy();
     expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/tf72_ops:tf72_potrf_solve");
     await expect(wgW32.core.encodeTf72PotrfSolve(enc32, { n: 33, A: mk(33 * 33 * 16), b: mk(33 * 16), L: mk(33 * 33 * 16), x: mk(33 * 16), status: mk(16) })).rejects.toThrow(RangeError);
+
+    // 13. Bit-Exact Emulated IEEE-754 binary64 (soft_f64) & CUDA-style Ozaki DGEMM dispatch contracts
+    (await wgW32.core.encodeF64Arith(enc32, { n: 128, op: "div", a: mk(1024), b: mk(1024), out: mk(1024) })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/soft_f64_ops:f64_arith_batch");
+    (await wgW32.core.encodeCastF32ToF64(enc32, { n: 128, input: mk(512), output: mk(1024) })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/soft_f64_ops:f64_from_f32_batch");
+    (await wgW32.core.encodeCastF64ToF32(enc32, { n: 128, input: mk(1024), output: mk(512) })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/soft_f64_ops:f64_to_f32_batch");
+    (await wgW32.core.encodeF64DotPass1(enc32, { n: 512, a: mk(512 * 8), b: mk(512 * 8), partials: mk(64) })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/soft_f64_ops:f64_dot_pass1");
+    (await wgW32.blas.encodeDgemm(enc32, { M: 16, N: 16, K: 16, A: mk(2048), B: mk(2048), C: mk(2048) })).destroy();
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/soft_f64_ops:f64_gemm_exact");
+    w32.dispatchedPipes.length = 0;
+    (await wgW32.blas.encodeDgemmOzaki(enc32, { M: 64, N: 64, K: 64, A: mk(64 * 64 * 8), B: mk(64 * 64 * 8), C: mk(64 * 64 * 8), alpha: 1.5, beta: 0.5 })).destroy();
+    expect(w32.dispatchedPipes[0]).toBe("wgnum:core/soft_f64_ops:ozaki_row_max_exp");
+    expect(w32.dispatchedPipes[1]).toBe("wgnum:core/soft_f64_ops:ozaki_col_max_exp");
+    expect(w32.dispatchedPipes.includes("wgnum:blas/sgemm_nn:main")).toBe(true);
+    expect(w32.dispatchedPipes.filter((p) => p === "wgnum:core/soft_f64_ops:ozaki_accum_plane").length).toBe(7);
+    expect(w32.dispatchedPipes.at(-1)).toBe("wgnum:core/soft_f64_ops:ozaki_finalize_c");
   });
 });

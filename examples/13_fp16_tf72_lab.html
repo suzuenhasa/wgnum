@@ -41,16 +41,17 @@
 <body>
 <main>
   <a href="./index.html">&larr; All wgnum Examples</a> &nbsp;&bull;&nbsp;
-  <a href="/fuzz.html?only=core_tf72_precision,fp16_mixed_precision">🧪 Run Property Fuzzer (tf72 + FP16)</a>
-  <h1>13 &bull; 72-Bit Triple-Float (<code>tf72</code> &gt; <code>float64</code>) &amp; FP16 (<code>shader-f16</code>) Lab</h1>
+  <a href="/fuzz.html?only=core_tf72_precision,fp16_mixed_precision,core_soft_f64_ozaki">🧪 Run Property Fuzzer (tf72 + FP16 + Emulated FP64)</a>
+  <h1>13 &bull; Precision &amp; Speed Ladder: FP16 &bull; Emulated FP64 (Ozaki &amp; 0-ULP) &bull; 72-Bit <code>tf72</code></h1>
   <p class="lead">
-    Live GPU precision &amp; performance verification: tests <strong>72-bit <code>tf72</code> (~21.67 digits)</strong> beating native CPU <code>float64</code> on Hilbert <code>H₁₃–H₁₅</code> Cholesky &amp; <code>&kappa; = 10¹⁸</code> cancellation, alongside hardware-timed <strong>FP16 (<code>shader-f16</code>) vs. FP32</strong> HGEMM, FlashAttention-2 &amp; 1D FFT!
+    Live GPU verification across every precision tier: <strong>72-bit <code>tf72</code> (~21.67 digits)</strong> beating CPU <code>float64</code> on Hilbert <code>H₁₄–H₁₅</code>, <strong>bit-exact 0-ULP IEEE-754 <code>soft_f64</code> + CUDA-style Ozaki <code>DGEMM</code></strong> on raw zero-copy <code>Float64Array</code>s across <code>10&plusmn;301</code>, and hardware-timed <strong>FP16 (<code>shader-f16</code>)</strong>!
   </p>
 
   <div class="bar">
-    <button id="btnRun">▶ Run Both Labs (72-bit tf72 + FP16)</button>
-    <button id="btnTf72" class="sec">Run 72-Bit tf72 Only</button>
-    <button id="btnFp16" class="sec">Run FP16 Benchmark Only</button>
+    <button id="btnRun">▶ Run All Labs (tf72 + FP64 + FP16)</button>
+    <button id="btnTf72" class="sec">72-Bit tf72 Only</button>
+    <button id="btnF64" class="sec">Emulated FP64 &amp; Ozaki Only</button>
+    <button id="btnFp16" class="sec">FP16 Only</button>
     <button id="btnCopy" class="sec" disabled>📋 Copy JSON</button>
     <span id="statusTxt" style="color:var(--muted);font-size:13px;">Ready</span>
   </div>
@@ -85,7 +86,16 @@
     <tbody id="tbArith"></tbody>
   </table>
 
-  <h2>3. Mixed-Precision FP16 (<code>shader-f16</code>) vs. FP32 Speed &amp; Accuracy Shootout</h2>
+  <h2>3. Emulated IEEE-754 <code>binary64</code> (<code>soft_f64</code> 0-ULP &amp; CUDA-Style Ozaki <code>DGEMM</code>)</h2>
+  <p class="sub">Zero-copy raw <code>Float64Array</code> GPU buffers (<code>vec2&lt;u32&gt;</code>), full <code>10<sup>&minus;308</sup>..10<sup>+308</sup></code> dynamic range, immune to <code>-ffast-math</code>! Compares 0-ULP exact scalar/DGEMM vs. CUDA-style 7-slice Ozaki DGEMM.</p>
+  <table>
+    <thead>
+      <tr><th>Workload</th><th>Shape / Range</th><th>GPU Time</th><th>Metric</th><th>Accuracy / Bit Diffs</th><th>Pass</th></tr>
+    </thead>
+    <tbody id="tbFp64"></tbody>
+  </table>
+
+  <h2>4. Mixed-Precision FP16 (<code>shader-f16</code>) vs. FP32 Speed &amp; Accuracy Shootout</h2>
   <p class="sub">Hardware GPU timestamps when available (fallback to synced wall time). Compares <code>f16</code> inputs/SMEM + <code>f32</code> accumulation against baseline <code>f32</code> kernels.</p>
   <table>
     <thead>
@@ -224,6 +234,7 @@ const HILBERT_KAPPA = {
 
 let device = null, adapter = null, wg = null, caps = null, hasTs = false, lastJson = null;
 let gpuErrors = [];
+let gpuErrorCount = 0;
 
 async function ensureGpu() {
   if (device) return;
@@ -231,8 +242,9 @@ async function ensureGpu() {
   adapter = res.adapter;
   device = res.device;
   device.addEventListener("uncapturederror", (e) => {
-    gpuErrors.push(e.error?.message || String(e.error));
-    $("statusTxt").textContent = `WebGPU Error: ${gpuErrors[gpuErrors.length - 1]}`;
+    gpuErrorCount++;
+    if (gpuErrors.length < 20) gpuErrors.push(e.error?.message || String(e.error));
+    $("statusTxt").textContent = `WebGPU Error (${gpuErrorCount}): ${gpuErrors[0]}`;
     $("statusTxt").style.color = "var(--fail)";
   });
   hasTs = device.features.has("timestamp-query");
@@ -247,8 +259,8 @@ async function ensureGpu() {
 }
 
 async function timeGpu(encodeFn, batchReps = 8, trials = 5) {
-  // Warmup
-  {
+  // Warmup (2 passes so GPU boost clocks stabilize cleanly before timestamping)
+  for (let w = 0; w < 2; w++) {
     const enc = device.createCommandEncoder();
     const h = await encodeFn(enc);
     device.queue.submit([enc.finish()]);
@@ -522,11 +534,122 @@ async function runFp16Lab() {
   return { supported: true, benchmarks: benches };
 }
 
-async function runAll({ doTf72 = true, doFp16 = true } = {}) {
-  $("btnRun").disabled = $("btnTf72").disabled = $("btnFp16").disabled = true;
+async function runFp64Lab() {
+  $("tbFp64").innerHTML = "";
+  const rows = [];
+  const addRow = (name, shape, timeStr, metricStr, accStr, pass) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${name}</td><td>${shape}</td><td>${timeStr}</td><td class="purp">${metricStr}</td><td>${accStr}</td><td class="${pass ? "ok" : "fail"}">${pass ? "PASS ✓" : "FAIL"}</td>`;
+    $("tbFp64").appendChild(tr);
+  };
+
+  // 1. 0-ULP Bit-Exact Scalar Ops (512 elements x 5 ops = 2,560 IEEE-754 checks incl. subnormals & 1e+-300)
+  {
+    const n = 512;
+    const a64 = new Float64Array(n), b64 = new Float64Array(n);
+    const specials = [0, -0, 1, -1, Infinity, -Infinity, NaN, 5e-324, 2.225073858507201e-308, 2.2250738585072014e-308, 1.7976931348623157e308, -1.7976931348623157e308, 1e300, -1e300, 1e-300, -1e-300];
+    let s = 123456789;
+    const rnd = () => { s = (Math.imul(1664525, s) + 1013904223) >>> 0; return s / 4294967296; };
+    for (let i = 0; i < n; i++) {
+      if (i < specials.length) { a64[i] = specials[i]; b64[i] = specials[(i * 7 + 1) % specials.length]; }
+      else {
+        const e1 = Math.floor(rnd() * 2000) - 1000;
+        const e2 = (i & 1) ? e1 + Math.floor(rnd() * 100) - 50 : Math.floor(rnd() * 2000) - 1000;
+        a64[i] = (rnd() * 2 - 1) * (2 ** e1);
+        b64[i] = (rnd() * 2 - 1) * (2 ** e2);
+      }
+    }
+    const gA = mkBuf(device, a64), gB = mkBuf(device, b64);
+    const gAdd = mkEmpty(device, n * 8), gSub = mkEmpty(device, n * 8), gMul = mkEmpty(device, n * 8), gDiv = mkEmpty(device, n * 8), gSq = mkEmpty(device, n * 8);
+    const enc = device.createCommandEncoder();
+    const hs = [
+      await wg.core.encodeF64Arith(enc, { n, op: "add", a: gA, b: gB, out: gAdd }),
+      await wg.core.encodeF64Arith(enc, { n, op: "sub", a: gA, b: gB, out: gSub }),
+      await wg.core.encodeF64Arith(enc, { n, op: "mul", a: gA, b: gB, out: gMul }),
+      await wg.core.encodeF64Arith(enc, { n, op: "div", a: gA, b: gB, out: gDiv }),
+      await wg.core.encodeF64Arith(enc, { n, op: "sqrt", a: gA, out: gSq }),
+    ];
+    device.queue.submit([enc.finish()]);
+    const [oAdd, oSub, oMul, oDiv, oSq] = await Promise.all([
+      readBuf(device, gAdd, Float64Array, n), readBuf(device, gSub, Float64Array, n),
+      readBuf(device, gMul, Float64Array, n), readBuf(device, gDiv, Float64Array, n), readBuf(device, gSq, Float64Array, n),
+    ]);
+    [...hs, gA, gB, gAdd, gSub, gMul, gDiv, gSq].forEach((b) => b.destroy());
+
+    const eqBits = (x, y) => Number.isNaN(y) ? Number.isNaN(x) : (new BigUint64Array(new Float64Array([x]).buffer)[0] === new BigUint64Array(new Float64Array([y]).buffer)[0]);
+    let diffs = 0;
+    for (let i = 0; i < n; i++) {
+      if (!eqBits(oAdd[i], a64[i] + b64[i])) diffs++;
+      if (!eqBits(oSub[i], a64[i] - b64[i])) diffs++;
+      if (!eqBits(oMul[i], a64[i] * b64[i])) diffs++;
+      if (!eqBits(oDiv[i], a64[i] / b64[i])) diffs++;
+      if (!eqBits(oSq[i], Math.sqrt(a64[i]))) diffs++;
+    }
+    const pass = diffs === 0;
+    addRow("soft_f64 Bit-Exact IEEE-754 Ops", "512 × 5 ops (5e-324..1.8e308)", "—", "0-ULP Exact", `${diffs} / ${n * 5} bit diffs`, pass);
+    rows.push({ name: "soft_f64_bit_exact", totalOps: n * 5, bitDiffs: diffs, pass });
+  }
+
+  // 2. CUDA-Style Ozaki DGEMM at 1e+301 (impossible in f32 / df64 / tf72!)
+  {
+    const N = 64, sc = 2 ** 500, invSc2 = 2 ** -1000;
+    const a64 = new Float64Array(N * N), b64 = new Float64Array(N * N);
+    for (let i = 0; i < N * N; i++) {
+      a64[i] = Math.sin(i * 0.17) * sc;
+      b64[i] = Math.cos(i * 0.23) * sc;
+    }
+    const gA = mkBuf(device, a64), gB = mkBuf(device, b64), gC = mkEmpty(device, N * N * 8);
+    const ms = await timeGpu((enc) => wg.blas.encodeDgemmOzaki(enc, { M: N, N, K: N, A: gA, B: gB, C: gC }), 1, 5);
+    const cOut = await readBuf(device, gC, Float64Array, N * N);
+    [gA, gB, gC].forEach((b) => b.destroy());
+    let e2 = 0, r2 = 0;
+    for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+      let s = 0;
+      for (let k = 0; k < N; k++) s += a64[i * N + k] * b64[k * N + j];
+      const d = (cOut[i * N + j] - s) * invSc2, rv = s * invSc2;
+      e2 += d * d; r2 += rv * rv;
+    }
+    const rel = Math.sqrt(e2 / Math.max(r2, 1e-30));
+    const pass = Number.isFinite(rel) && rel < 1e-14;
+    addRow("Ozaki DGEMM @ 2^500 × 2^500 (~1e+301!)", `${N}×${N} (Float64Array)`, `${ms.toFixed(2)} ms`, "10^301 Safe!", `relL2=${rel.toExponential(2)}`, pass);
+    rows.push({ name: "ozaki_1e301", N, ms, relL2: rel, pass });
+  }
+
+  // 3. Speed Comparison: Exact soft_f64 DGEMM (256x256) vs CUDA-Style Ozaki DGEMM (512x512 & 1024x1024)
+  for (const cfg of [{ name: "soft_f64 Exact DGEMM", mode: "exact", N: 256 }, { name: "CUDA-Style Ozaki DGEMM (7×8b)", mode: "ozaki", N: 512 }, { name: "CUDA-Style Ozaki DGEMM (7×8b)", mode: "ozaki", N: 1024 }]) {
+    const { name, mode, N } = cfg;
+    const a64 = new Float64Array(N * N), b64 = new Float64Array(N * N);
+    for (let i = 0; i < N * N; i++) {
+      a64[i] = Math.sin(i * 0.1234567890123) * 0.75;
+      b64[i] = Math.cos(i * 0.9876543210987) * 0.75;
+    }
+    const gA = mkBuf(device, a64), gB = mkBuf(device, b64), gC = mkEmpty(device, N * N * 8);
+    const ms = await timeGpu((enc) => wg.blas.encodeDgemm(enc, { M: N, N, K: N, A: gA, B: gB, C: gC, mode }), 1, 5);
+    const cOut = await readBuf(device, gC, Float64Array, 2 * N);
+    [gA, gB, gC].forEach((b) => b.destroy());
+    let e2 = 0, r2 = 0;
+    for (let r = 0; r < 2; r++) for (let c = 0; c < N; c++) {
+      let s = 0;
+      for (let k = 0; k < N; k++) s += a64[r * N + k] * b64[k * N + c];
+      const d = cOut[r * N + c] - s;
+      e2 += d * d; r2 += s * s;
+    }
+    const rel = Math.sqrt(e2 / Math.max(r2, 1e-30));
+    const gf = (2 * N * N * N) / (ms * 1e6);
+    const pass = Number.isFinite(rel) && rel < 1e-14;
+    addRow(name, `${N}×${N} (Float64Array)`, `${ms.toFixed(2)} ms`, `${gf.toFixed(1)} GFLOPS`, `relL2=${rel.toExponential(2)}`, pass);
+    rows.push({ name: `${mode}_dgemm_${N}`, N, ms, gflops: gf, relL2: rel, pass });
+  }
+
+  return rows;
+}
+
+async function runAll({ doTf72 = true, doFp64 = true, doFp16 = true } = {}) {
+  $("btnRun").disabled = $("btnTf72").disabled = $("btnF64").disabled = $("btnFp16").disabled = true;
   $("statusTxt").style.color = "var(--muted)";
   $("statusTxt").textContent = "Initializing WebGPU...";
   gpuErrors = [];
+  gpuErrorCount = 0;
   try {
     await ensureGpu();
     const out = {
@@ -536,16 +659,18 @@ async function runAll({ doTf72 = true, doFp16 = true } = {}) {
       df64Canary: caps,
     };
     if (doTf72) { $("statusTxt").textContent = "Running 72-bit tf72 Hilbert & BigInt tests..."; out.tf72 = await runTf72Lab(); }
+    if (doFp64) { $("statusTxt").textContent = "Running Emulated IEEE-754 FP64 & CUDA-style Ozaki DGEMM..."; out.fp64 = await runFp64Lab(); }
     if (doFp16) { $("statusTxt").textContent = "Benchmarking FP16 vs FP32 on GPU..."; out.fp16 = await runFp16Lab(); }
     out.gpuErrors = [...gpuErrors];
     const h14 = out.tf72?.hilbert?.find((x) => x.n === 14);
     const tfOk = !out.tf72 || (h14?.tf72Status === 0 && h14?.tf72Bwd < 1e-18 && out.tf72.arith.every((a) => a.pass));
+    const f64Ok = !out.fp64 || out.fp64.every((r) => r.pass);
     const f16Ok = !out.fp16 || !out.fp16.supported || out.fp16.benchmarks.every((b) => b.pass);
-    const allOk = gpuErrors.length === 0 && tfOk && f16Ok;
-    $("hwVerdict").textContent = gpuErrors.length > 0 ? `GPU ERROR (${gpuErrors.length})` : (allOk ? "ALL TESTS PASS ✓" : "CHECK FAILURES");
+    const allOk = gpuErrors.length === 0 && tfOk && f64Ok && f16Ok;
+    $("hwVerdict").textContent = gpuErrorCount > 0 ? `GPU ERROR (${gpuErrorCount})` : (allOk ? "ALL TESTS PASS ✓" : "CHECK FAILURES");
     $("hwVerdict").className = `v ${allOk ? "ok" : "fail"}`;
-    $("statusTxt").textContent = gpuErrors.length > 0 ? `Done with ${gpuErrors.length} WebGPU error(s)` : "Done!";
-    if (gpuErrors.length > 0) $("statusTxt").style.color = "var(--fail)";
+    $("statusTxt").textContent = gpuErrorCount > 0 ? `Done with ${gpuErrorCount} WebGPU error(s)` : "Done!";
+    if (gpuErrorCount > 0) $("statusTxt").style.color = "var(--fail)";
     lastJson = JSON.stringify(out, null, 2);
     $("jsonOut").textContent = lastJson;
     $("btnCopy").disabled = false;
@@ -554,13 +679,14 @@ async function runAll({ doTf72 = true, doFp16 = true } = {}) {
     $("hwVerdict").className = "v fail";
     $("statusTxt").textContent = "Error";
   } finally {
-    $("btnRun").disabled = $("btnTf72").disabled = $("btnFp16").disabled = false;
+    $("btnRun").disabled = $("btnTf72").disabled = $("btnF64").disabled = $("btnFp16").disabled = false;
   }
 }
 
-$("btnRun").onclick = () => runAll({ doTf72: true, doFp16: true });
-$("btnTf72").onclick = () => runAll({ doTf72: true, doFp16: false });
-$("btnFp16").onclick = () => runAll({ doTf72: false, doFp16: true });
+$("btnRun").onclick = () => runAll({ doTf72: true, doFp64: true, doFp16: true });
+$("btnTf72").onclick = () => runAll({ doTf72: true, doFp64: false, doFp16: false });
+$("btnF64").onclick = () => runAll({ doTf72: false, doFp64: true, doFp16: false });
+$("btnFp16").onclick = () => runAll({ doTf72: false, doFp64: false, doFp16: true });
 $("btnCopy").onclick = () => lastJson && navigator.clipboard.writeText(lastJson);
 </script>
 </body>

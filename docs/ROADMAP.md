@@ -1,6 +1,6 @@
 # `wgnum` Roadmap & Precision Architecture Log
 
-This document tracks major capabilities beyond the initial `v0.2` baseline — both recently shipped tiers (**72-bit `tf72`**, **FP16 `shader-f16`**, **compensated `<= 1.29 ULP` zero-SFU trig**) and upcoming milestones.
+This document tracks major capabilities beyond the initial `v0.2` baseline — both recently shipped tiers (**Emulated IEEE-754 `binary64` `soft_f64` + CUDA-style Ozaki `DGEMM`**, **72-bit `tf72`**, **FP16 `shader-f16`**, **compensated `<= 1.29 ULP` zero-SFU trig**) and upcoming milestones.
 
 ---
 
@@ -32,7 +32,21 @@ This document tracks major capabilities beyond the initial `v0.2` baseline — b
 
 ---
 
-## 3. `wgSPATIAL` Raytracing Expansion
+## 3. Emulated IEEE-754 `binary64` (`soft_f64` 0-ULP & CUDA-Style Ozaki `DGEMM`) — ✅ SHIPPED
+
+### What Shipped
+- **Pure-`u32` Bit-Exact IEEE-754 `binary64` (`shaders/core/soft_f64.wgsl`):** Zero-copy on raw JS `Float64Array` / Rust `&[f64]` GPU buffers (`vec2<u32>` little-endian) with full 11-bit exponent (`10^-308..10^+308`), subnormals down to `5e-324`, `±Inf`, `NaN`, `-0.0`, and round-to-nearest-even (`f64_add`, `f64_sub`, `f64_mul`, `f64_div`, `f64_sqrt`, `f64_fma`, `f64_ldexp`, `f64_from_i32_ldexp`, exact `f32↔f64` casts). Completely immune to GPU `-ffast-math` reassociation!
+- **CUDA-Style Ozaki Scheme Emulated FP64 `DGEMM` (`shaders/core/soft_f64_ops.wgsl` + `wg.blas.encodeDgemmOzaki`):** Splits rows of `A` and columns of `B` into 7 balanced signed 8-bit integer slices in `[-128, +128]` + shared 11-bit exponents (`10±308` safe!), executes all 28 triangular slice products (`p + q <= 6`) with zero rounding error on `sgemm_v2_tiled` grouped by diagonal into 1 compute pass, and fuses each diagonal via exact `i32` sum + `f64_from_i32_ldexp` (4× fewer `soft_f64` accumulation passes).
+- **Live RTX 2070 Verification (`examples/13_fp16_tf72_lab.html` & `/fuzz.html` `core_soft_f64_ozaki`):**
+  - `soft_f64_bit_exact`: **`0 / 2,560` bit diffs** (`0-ULP` identical to CPU IEEE-754 `double` across `5e-324..1.8e308`, `±Inf`, `NaN`, `-0.0`).
+  - `ozaki_1e301` (`2⁵⁰⁰ × 2⁵⁰⁰ ≈ 1e+301`): **`relL2 = 5.96e-16`** (impossible in `f32`/`df64`/`tf72`).
+  - `exact_dgemm_256`: **`5.96 ms` (`5.63 GFLOPS`), `relL2 = 0`** (bit-identical to CPU `f64`).
+  - `ozaki_dgemm_1024`: **`21.04 ms` (`102.1 GFLOPS` — `43.2%` of native hardware RTX 2070 cuBLAS FP64 `236.4 GFLOPS`!), `relL2 = 2.14e-15`**.
+  - Property 15 fuzzer (`core_soft_f64_ozaki`): **12/12 trials PASS** (`0-ULP scalar · exact=0.0e+0 · ozaki=1.7e-16` at `2^-480`, `0` GPU errors).
+
+---
+
+## 4. `wgSPATIAL` Raytracing Expansion
 
 Building on `shaders/spatial/bvh_ray_lib.wgsl` and `shaders/spatial/bvh_raytrace.wgsl` (Karras LBVH + animated zero-alloc `refitTriangleBvh` + bank-conflict-free SMEM traversal stack):
 - **Binned SAH / PLOC BVH Builder:** Higher traversal quality than pure Morton LBVH for complex architectural meshes with mixed triangle sizes (2×–3× fewer AABB tests on high-overlap scenes).
@@ -41,7 +55,7 @@ Building on `shaders/spatial/bvh_ray_lib.wgsl` and `shaders/spatial/bvh_raytrace
 
 ---
 
-## 4. Expanded Zero-SFU Exact Transcendentals (`core/trig_exact.wgsl`)
+## 5. Expanded Zero-SFU Exact Transcendentals (`core/trig_exact.wgsl`)
 
 `core/trig_exact.wgsl` (compensated 6-part Cody–Waite 24-bit `f32`, exhaustively verified `<= 1.29 ULP` across `[-102,943, +102,943]` with `trig_init(u0)` fast-math guard) and `core/df64_trig.wgsl` (48-bit `df64`) already eliminate WebGPU's `2^-11` SFU error for `sin`, `cos`, `sincos`, `tan`, `atan`, `atan2`, `asin`, and `acos`. Planned extensions:
 - **`exp_exact` / `log_exact` / `pow_exact`** (24-bit `f32` and 48-bit `df64` variants — WGSL only guarantees `3 + 2*|x|` ULP for `exp`/`log` on `f32`, which degrades badly on mobile SFUs).
@@ -49,7 +63,7 @@ Building on `shaders/spatial/bvh_ray_lib.wgsl` and `shaders/spatial/bvh_raytrace
 
 ---
 
-## 5. Cross-Vendor Hardware Benchmark Matrix
+## 6. Cross-Vendor Hardware Benchmark Matrix
 
 Expand independent archived M0–M11 JSON benchmarks and vendor-specific subgroup tuning beyond NVIDIA Turing (RTX 2070 DX12), Apple M5 Pro (Metal), and ARM Mali Valhall (Android Vulkan) to cover:
 - **AMD RDNA 2 / 3 / 4** (Wave32 & Wave64 subgroup paths)

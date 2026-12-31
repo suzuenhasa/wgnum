@@ -11,6 +11,8 @@ export const SHADER_MANIFEST = {
     trig_exact_batch: { path: "core/trig_exact_batch.wgsl", entryPoints: ["trig_f32_sincos", "trig_f32_atan2", "trig_f32_asin_acos", "trig_df64_sincos", "trig_df64_atan2", "trig_df64_asin_acos"], prepend: ["core/df64.wgsl", "core/trig_exact.wgsl", "core/df64_trig.wgsl"] },
     tf72:             { path: "core/tf72.wgsl",             entryPoints: [], library: true, prepend: ["core/df64.wgsl"] },
     tf72_ops:         { path: "core/tf72_ops.wgsl",         entryPoints: ["tf72_arith_batch", "tf72_dot_pass1", "tf72_gemm", "tf72_potrf_solve"], prepend: ["core/df64.wgsl", "core/tf72.wgsl"] },
+    soft_f64:         { path: "core/soft_f64.wgsl",         entryPoints: [], library: true },
+    soft_f64_ops:     { path: "core/soft_f64_ops.wgsl",     entryPoints: ["f64_arith_batch", "f64_from_f32_batch", "f64_to_f32_batch", "f64_dot_pass1", "f64_gemm_exact", "ozaki_row_max_exp", "ozaki_col_max_exp", "ozaki_slice_a", "ozaki_slice_b", "ozaki_accum_plane", "ozaki_finalize_c"], prepend: ["core/soft_f64.wgsl"] },
     df64_canary:      { path: "core/df64_canary.wgsl",      entryPoints: ["main"], prepend: ["core/df64.wgsl"] },
     stream_copy:      { path: "core/stream_copy.wgsl",      entryPoints: ["main"] },
     exclusive_scan:   { path: "core/exclusive_scan_u32.wgsl", entryPoints: ["scan_local", "add_offsets"] },

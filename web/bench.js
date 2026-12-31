@@ -997,6 +997,44 @@ async function runMilestone12Suite() {
     dA.destroy(); dB.destroy(); dC.destroy();
   }
 
+  // 12.3b Emulated IEEE-754 binary64 (soft_f64 0-ULP + CUDA-Style Ozaki DGEMM on raw Float64Array!)
+  {
+    const N = mob ? 256 : 1024;
+    const a64 = new Float64Array(N * N), b64 = new Float64Array(N * N);
+    for (let i = 0; i < N * N; i++) {
+      a64[i] = Math.sin(i * 0.1234567890123) * 0.75;
+      b64[i] = Math.cos(i * 0.9876543210987) * 0.75;
+    }
+    const dA = mkBuf(a64), dB = mkBuf(b64), dC = mkEmpty(N * N * 8);
+    const t = await timeBracketedOp(
+      (enc) => wg.blas.encodeDgemmOzaki(enc, { M: N, N, K: N, A: dA, B: dB, C: dC }),
+      { warmups: 1, runs: mob ? 3 : 5, repsPerRun: 1 }
+    );
+    const cOut = await readCtor(dC, 2 * N, Float64Array);
+    let e2 = 0, r2 = 0;
+    for (let r = 0; r < 2; r++) {
+      for (let c = 0; c < N; c++) {
+        let s = 0;
+        for (let k = 0; k < N; k++) s += a64[r * N + k] * b64[k * N + c];
+        const d = cOut[r * N + c] - s;
+        e2 += d * d; r2 += s * s;
+      }
+    }
+    const relL2 = Math.sqrt(e2 / Math.max(r2, 1e-30));
+    const gflops = (2 * N * N * N) / (t.medianMs * 1e6);
+    const pass = relL2 < 1e-14;
+    m12.dgemm_ozaki = { N, ms: t.medianMs, minMs: t.minMs, gflops, relL2, method: t.method, pass };
+    addSummaryRow({
+      milestone: "M12", key: `dgemm_ozaki_${N}`, name: "wgBLAS Ozaki Emulated FP64 DGEMM", size: `${N}×${N} (Float64Array)`,
+      wgMs: t.medianMs, metricStr: `${gflops.toFixed(1)} GFLOPS (f64)`,
+      cudaKey: N === 1024 ? "cublas_dgemm_1024" : null,
+      refLabel: N === 1024 ? undefined : "53b IEEE-754 · 10^±308",
+      accuracy: `relL2=${fmtSci(relL2)}`, pass,
+    });
+    log(`[M12] Ozaki Emulated FP64 DGEMM ${N}x${N}: ${t.medianMs.toFixed(3)} ms (${gflops.toFixed(1)} GFLOPS, relL2=${fmtSci(relL2)})`);
+    dA.destroy(); dB.destroy(); dC.destroy();
+  }
+
   // 12.4 Pure-WGSL Triangle BVH Build + Closest-Hit Raytracing (4,608 tris × 65,536 rays)
   {
     const grid = 48;

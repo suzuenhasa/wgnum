@@ -17,6 +17,8 @@ pub mod core {
     pub const TRIG_EXACT_BATCH_BODY: &str = include_str!("../shaders/core/trig_exact_batch.wgsl");
     pub const TF72_LIB: &str = include_str!("../shaders/core/tf72.wgsl");
     pub const TF72_OPS_BODY: &str = include_str!("../shaders/core/tf72_ops.wgsl");
+    pub const SOFT_F64_LIB: &str = include_str!("../shaders/core/soft_f64.wgsl");
+    pub const SOFT_F64_OPS_BODY: &str = include_str!("../shaders/core/soft_f64_ops.wgsl");
     pub const DF64_CANARY_BODY: &str = include_str!("../shaders/core/df64_canary.wgsl");
     pub const STREAM_COPY: &str = include_str!("../shaders/core/stream_copy.wgsl");
     pub const EXCLUSIVE_SCAN_U32: &str = include_str!("../shaders/core/exclusive_scan_u32.wgsl");
@@ -41,6 +43,11 @@ pub mod core {
     /// Compose `df64.wgsl` + `tf72.wgsl` (72-bit triple-float library) with any downstream `tf72` shader body.
     pub fn compose_tf72(body: &str) -> String {
         format!("{DF64_LIB}\n{TF72_LIB}\n{body}")
+    }
+
+    /// Compose `soft_f64.wgsl` (bit-exact IEEE-754 binary64 library) with any downstream `soft_f64` shader body.
+    pub fn compose_soft_f64(body: &str) -> String {
+        format!("{SOFT_F64_LIB}\n{body}")
     }
 
     /// Prepare a WebGPU `enable subgroups;` WGSL shader for native `wgpu` / `naga`.
@@ -714,12 +721,13 @@ mod tests {
     }
 
     #[test]
-    fn all_92_wgsl_shader_files_parse_and_validate_with_naga() {
+    fn all_94_wgsl_shader_files_parse_and_validate_with_naga() {
         let df64_canary = core::compose_df64(core::DF64_CANARY_BODY);
         let df64_trig_lib = core::compose_df64(core::DF64_TRIG_LIB);
         let trig_exact_batch = core::compose_df64_trig(core::TRIG_EXACT_BATCH_BODY);
         let tf72_lib = core::compose_df64(core::TF72_LIB);
         let tf72_ops = core::compose_tf72(core::TF72_OPS_BODY);
+        let soft_f64_ops = core::compose_soft_f64(core::SOFT_F64_OPS_BODY);
         let orbital_fit = core::compose_df64(demos::ORBITAL_FIT_BODY);
         let fft_1d_df64 = core::compose_df64(fft::FFT_1D_DF64_BODY);
         let tensor_reduce = core::compose_df64(tensor::TENSOR_REDUCE_BODY);
@@ -736,12 +744,14 @@ mod tests {
         validate_wgsl("core/trig_exact", core::TRIG_EXACT_LIB);
         validate_wgsl("core/df64_trig", &df64_trig_lib);
         validate_wgsl("core/tf72", &tf72_lib);
+        validate_wgsl("core/soft_f64", core::SOFT_F64_LIB);
         validate_wgsl("spatial/bvh_ray_lib", spatial::BVH_RAY_LIB);
 
         let all: &[(&str, &str)] = &[
             ("core/df64_canary", &df64_canary),
             ("core/trig_exact_batch", &trig_exact_batch),
             ("core/tf72_ops", &tf72_ops),
+            ("core/soft_f64_ops", &soft_f64_ops),
             ("core/stream_copy", core::STREAM_COPY),
             ("core/exclusive_scan_u32", core::EXCLUSIVE_SCAN_U32),
             ("core/radix_sort_u32", core::RADIX_SORT_U32),
@@ -827,7 +837,7 @@ mod tests {
             ("demos/fft_spectral_lab", demos::FFT_SPECTRAL_LAB),
             ("demos/fft_spectral_render", demos::FFT_SPECTRAL_RENDER),
         ];
-        assert_eq!(all.len(), 87); // 87 modules + 5 shared libraries (df64, trig_exact, df64_trig, tf72, bvh_ray_lib) = 92 .wgsl files
+        assert_eq!(all.len(), 88); // 88 modules + 6 shared libraries (df64, trig_exact, df64_trig, tf72, soft_f64, bvh_ray_lib) = 94 .wgsl files
 
         for (name, src) in all {
             validate_wgsl(name, src);

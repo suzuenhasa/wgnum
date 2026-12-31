@@ -261,6 +261,19 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
     encodeTf72PotrfSolve(encoder: GPUCommandEncoder, args: {
       n: number; A: GPUBuffer; b: GPUBuffer; L: GPUBuffer; x: GPUBuffer; status: GPUBuffer; useFma?: boolean;
     }): Promise<GPUBuffer>;
+    encodeF64Arith(encoder: GPUCommandEncoder, args: {
+      n: number; op: "add" | "sub" | "mul" | "div" | "sqrt" | 0 | 1 | 2 | 3 | 4;
+      a: GPUBuffer; b?: GPUBuffer; out: GPUBuffer;
+    }): Promise<DestroyableHandle>;
+    encodeCastF32ToF64(encoder: GPUCommandEncoder, args: {
+      n: number; input: GPUBuffer; output: GPUBuffer;
+    }): Promise<DestroyableHandle>;
+    encodeCastF64ToF32(encoder: GPUCommandEncoder, args: {
+      n: number; input: GPUBuffer; output: GPUBuffer;
+    }): Promise<DestroyableHandle>;
+    encodeF64DotPass1(encoder: GPUCommandEncoder, args: {
+      n: number; a: GPUBuffer; b: GPUBuffer; partials: GPUBuffer; numWorkgroups?: number;
+    }): Promise<GPUBuffer & { numWorkgroups: number }>;
   };
   blas: {
     encodeCastF32ToF16(encoder: GPUCommandEncoder, args: {
@@ -274,6 +287,18 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
       alpha?: number; beta?: number; transA?: boolean; transB?: boolean;
       ldA?: number; ldB?: number; ldC?: number; offA?: number; offB?: number; offC?: number;
     }): Promise<GPUBuffer>;
+    encodeDgemmExact(encoder: GPUCommandEncoder, args: {
+      M: number; N: number; K: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;
+      alpha?: number; beta?: number;
+    }): Promise<GPUBuffer>;
+    encodeDgemmOzaki(encoder: GPUCommandEncoder, args: {
+      M: number; N: number; K: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;
+      alpha?: number; beta?: number; maxDiag?: number; kBlock?: number;
+    }): Promise<DestroyableHandle>;
+    encodeDgemm(encoder: GPUCommandEncoder, args: {
+      M: number; N: number; K: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;
+      alpha?: number; beta?: number; mode?: "exact" | "ozaki"; maxDiag?: number; kBlock?: number;
+    }): Promise<DestroyableHandle>;
     encodeSgemm(encoder: GPUCommandEncoder, args: {
       M: number; N: number; K: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;
       alpha?: number; beta?: number; ldA?: number; ldB?: number; ldC?: number;

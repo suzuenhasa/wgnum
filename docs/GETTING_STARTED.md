@@ -1,6 +1,6 @@
 # Getting Started with `wgnum`
 
-> **Zero-dependency, cross-vendor GPU numerics** (`wgThrust` · `wgBLAS` · `wgSOLVER` · `wgSPARSE` · `wgFFT` · `wgRAND` · `wgTENSOR` · `wgDNN` · `wgGRAPH` · `wgSPATIAL` · `df64` · **72-bit `tf72`** · **FP16 `shader-f16`** · zero-SFU `trig_exact` · triangle BVH raytracing) running from the **exact same 92 pure-WGSL shaders** in WebGPU browsers (Chrome, Edge, Safari/Firefox WebGPU, Android Chrome Vulkan) and native Rust `wgpu` (NVIDIA, Apple Silicon, ARM, AMD, Intel).
+> **Zero-dependency, cross-vendor GPU numerics** (`wgThrust` · `wgBLAS` · `wgSOLVER` · `wgSPARSE` · `wgFFT` · `wgRAND` · `wgTENSOR` · `wgDNN` · `wgGRAPH` · `wgSPATIAL` · `df64` · **Emulated IEEE-754 `soft_f64` + Ozaki `DGEMM`** · **72-bit `tf72`** · **FP16 `shader-f16`** · zero-SFU `trig_exact` · triangle BVH raytracing) running from the **exact same 94 pure-WGSL shaders** in WebGPU browsers (Chrome, Edge, Safari/Firefox WebGPU, Android Chrome Vulkan) and native Rust `wgpu` (NVIDIA, Apple Silicon, ARM, AMD, Intel).
 
 If you are coming from **NumPy, SciPy, MATLAB, R, or Fortran** and want to understand *how* to reshape CPU scientific workloads so they fly on a GPU, read **[Thinking in GPU: A Scientist's Guide](THINKING_IN_GPU.md)** right alongside this page!
 
@@ -22,7 +22,7 @@ Unlike NumPy (where every call runs synchronously on CPU and allocates a new arr
 | What you call on CPU / CUDA | `wgnum` Equivalent | Key Difference to Know |
 |---|---|---|
 | `np.matmul(A, B)` / `cublasSgemm` | `wg.blas.encodeSgemm(...)` / `encodeHgemm(...)` | Row-major `f32` (`ldA/B/C` % 4 for `vec4` fast path) or optional `shader-f16` `encodeHgemm` (`1.7–1.9×` faster with `f32` accumulation!) |
-| `np.matmul(A64, B64)` / `cublasDgemm` | `wg.blas.encodeDf64Gemm(...)` / `wg.core.encodeTf72Gemm(...)` | Pack FP64 inputs with `packDf64Array()` (48-bit) or exact `BigInt` `rationalToTf72()` / `decimalToTf72()` (**72-bit, ~21.7 digits > `f64`**); auto-probes FMA canary! |
+| `np.matmul(A64, B64)` / `cublasDgemm` | `wg.blas.encodeDgemm(...)` / `encodeDf64Gemm(...)` / `wg.core.encodeTf72Gemm(...)` | Zero-copy `Float64Array` IEEE-754 `DGEMM` (`soft_f64` 0-ULP Exact or CUDA-style 7-slice Ozaki `10±308`-safe!), fast 48-bit `df64` (`packDf64Array()`), or 72-bit `tf72` (`~21.7 digits > f64`)! |
 | `for i: scipy.linalg.cholesky(A[i])` / `cusolverDnSpotrfBatched` | `wg.solver.encodePotrfBatched16(...)` | Solves **100,000 × `16×16`** SPD matrices in **1.38 ms** (out-of-place `A -> L`) |
 | `for i: np.linalg.svd(A[i])` / `cusolverDnSgesvdjBatched` | `wg.solver.encodeGesvdjBatched16(...)` | Solves **10,000 × `16×16`** SVDs in **4.00 ms** (fits 60 FPS!) |
 | `for i: np.linalg.eigh(A[i])` / `cusolverDnSsyevjBatched` | `wg.solver.encodeSyevjBatched16(...)` | Symmetric eigendecomposition of thousands of `16×16` matrices |
@@ -212,7 +212,7 @@ u.destroy();
 
 ## 4. Native Rust `wgpu` Quickstart
 
-The `rust/` crate embeds the **exact same 92 `.wgsl` files** via `include_str!` with zero runtime dependencies, plus matching host helpers (`f64_to_df64`, `f64_to_tf72`, `f32_to_f16_bits`, `pack_f16_array`, `build_df64_fft_twiddles`, `build_sobol32_direction_table`, `parse_einsum_plan`, `csr_to_sell32`, `analyze_level_sets`, `bvh_buffer_sizes`, `compute_mesh_bounds`) and WGSL composers (`core::compose_df64`, `core::compose_tf72`, `core::compose_trig_exact`, `core::compose_df64_trig`, `spatial::compose_bvh_rt`):
+The `rust/` crate embeds the **exact same 94 `.wgsl` files** via `include_str!` with zero runtime dependencies, plus matching host helpers (`f64_to_df64`, `f64_to_tf72`, `f32_to_f16_bits`, `pack_f16_array`, `build_df64_fft_twiddles`, `build_sobol32_direction_table`, `parse_einsum_plan`, `csr_to_sell32`, `analyze_level_sets`, `bvh_buffer_sizes`, `compute_mesh_bounds`) and WGSL composers (`core::compose_df64`, `core::compose_soft_f64`, `core::compose_tf72`, `core::compose_trig_exact`, `core::compose_df64_trig`, `spatial::compose_bvh_rt`):
 
 ```toml
 # Cargo.toml
@@ -243,12 +243,12 @@ let sell = csr_to_sell32(rows, &row_ptr, &col_idx, &vals);
 let schedule = analyze_level_sets(rows, &lower_row_ptr, &lower_col_idx);
 ```
 
-Run the built-in `naga` validator test suite at any time to confirm all 92 `.wgsl` shaders parse and validate cleanly:
+Run the built-in `naga` validator test suite at any time to confirm all 94 `.wgsl` shaders parse and validate cleanly:
 ```bash
 cd rust && cargo test
 ```
 
-And to verify or fuzz your live WebGPU hardware directly in the browser, run `bun run web/server.ts` and open `/` (Hub), `/bench.html` (complete M0–M12 Desktop & Mobile-Safe benchmark suite), `/examples/` (13 demos & labs including `13_fp16_tf72_lab.html`), `/fuzz.html` (live 14-property fuzzer & automatic shrinker), or `/verify.html` (15-test cross-vendor check).
+And to verify or fuzz your live WebGPU hardware directly in the browser, run `bun run web/server.ts` and open `/` (Hub), `/bench.html` (complete M0–M12 Desktop & Mobile-Safe benchmark suite), `/examples/` (13 demos & labs including `13_fp16_tf72_lab.html`), `/fuzz.html` (live 15-property fuzzer & automatic shrinker), or `/verify.html` (15-test cross-vendor check).
 
 ---
 
