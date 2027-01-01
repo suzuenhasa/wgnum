@@ -142,13 +142,15 @@ fn rt_tri_hit(
   }
   let inv_det = 1.0 / det;
   let tvec = orig - tri.v0;
+  // Tiny barycentric edge epsilon prevents floating-point pinhole cracks on shared mesh seams.
+  const RT_BARY_EPS: f32 = 1e-6;
   let u = dot(tvec, pvec) * inv_det;
-  if (u < 0.0 || u > 1.0) {
+  if (u < -RT_BARY_EPS || u > (1.0 + RT_BARY_EPS)) {
     return RayHit(t_max, RT_MISS, 0.0, 0.0);
   }
   let qvec = cross(tvec, tri.e1);
   let v = dot(dir, qvec) * inv_det;
-  if (v < 0.0 || (u + v) > 1.0) {
+  if (v < -RT_BARY_EPS || (u + v) > (1.0 + RT_BARY_EPS)) {
     return RayHit(t_max, RT_MISS, 0.0, 0.0);
   }
   let t = dot(tri.e2, qvec) * inv_det;

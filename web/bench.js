@@ -1312,24 +1312,40 @@ async function runMilestone13Suite() {
       h1.destroy(); h2.destroy();
     }
     const yGot = await readCtor(dvY, V * V, Float32Array);
+    // Exact quantized W8A8 CPU reference (row-wise symmetric INT8 on X, col-wise symmetric INT8 on W)
+    const rowSc = new Float32Array(V), colSc = new Float32Array(V);
+    const qX = new Int8Array(V * V), qW = new Int8Array(V * V);
+    for (let r = 0; r < V; r++) {
+      let mx = 0;
+      for (let k = 0; k < V; k++) mx = Math.max(mx, Math.abs(vX[r * V + k]));
+      rowSc[r] = mx > 0 ? mx / 127 : 1;
+      for (let k = 0; k < V; k++) qX[r * V + k] = Math.max(-127, Math.min(127, Math.round(vX[r * V + k] / rowSc[r])));
+    }
+    for (let c = 0; c < V; c++) {
+      let mx = 0;
+      for (let k = 0; k < V; k++) mx = Math.max(mx, Math.abs(vW[k * V + c]));
+      colSc[c] = mx > 0 ? mx / 127 : 1;
+      for (let k = 0; k < V; k++) qW[k * V + c] = Math.max(-127, Math.min(127, Math.round(vW[k * V + c] / colSc[c])));
+    }
     let e2 = 0, r2 = 0;
     for (let r = 0; r < V; r++) {
       for (let c = 0; c < V; c++) {
-        let s = vB[c];
-        for (let k = 0; k < V; k++) s += vX[r * V + k] * vW[k * V + c];
-        const d = yGot[r * V + c] - s;
-        e2 += d * d; r2 += s * s;
+        let acc = 0;
+        for (let k = 0; k < V; k++) acc += qX[r * V + k] * qW[k * V + c];
+        const ref = acc * rowSc[r] * colSc[c] + vB[c];
+        const d = yGot[r * V + c] - ref;
+        e2 += d * d; r2 += ref * ref;
       }
     }
     const relL2 = Math.sqrt(e2 / Math.max(r2, 1e-12));
     const tops = (2 * M * N * K) / (t.medianMs * 1e9);
     const w8Backend = wg.hasSubgroupMatrixI8 ? "tensor-core-i8" : (wg.hasDp4a ? "dp4a-int8" : "portable");
-    const pass = relL2 < 3e-2 && Number.isFinite(tops);
+    const pass = relL2 < 1e-4 && Number.isFinite(tops);
     m13.w8a8_linear = { M, N, K, ms: t.medianMs, tops, backend: w8Backend, relL2, poolHits: wg.pool?.stats?.().hits ?? 0, pass };
     addSummaryRow({
       milestone: "M13", key: `w8a8_linear_${M}`, name: `wgDNN Dynamic W8A8 Linear+GELU (${w8Backend})`, size: `${M}³`,
       wgMs: t.medianMs, metricStr: `${tops.toFixed(2)} eff. TOPS`, refLabel: `TLSF pool hits=${m13.w8a8_linear.poolHits}`,
-      pctText: w8Backend, pctClass: pass ? "good" : "err", accuracy: `quant relL2=${fmtSci(relL2)}`, pass,
+      pctText: w8Backend, pctClass: pass ? "good" : "err", accuracy: `relL2=${fmtSci(relL2)}`, pass,
     });
     log(`[M13] W8A8 Linear+GELU ${M}^3 (${w8Backend}): ${t.medianMs.toFixed(3)} ms (${tops.toFixed(2)} TOPS, relL2=${fmtSci(relL2)})`);
     [dX, dW, dBias, dWq, dColSc, dY, dvX, dvW, dvB, dvWq, dvSc, dvY].forEach((b) => b.destroy());
