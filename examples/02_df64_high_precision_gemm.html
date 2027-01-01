@@ -18,7 +18,7 @@
   <pre id="out">Click the button above to run...</pre>
 
   <script type="module">
-    import { requestOptimalDevice, createWgNum, packDf64Array, unpackDf64Array } from "/sdk/index.js";
+    import { requestOptimalDevice, createWgNum, packDf64Array, unpackDf64Array } from "/wgnum/sdk/index.js";
 
     const out = document.getElementById("out");
     const log = (s) => { out.textContent += s + "\n"; };
@@ -43,7 +43,7 @@
     document.getElementById("run").onclick = async () => {
       out.textContent = "";
       const { device } = await requestOptimalDevice();
-      const wg = createWgNum(device, { shaderBaseUrl: "/shaders" });
+      const wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders" });
 
       // 1. Run automatic startup canary (probes true fused FMA vs unfused SwiftShader!)
       const caps = await wg.detectDf64Capabilities();

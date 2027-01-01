@@ -760,7 +760,7 @@ export function createWgNum(device, options = {}) {
       return r.text();
     }
     let r = await fetch(`${pkgShaderBase}/${relPath}`, { cache: "no-store" });
-    if (!r.ok) r = await fetch(`/shaders/${relPath}`, { cache: "no-store" });
+    if (!r.ok) r = await fetch(`/wgnum/shaders/${relPath}`, { cache: "no-store" });
     if (!r.ok) throw new Error(`HTTP ${r.status} loading WGSL shader ${relPath}`);
     return r.text();
   });

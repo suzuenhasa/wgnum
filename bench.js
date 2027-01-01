@@ -20,13 +20,13 @@ import {
   unpackTf72Array,
   bvhBufferSizes,
   computeMeshBounds,
-} from "/sdk/index.js";
-import { OrbitalFitDemo, runMilestone1Suite } from "/m1.js";
-import { runMilestone2Suite } from "/m2.js";
-import { runMilestone3Suite } from "/m3.js";
-import { runAnisotropicRace, runMilestone4Suite } from "/m4.js";
-import { runMilestone5Suite } from "/m5.js";
-import { runMilestone6Suite } from "/m6.js";
+} from "/wgnum/sdk/index.js";
+import { OrbitalFitDemo, runMilestone1Suite } from "/wgnum/m1.js";
+import { runMilestone2Suite } from "/wgnum/m2.js";
+import { runMilestone3Suite } from "/wgnum/m3.js";
+import { runAnisotropicRace, runMilestone4Suite } from "/wgnum/m4.js";
+import { runMilestone5Suite } from "/wgnum/m5.js";
+import { runMilestone6Suite } from "/wgnum/m6.js";
 import {
   configureM7M10Runtime,
   getM7M10Report,
@@ -35,7 +35,7 @@ import {
   runMilestone9,
   runFlashAttentionLongContext,
   runMilestone10,
-} from "/m7_m10.js";
+} from "/wgnum/m7_m10.js";
 
 const $ = (id) => document.getElementById(id);
 const logEl = $("log");
@@ -85,7 +85,7 @@ async function acquireGpuRuntime() {
   hasTimestamp = res.features.includes("timestamp-query");
   deviceLostFlag = false;
   const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : {}) || {};
-  wg = createWgNum(device, { shaderBaseUrl: "/shaders", adapterInfo: info });
+  wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders", adapterInfo: info });
   device.addEventListener("uncapturederror", (e) => {
     const msg = e.error?.message || String(e.error);
     uncapturedErrors.push(msg);
@@ -1527,9 +1527,9 @@ async function init() {
   try {
     // Load all 3 RTX 2070 CUDA reference oracles into one unified map
     const [o1, o6, o710] = await Promise.all([
-      fetch("/oracle.json", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
-      fetch("/oracle_m6.json", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
-      fetch("/oracle_m7_m10.json", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
+      fetch("/wgnum/oracle.json", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
+      fetch("/wgnum/oracle_m6.json", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
+      fetch("/wgnum/oracle_m7_m10.json", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
     ]);
     for (const src of [o1, o6, o710]) {
       if (src?.benchmarks) for (const b of src.benchmarks) oracleMap.set(b.key, b);

@@ -18,7 +18,7 @@
   <pre id="out">Click the button above to run...</pre>
 
   <script type="module">
-    import { requestOptimalDevice, createWgNum } from "/sdk/index.js";
+    import { requestOptimalDevice, createWgNum } from "/wgnum/sdk/index.js";
 
     const out = document.getElementById("out");
     const log = (s) => { out.textContent += s + "\n"; };
@@ -51,7 +51,7 @@
     document.getElementById("run").onclick = async () => {
       out.textContent = "";
       const { device } = await requestOptimalDevice();
-      const wg = createWgNum(device, { shaderBaseUrl: "/shaders" });
+      const wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders" });
 
       const m = 64;
       const batch = 100_000;

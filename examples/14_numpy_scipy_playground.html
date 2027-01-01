@@ -40,7 +40,7 @@
 <body>
 <main>
   <a href="./index.html">&larr; All wgnum Examples</a> &nbsp;&bull;&nbsp;
-  <a href="/fuzz.html?only=np_scipy_highlevel">🧪 Run Property 16 Fuzzer (np + scipy)</a>
+  <a href="/wgnum/fuzz.html?only=np_scipy_highlevel">🧪 Run Property 16 Fuzzer (np + scipy)</a>
   <h1>14 &bull; NumPy &amp; SciPy on WebGPU (<code>@suzuenhasa/wgnum/np</code> + <code>/scipy</code>)</h1>
   <p class="lead">
     Array-first GPU computing with automatic <code>tidy()</code> VRAM scopes, single-submit command batching, NumPy broadcasting, multi-precision <code>matmul</code> (<code>f16</code>/<code>f32</code>/<code>df64</code>/<code>f64</code> Ozaki/<code>tf72</code>), <code>np.linalg</code>, <code>np.fft</code>, and <code>scipy.{linalg, sparse, csgraph, spatial, signal, interpolate, special, stats}</code>.
@@ -104,8 +104,8 @@ const result = await np.tidy(async () => {
 </main>
 
 <script type="module">
-import { createNp } from "/sdk/np.js";
-import { createScipy } from "/sdk/scipy.js";
+import { createNp } from "/wgnum/sdk/np.js";
+import { createScipy } from "/wgnum/sdk/scipy.js";
 
 const $ = (id) => document.getElementById(id);
 let lastJson = null;
@@ -118,7 +118,7 @@ async function runSuite() {
   $("tbody").innerHTML = "";
   const gpuErrors = [];
 
-  const np = await createNp(null, { shaderBaseUrl: "/shaders" });
+  const np = await createNp(null, { shaderBaseUrl: "/wgnum/shaders" });
   const sp = await createScipy(np);
   np.device.addEventListener("uncapturederror", (e) => {
     if (gpuErrors.length < 20) gpuErrors.push(e.error?.message || String(e.error));
@@ -352,7 +352,7 @@ async function runShootout(mode = "standard") {
   const oracleMap = CPU_ORACLE[mode];
 
   const np = await createNp(null, {
-    shaderBaseUrl: "/shaders",
+    shaderBaseUrl: "/wgnum/shaders",
     maxPoolBytes: mode === "heavy" ? (1536 * 1024 * 1024) : (768 * 1024 * 1024),
   });
   const sp = await createScipy(np);
