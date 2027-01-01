@@ -23,17 +23,17 @@ if (typeof globalThis.GPUMapMode === "undefined") {
   globalThis.GPUMapMode = { READ: 1, WRITE: 2 };
 }
 
-function createMockGpuDevice({ hasF16 = true } = {}) {
+function createMockGpuDevice({ hasF16 = true, features = null, maxWgStorage = 32768 } = {}) {
   const dispatchedPipes = [];
   const createdBuffers = new Set();
   const destroyedBuffers = new Set();
   let submitCount = 0;
 
   const device = {
-    features: new Set(hasF16 ? ["shader-f16", "timestamp-query"] : ["timestamp-query"]),
+    features: new Set(features ?? (hasF16 ? ["shader-f16", "timestamp-query"] : ["timestamp-query"])),
     limits: {
       maxStorageBufferBindingSize: 256 * 1024 * 1024,
-      maxComputeWorkgroupStorageSize: 32768,
+      maxComputeWorkgroupStorageSize: maxWgStorage,
       maxComputeWorkgroupsPerDimension: 65535,
     },
     createShaderModule({ label }) { return { label }; },
@@ -65,7 +65,12 @@ function createMockGpuDevice({ hasF16 = true } = {}) {
           return {
             setPipeline(p) { curPipe = p; },
             setBindGroup() {},
-            dispatchWorkgroups() { ops.push(curPipe?.label ?? "unknown"); },
+            dispatchWorkgroups(x, y = 1, z = 1) {
+              if (!Number.isInteger(x) || x < 1 || !Number.isInteger(y) || y < 1 || !Number.isInteger(z) || z < 1) {
+                throw new RangeError(`Invalid dispatchWorkgroups(${x}, ${y}, ${z}) on ${curPipe?.label}`);
+              }
+              ops.push(curPipe?.label ?? "unknown");
+            },
             end() {},
           };
         },
@@ -161,6 +166,22 @@ describe("@suzuenhasa/wgnum/np & /scipy high-level API", () => {
     await np.flush();
     expect(np.memory().numArrays).toBe(0);
     expect(np.memory().numBuffers).toBe(0);
+    expect(np.memory().pooledBuffers).toBeGreaterThan(0);
+
+    // Verify buffer pool REUSES GPUBuffers on repeated tidy() loops (0 new storage allocations!)
+    const beforePool = np.memory().pooledBuffers;
+    for (let it = 0; it < 5; it++) {
+      await np.tidy(async () => {
+        const x = np.linspace(0, 1, 16);
+        const y = np.add(x, 1.0);
+        await np.flush();
+        return y;
+      }).then((r) => r.dispose());
+      await np.flush();
+    }
+    expect(np.memory().pooledBuffers).toBe(beforePool);
+
+    np.clearPool();
     expect(mock.getLiveBufferCount()).toBe(0);
 
     // 2. Nested async tidy() + explicit keep()
@@ -179,8 +200,20 @@ describe("@suzuenhasa/wgnum/np & /scipy high-level API", () => {
     res.kept.dispose();
     await np.flush();
     expect(np.memory().numArrays).toBe(0);
+    np.clearPool();
     expect(mock.getLiveBufferCount()).toBe(0);
+
+    // 3. Large full-array reductions (> 4096 elements) dispatch multi-SM 256-WG reduce_f32_pass1!
+    mock.resetCounters();
+    await np.tidy(async () => {
+      const big = np.ones([16384]);
+      const v = np.var(big);
+      expect(v.shape).toEqual([1]);
+      await np.flush();
+    });
+    expect(mock.dispatchedPipes).toContain("wgnum:core/thrust_ops:reduce_f32_pass1");
     np.dispose();
+    expect(mock.getLiveBufferCount()).toBe(0);
   });
 
   test("multi-precision matmul routing across f16, f32, df64, f64 (exact & Ozaki), tf72, c64", async () => {
@@ -288,6 +321,18 @@ describe("@suzuenhasa/wgnum/np & /scipy high-level API", () => {
       const qmcPts = sob.random(64);
       expect(qmcPts.shape).toEqual([64, 8]);
 
+      // Exercise every np.random Philox distribution (including odd non-multiple-of-4 sizes!)
+      expect(np.random.uniform(-2, 3, [13]).shape).toEqual([13]);
+      expect(np.random.uniform(0, 1, [7], { dtype: "df64" }).shape).toEqual([7]);
+      expect(np.random.normal(0, 1, [32, 32]).shape).toEqual([32, 32]);
+      expect(np.random.poisson(5, [19]).shape).toEqual([19]);
+      expect(np.random.exponential(2, [11]).shape).toEqual([11]);
+      expect(np.random.gamma(2, 1.5, [15]).shape).toEqual([15]);
+      expect(np.random.lognormal(0, 0.5, [9]).shape).toEqual([9]);
+      expect(np.random.bernoulli(0.3, [17]).shape).toEqual([17]);
+      expect(np.random.binomial(10, 0.4, [13]).shape).toEqual([13]);
+      expect(np.random.categorical([0.2, 0.5, 0.3], [11]).shape).toEqual([11]);
+
       const { U, P } = sp.linalg.polar(np.eye(3));
       expect(U.shape).toEqual([3, 3]);
       expect(P.shape).toEqual([3, 3]);
@@ -340,5 +385,164 @@ describe("@suzuenhasa/wgnum/np & /scipy high-level API", () => {
     np.dispose();
     sp.dispose();
     expect(mock.getLiveBufferCount()).toBe(0);
+  });
+
+  test("LRU pool eviction, scalar mulAddScalar fast-path, and pooled Ozaki scratch reuse", async () => {
+    const mock = createMockGpuDevice();
+    // Tiny 32 KiB pool cap to verify LRU eviction on workload switch!
+    const np = await createNp(mock.device, { loadShaderText, maxPoolBytes: 32 * 1024 });
+
+    // Fill pool with a 16 KiB buffer (4096 f32s)
+    const big1 = np.zeros([4096]);
+    const big2 = np.zeros([4096]);
+    await np.flush();
+    big1.dispose();
+    big2.dispose();
+    expect(np.memory().pooledBytes).toBe(32 * 1024);
+
+    // Switch to a different bucket size (8 KiB = 2048 f32s) -> must evict oldest 16 KiB buffer, NOT drop the new 8 KiB buffer!
+    const med = np.zeros([2048]);
+    await np.flush();
+    med.dispose();
+    expect(np.memory().pooledBytes).toBe(24 * 1024); // 16 KiB + 8 KiB
+
+    // Next 2048-f32 alloc MUST hit the pool with 0 new GPUBuffers!
+    const beforeBufs = mock.getLiveBufferCount();
+    const med2 = np.zeros([2048]);
+    expect(mock.getLiveBufferCount()).toBe(beforeBufs);
+    med2.dispose();
+
+    // Verify scalar fast-path routes np.add(x, 1.5) to unary_f32 (NOT binary_broadcast_f32!)
+    mock.resetCounters();
+    await np.tidy(async () => {
+      const x = np.linspace(0, 1, 1024);
+      const y = np.mul(np.add(x, 1.5), 2.0);
+      expect(y.shape).toEqual([1024]);
+      await np.flush();
+    });
+    expect(mock.dispatchedPipes).toContain("wgnum:core/array_ops:unary_f32");
+    expect(mock.dispatchedPipes).not.toContain("wgnum:core/array_ops:binary_broadcast_f32");
+
+    // Verify ALL WgArray instance convenience methods (.T, .transpose, .astype, .copy, .slice, .add, .sub, .mul, .div, .matmul, .sum, .mean)
+    await np.tidy(async () => {
+      const m = np.ones([4, 4]);
+      expect(m.T.shape).toEqual([4, 4]);
+      expect(m.transpose([1, 0]).shape).toEqual([4, 4]);
+      expect(m.astype("f16").dtype).toBe("f16");
+      expect(m.copy().shape).toEqual([4, 4]);
+      expect(m.slice([0, 2], [0, 3]).shape).toEqual([2, 3]);
+      expect(m.add(1).sub(0.5).mul(2).div(2).shape).toEqual([4, 4]);
+      expect(m.matmul(m).shape).toEqual([4, 4]);
+      expect(m.sum().shape).toEqual([1]);
+      expect(m.mean(0).shape).toEqual([4]);
+      await np.flush();
+    });
+    np.dispose();
+    expect(mock.getLiveBufferCount()).toBe(0);
+
+    // Verify Ozaki f64 matmul reuses pooled scratch on repeat calls!
+    const npBig = await createNp(mock.device, { loadShaderText, maxPoolBytes: 64 * 1024 * 1024 });
+    const A = npBig.array(new Float64Array(64 * 64).fill(1), [64, 64], { dtype: "f64" });
+    const B = npBig.array(new Float64Array(64 * 64).fill(1), [64, 64], { dtype: "f64" });
+    await npBig.flush();
+    await npBig.tidy(async () => { npBig.matmul(A, B, { mode: "ozaki" }); await npBig.flush(); });
+    const pooledAfterFirst = npBig.memory().pooledBuffers;
+    expect(pooledAfterFirst).toBeGreaterThanOrEqual(5); // dExpA, dExpB, dAs, dBs, dP + C all pooled!
+    A.dispose(); B.dispose();
+    npBig.dispose();
+    expect(mock.getLiveBufferCount()).toBe(0);
+  });
+
+  test("INT8 DP4A Ozaki, Tensor Core subgroup_matrix dispatch, 1-fence toArray, and non-blocking submit()", async () => {
+    // 1. Hardware INT8 DP4A Ozaki auto-selection
+    const mockDp4a = createMockGpuDevice();
+    const npDp4a = await createNp(mockDp4a.device, { loadShaderText });
+    // Force a createWgNum with hasDp4a=true via wg directly
+    const { createWgNum } = await import("./index.js");
+    const wgDp4a = createWgNum(mockDp4a.device, { loadShaderText, hasDp4a: true });
+    expect(wgDp4a.hasDp4a).toBe(true);
+    expect(wgDp4a.ozakiBackend).toBe("dp4a-int8");
+    // On Apple Silicon (no hardware IDP4A, polyfilled in Metal), Ozaki auto-selects faster f32 path!
+    const wgApple = createWgNum(mockDp4a.device, { loadShaderText, hasDp4a: true, adapterInfo: { vendor: "apple" } });
+    expect(wgApple.ozakiBackend).toBe("f32");
+    const npD = await createNp(wgDp4a, { loadShaderText });
+    mockDp4a.resetCounters();
+    await npD.tidy(async () => {
+      const A = npD.array(new Float64Array(64 * 64).fill(1), [64, 64], { dtype: "f64" });
+      const B = npD.array(new Float64Array(64 * 64).fill(1), [64, 64], { dtype: "f64" });
+      const C = npD.matmul(A, B, { mode: "ozaki" });
+      expect(C.shape).toEqual([64, 64]);
+      await npD.flush();
+    });
+    expect(mockDp4a.dispatchedPipes).toContain("wgnum:core/soft_f64_ops:ozaki_slice_a_i8");
+    expect(mockDp4a.dispatchedPipes).toContain("wgnum:core/soft_f64_ops:ozaki_slice_b_i8");
+    expect(mockDp4a.dispatchedPipes).toContain("wgnum:blas/igemm_dp4a:igemm_dp4a_nn");
+    expect(mockDp4a.dispatchedPipes).toContain("wgnum:core/soft_f64_ops:ozaki_accum_i32_plane");
+
+    // Verify 1-fence toArray submits ONCE (not twice!) + non-blocking submit() works cleanly
+    mockDp4a.resetCounters();
+    const x = npD.linspace(0, 1, 64);
+    const y = npD.add(x, 2.0);
+    await y.toArray();
+    expect(mockDp4a.getSubmitCount()).toBe(1);
+    const z = npD.mul(y, 3.0);
+    await npD.submit();
+    expect(mockDp4a.getSubmitCount()).toBe(2);
+    await npD.flush();
+    x.dispose(); y.dispose(); z.dispose();
+    npD.dispose();
+    npDp4a.dispose();
+    expect(mockDp4a.getLiveBufferCount()).toBe(0);
+
+    // 2. Real Tensor Core subgroup_matrix auto-selection (HGEMM + Ozaki!)
+    const mockTc = createMockGpuDevice({ features: ["shader-f16", "subgroups", "chromium-experimental-subgroup-matrix"] });
+    const wgTc = createWgNum(mockTc.device, {
+      loadShaderText,
+      adapterInfo: { subgroupMatrixConfigs: [{ componentType: "f16", resultComponentType: "f32", M: 16, N: 16, K: 16 }] },
+    });
+    expect(wgTc.hasSubgroupMatrix).toBe(true);
+    expect(wgTc.subgroupMatrixF16Tile).toBe(16);
+    expect(wgTc.ozakiBackend).toBe("tensor-core");
+    const npTc = await createNp(wgTc, { loadShaderText });
+    mockTc.resetCounters();
+    await npTc.tidy(async () => {
+      const A = npTc.array(new Float64Array(64 * 64).fill(1), [64, 64], { dtype: "f64" });
+      const B = npTc.array(new Float64Array(64 * 64).fill(1), [64, 64], { dtype: "f64" });
+      npTc.matmul(A, B, { mode: "ozaki" });
+      const H1 = npTc.ones([64, 64]).astype("f16");
+      const H2 = npTc.ones([64, 64]).astype("f16");
+      npTc.matmul(H1, H2);
+      await npTc.flush();
+    });
+    expect(mockTc.dispatchedPipes).toContain("wgnum:blas/tc_gemm_subgroup_matrix:tc_gemm_f16_16x16");
+    npTc.dispose();
+    expect(mockTc.getLiveBufferCount()).toBe(0);
+
+    // 3. Real INT8 Tensor Core subgroup_matrix (IMMA 16x16x32, 40 KiB dblbuf) auto-selection (ZERO shader-f16 needed!)
+    const mockTcI8Small = createMockGpuDevice({ features: ["subgroups", "chromium-experimental-subgroup-matrix"], maxWgStorage: 16384 });
+    const wgTcI8Small = createWgNum(mockTcI8Small.device, {
+      loadShaderText,
+      adapterInfo: { subgroupMatrixConfigs: [{ componentType: "i8", resultComponentType: "i32", M: 16, N: 16, K: 32 }] },
+    });
+    expect(wgTcI8Small.hasSubgroupMatrixI8).toBe(false); // guarded cleanly when SMEM < 40 KiB
+
+    const mockTcI8 = createMockGpuDevice({ features: ["subgroups", "chromium-experimental-subgroup-matrix"], maxWgStorage: 49152 });
+    const wgTcI8 = createWgNum(mockTcI8.device, {
+      loadShaderText,
+      adapterInfo: { subgroupMatrixConfigs: [{ componentType: "i8", resultComponentType: "i32", M: 16, N: 16, K: 32 }] },
+    });
+    expect(wgTcI8.hasSubgroupMatrixI8).toBe(true);
+    expect(wgTcI8.ozakiBackend).toBe("tensor-core-i8");
+    const npTcI8 = await createNp(wgTcI8, { loadShaderText });
+    mockTcI8.resetCounters();
+    await npTcI8.tidy(async () => {
+      const A = npTcI8.array(new Float64Array(64 * 64).fill(1), [64, 64], { dtype: "f64" });
+      const B = npTcI8.array(new Float64Array(64 * 64).fill(1), [64, 64], { dtype: "f64" });
+      npTcI8.matmul(A, B, { mode: "ozaki" });
+      await npTcI8.flush();
+    });
+    expect(mockTcI8.dispatchedPipes).toContain("wgnum:blas/tc_gemm_i8_subgroup_matrix:tc_gemm_i8_16x16x32");
+    npTcI8.dispose();
+    expect(mockTcI8.getLiveBufferCount()).toBe(0);
   });
 });

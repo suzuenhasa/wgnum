@@ -670,7 +670,7 @@ export async function requestOptimalDevice(options = {}) {
   if (!adapter) adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error("Failed to acquire WebGPU adapter.");
 
-  const optional = ["timestamp-query", "shader-f16", "subgroups", "float32-filterable"];
+  const optional = ["timestamp-query", "shader-f16", "subgroups", "float32-filterable", "chromium-experimental-subgroup-matrix"];
   const requiredFeatures = optional.filter((f) => adapter.features.has(f));
   const lim = adapter.limits;
   const limitKeys = [
@@ -709,17 +709,48 @@ export function createWgNum(device, options = {}) {
   const adapterInfo = options.adapterInfo ?? options.adapter?.info ?? device.adapterInfo ?? deviceAdapterInfoMap.get(device) ?? null;
   const hasSubgroups = Boolean(device.features?.has?.("subgroups"));
   const hasF16 = Boolean(device.features?.has?.("shader-f16"));
-  function assertF16(fnName) {
-    if (!hasF16) {
-      throw new Error(`${fnName}: requires WebGPU optional feature "shader-f16" (not enabled on this GPUDevice)`);
-    }
-  }
+  const hasDp4a = Boolean(
+    options.hasDp4a ??
+    (typeof navigator !== "undefined" && navigator.gpu?.wgslLanguageFeatures?.has?.("packed_4x8_integer_dot_product"))
+  );
   const fixedSubgroupSize = typeof options.subgroupSize === "number"
     ? options.subgroupSize
     : (adapterInfo && adapterInfo.subgroupMinSize > 0 && adapterInfo.subgroupMinSize === adapterInfo.subgroupMaxSize
         ? adapterInfo.subgroupMinSize
         : null);
   const hasWarp32Subgroups = hasSubgroups && fixedSubgroupSize === 32;
+  const subgroupMatrix32Safe = hasSubgroups && (fixedSubgroupSize === null || fixedSubgroupSize === 32);
+  const hasSubgroupMatrix = Boolean(device.features?.has?.("chromium-experimental-subgroup-matrix"));
+  const rawSmConfigs = adapterInfo?.subgroupMatrixConfigs ?? options.adapter?.subgroupMatrixConfigs ?? null;
+  const subgroupMatrixConfigs = rawSmConfigs && typeof rawSmConfigs[Symbol.iterator] === "function"
+    ? [...rawSmConfigs]
+    : [];
+  let subgroupMatrixF16Tile = typeof options.subgroupMatrixF16Tile === "number" ? options.subgroupMatrixF16Tile : 0;
+  let hasSubgroupMatrixI8 = Boolean(options.hasSubgroupMatrixI8 ?? false);
+  const maxWgStorage = device.limits?.maxComputeWorkgroupStorageSize ?? 49152;
+  if (hasSubgroupMatrix && subgroupMatrix32Safe) {
+    for (const cfg of subgroupMatrixConfigs) {
+      if (hasF16 && subgroupMatrixF16Tile === 0 && cfg.componentType === "f16" && cfg.resultComponentType === "f32") {
+        if (cfg.M === 16 && cfg.N === 16 && cfg.K === 16) subgroupMatrixF16Tile = 16;
+        else if (cfg.M === 8 && cfg.N === 8 && cfg.K === 8 && subgroupMatrixF16Tile === 0) subgroupMatrixF16Tile = 8;
+      }
+      if (maxWgStorage >= 40960 && cfg.componentType === "i8" && cfg.resultComponentType === "i32" && cfg.M === 16 && cfg.N === 16 && cfg.K === 32) {
+        hasSubgroupMatrixI8 = true;
+      }
+    }
+  }
+  const isAppleVendor = String(adapterInfo?.vendor ?? "").toLowerCase().includes("apple");
+  // Priority: INT8 Tensor Cores (119 TOPS on RTX 2070, 0 K-blocking!) -> FP16 Tensor Cores -> INT8 DP4A -> portable f32
+  const ozakiBackend = hasSubgroupMatrixI8
+    ? "tensor-core-i8"
+    : ((hasSubgroupMatrix && hasF16 && subgroupMatrixF16Tile > 0)
+        ? "tensor-core"
+        : ((hasDp4a && !isAppleVendor) ? "dp4a-int8" : "f32"));
+  function assertF16(fnName) {
+    if (!hasF16) {
+      throw new Error(`${fnName}: requires WebGPU optional feature "shader-f16" (not enabled on this GPUDevice)`);
+    }
+  }
   const explicitBase = options.shaderBaseUrl ? options.shaderBaseUrl.replace(/\/$/, "") : null;
   const pkgShaderBase = new URL("./shaders", import.meta.url).href.replace(/\/$/, "");
   const loadShaderText = options.loadShaderText ?? (async (relPath) => {
@@ -2001,6 +2032,12 @@ export function createWgNum(device, options = {}) {
     hasF16,
     hasSubgroups,
     hasWarp32Subgroups,
+    hasDp4a,
+    hasSubgroupMatrix,
+    hasSubgroupMatrixI8,
+    subgroupMatrixF16Tile,
+    subgroupMatrixConfigs,
+    ozakiBackend,
     getSource,
     getModule,
     getPipeline,
@@ -2056,19 +2093,149 @@ export function createWgNum(device, options = {}) {
       },
 
       /**
+       * Hardware INT8 DP4A GEMM (`C_i32 = A_i8 * B_i8` via core WGSL `dot4I8Packed` -> exact `i32`!).
+       * `A`: packed `u32[M, ldA]` (4 signed `i8`s along K per `u32`), `B`: packed `u32[K4, ldB]`
+       * (4 signed `i8`s along K per `u32` for each col), `C`: exact `i32[M, ldC]`.
+       */
+      async encodeIgemmDp4a(encoder, {
+        M, N, K4, A, B, C,
+        ldA = K4, ldB = N, ldC = N,
+        offA = 0, offB = 0, offC = 0,
+        accum = false,
+      }) {
+        if (!Number.isInteger(M) || !Number.isInteger(N) || !Number.isInteger(K4) || M <= 0 || N <= 0 || K4 <= 0) {
+          throw new RangeError(`encodeIgemmDp4a: invalid dimensions (${M}x${N}, K4=${K4})`);
+        }
+        const pipe = await getPipeline("blas", "igemm_dp4a", "igemm_dp4a_nn");
+        const ab = new ArrayBuffer(48), dv = new DataView(ab);
+        dv.setUint32(0, M, true); dv.setUint32(4, N, true); dv.setUint32(8, K4, true);
+        dv.setUint32(12, ldA, true); dv.setUint32(16, ldB, true); dv.setUint32(20, ldC, true);
+        dv.setUint32(24, offA, true); dv.setUint32(28, offB, true); dv.setUint32(32, offC, true);
+        dv.setUint32(36, accum ? 1 : 0, true); dv.setUint32(40, 0, true); dv.setUint32(44, 0, true);
+        const u = makeUniform(new Uint8Array(ab));
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: A } },
+            { binding: 2, resource: { buffer: B } },
+            { binding: 3, resource: { buffer: C } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(Math.ceil(N / 128), Math.ceil(M / 128));
+        pass.end();
+        return u;
+      },
+
+      /**
+       * Hardware INT8 Tensor Core GEMM (`C_i32 = A_i8 * B_i8` via `tc_gemm_i8_16x16x32` IMMA!)
+       * Uses `chromium-experimental-subgroup-matrix` `{ i8 x i8 -> i32, 16x16x32 }`.
+       */
+      async encodeTcGemmI8(encoder, {
+        M, N, K4, A, B, C,
+        ldA = K4, ldB = N, ldC = N,
+        offA = 0, offB = 0, offC = 0,
+        accum = false,
+      }) {
+        if (!hasSubgroupMatrixI8) {
+          throw new Error("encodeTcGemmI8: requires 'chromium-experimental-subgroup-matrix' with i8->i32 16x16x32 config");
+        }
+        if (!Number.isInteger(M) || !Number.isInteger(N) || !Number.isInteger(K4) || M <= 0 || N <= 0 || K4 <= 0) {
+          throw new RangeError(`encodeTcGemmI8: invalid dimensions (${M}x${N}, K4=${K4})`);
+        }
+        const pipe = await getPipeline("blas", "tc_gemm_i8_subgroup_matrix", "tc_gemm_i8_16x16x32");
+        const ab = new ArrayBuffer(48), dv = new DataView(ab);
+        dv.setUint32(0, M, true); dv.setUint32(4, N, true); dv.setUint32(8, K4, true);
+        dv.setUint32(12, ldA, true); dv.setUint32(16, ldB, true); dv.setUint32(20, ldC, true);
+        dv.setUint32(24, offA, true); dv.setUint32(28, offB, true); dv.setUint32(32, offC, true);
+        dv.setUint32(36, accum ? 1 : 0, true); dv.setUint32(40, 0, true); dv.setUint32(44, 0, true);
+        const u = makeUniform(new Uint8Array(ab));
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: A } },
+            { binding: 2, resource: { buffer: B } },
+            { binding: 3, resource: { buffer: C } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(Math.ceil(N / 128), Math.ceil(M / 128));
+        pass.end();
+        return u;
+      },
+
+      /**
+       * Hardware Tensor Core GEMM (`C_f32 = alpha * A_f16 * B_f16 + beta * C_f32`) via
+       * WebGPU `chromium_experimental_subgroup_matrix` (`tc_gemm_f16_16x16` / `tc_gemm_f16_8x8`).
+       */
+      async encodeTcGemmF16(encoder, {
+        M, N, K, A, B, C,
+        alpha = 1.0, beta = 0.0,
+        ldA = K, ldB = N, ldC = N,
+        offA = 0, offB = 0, offC = 0,
+        tileSize = subgroupMatrixF16Tile || 16,
+      }) {
+        if (!hasSubgroupMatrix || !hasF16) {
+          throw new Error("encodeTcGemmF16: requires WebGPU features 'chromium-experimental-subgroup-matrix' and 'shader-f16'");
+        }
+        if (!Number.isInteger(M) || !Number.isInteger(N) || !Number.isInteger(K) || M <= 0 || N <= 0 || K <= 0) {
+          throw new RangeError(`encodeTcGemmF16: invalid dimensions (${M}x${N}x${K})`);
+        }
+        const ep = tileSize === 8 ? "tc_gemm_f16_8x8" : "tc_gemm_f16_16x16";
+        const pipe = await getPipeline("blas", "tc_gemm_subgroup_matrix", ep);
+        const ab = new ArrayBuffer(48), dv = new DataView(ab);
+        dv.setUint32(0, M, true); dv.setUint32(4, N, true); dv.setUint32(8, K, true);
+        dv.setUint32(12, ldA, true); dv.setUint32(16, ldB, true); dv.setUint32(20, ldC, true);
+        dv.setUint32(24, offA, true); dv.setUint32(28, offB, true); dv.setUint32(32, offC, true);
+        dv.setFloat32(36, alpha, true); dv.setFloat32(40, beta, true); dv.setUint32(44, 0, true);
+        const u = makeUniform(new Uint8Array(ab));
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: A } },
+            { binding: 2, resource: { buffer: B } },
+            { binding: 3, resource: { buffer: C } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(Math.ceil(N / 64), Math.ceil(M / 64));
+        pass.end();
+        return u;
+      },
+
+      /**
        * Mixed-precision FP16 HGEMM (`C = alpha * op(A) * op(B) + beta * C`, `f16` buffers with `f32` accumulation!).
-       * Requires WebGPU `shader-f16`. Automatically routes 4-aligned NN shapes to bare-metal `BM=128, BN=128, BK=32`
-       * `hgemm_nn_f16` (16 KiB SMEM, 2x K-tile depth) and arbitrary/transposed shapes to `hgemm_general_f16`.
+       * Requires WebGPU `shader-f16`. Automatically routes to physical Tensor Cores (`encodeTcGemmF16`)
+       * when `chromium-experimental-subgroup-matrix` is active, bare-metal `BM=128, BN=128, BK=32`
+       * `hgemm_nn_f16` (16 KiB SMEM) for 4-aligned NN shapes, and `hgemm_general_f16` otherwise.
        */
       async encodeHgemm(encoder, {
         M, N, K, A, B, C, alpha = 1.0, beta = 0.0,
         transA = false, transB = false,
         ldA = transA ? M : K, ldB = transB ? K : N, ldC = N,
         offA = 0, offB = 0, offC = 0,
+        disableTensorCore = false,
       }) {
         assertF16("encodeHgemm");
         if (!Number.isInteger(M) || !Number.isInteger(N) || !Number.isInteger(K) || M <= 0 || N <= 0 || K <= 0) {
           throw new RangeError(`encodeHgemm: invalid dimensions (${M}x${N}x${K})`);
+        }
+        if (
+          !disableTensorCore && !transA && !transB && beta === 0.0 &&
+          offC === 0 && ldC === N &&
+          hasSubgroupMatrix && subgroupMatrixF16Tile > 0 && (M * N * K >= 262144)
+        ) {
+          const SU = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+          const tmpC = device.createBuffer({ size: Math.max(16, M * N * 4), usage: SU });
+          const h1 = await this.encodeTcGemmF16(encoder, { M, N, K, A, B, C: tmpC, alpha, beta: 0.0, ldA, ldB, ldC: N, offA, offB, offC: 0 });
+          const h2 = await this.encodeCastF32ToF16(encoder, { n: M * N, input: tmpC, output: C });
+          return makeCompositeHandle([h1, h2, tmpC]);
         }
         const ab = new ArrayBuffer(48), dv = new DataView(ab);
         dv.setUint32(0, M, true); dv.setUint32(4, N, true); dv.setUint32(8, K, true);
@@ -2144,12 +2311,14 @@ export function createWgNum(device, options = {}) {
 
       /**
        * CUDA-style Ozaki Scheme Emulated FP64 DGEMM (`C = alpha * A * B + beta * C`) on raw
-       * zero-copy `Float64Array` GPU buffers! Splits A/B into 7 exact signed 8-bit integer
-       * slices + shared 11-bit exponents (`10^+-308` safe!), runs exact `sgemm_v2_tiled` on
-       * the 28 triangular slice pairs (`p + q <= 6`), and accumulates planes in `soft_f64`
-       * for ~5e-16 IEEE-754 accuracy at high throughput!
+       * zero-copy `Float64Array` GPU buffers! Automatically selects the fastest hardware silicon:
+       *   1. `"tensor-core"`: Hardware Tensor Cores (`tc_gemm_f16_16x16` / `8x8` via `chromium-experimental-subgroup-matrix`)
+       *   2. `"dp4a-int8"`:   Hardware INT8 DP4A (`igemm_dp4a_nn` via core WGSL `dot4I8Packed` — 4x smaller slices, 0 K-blocking up to K=16,384!)
+       *   3. `"f32"`:         Portable `sgemm_v2_tiled` fallback (kBlock = 512)
        */
-      async encodeDgemmOzaki(encoder, { M, N, K, A, B, C, alpha = 1.0, beta = 0.0, maxDiag = 6, kBlock = 512 }) {
+      async encodeDgemmOzaki(encoder, {
+        M, N, K, A, B, C, alpha = 1.0, beta = 0.0, maxDiag = 6, kBlock = null, scratch = null, backend = ozakiBackend,
+      }) {
         if (!Number.isInteger(M) || !Number.isInteger(N) || !Number.isInteger(K) || M <= 0 || N <= 0 || K <= 0) {
           throw new RangeError(`encodeDgemmOzaki: invalid dimensions (${M}x${N}x${K})`);
         }
@@ -2157,152 +2326,304 @@ export function createWgNum(device, options = {}) {
         assertMinBufSize("encodeDgemmOzaki", "B", B, K * N * 8);
         assertMinBufSize("encodeDgemmOzaki", "C", C, M * N * 8);
         const S = 7;
-        const kBlkMax = Math.min(K, Math.max(4, Math.min(512, kBlock)));
-        const kPadMax = Math.ceil(kBlkMax / 4) * 4;
+        const useTcI8 = backend === "tensor-core-i8" && hasSubgroupMatrixI8;
+        const useTcF16 = !useTcI8 && backend === "tensor-core" && hasSubgroupMatrix && hasF16 && subgroupMatrixF16Tile > 0;
+        const useInt8Pipe = useTcI8 || (!useTcF16 && backend === "dp4a-int8");
         const nPad = Math.ceil(N / 4) * 4;
         const SU = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
         const maxStorageBind = device.limits?.maxStorageBufferBindingSize ?? 134217728;
         const planeSizeC = M * nPad;
         const planeBytes = Math.max(16, planeSizeC * 4);
         const maxSlots = Math.min(S, Math.max(1, Math.floor(maxStorageBind / planeBytes)));
-
-        const dExpA = device.createBuffer({ size: Math.max(16, M * 4), usage: SU });
-        const dExpB = device.createBuffer({ size: Math.max(16, N * 4), usage: SU });
-        const dAs   = device.createBuffer({ size: Math.max(16, S * M * kPadMax * 4), usage: SU });
-        const dBs   = device.createBuffer({ size: Math.max(16, S * kPadMax * nPad * 4), usage: SU });
-        const dP    = device.createBuffer({ size: Math.max(16, maxSlots * planeBytes), usage: SU });
+        const cleanup = [];
         const needFinal = (alpha !== 1.0) || (beta !== 0.0);
-        const dAcc  = needFinal ? device.createBuffer({ size: Math.max(16, M * N * 8), usage: SU }) : C;
-        const cleanup = [dExpA, dExpB, dAs, dBs, dP];
+        const dAcc = needFinal ? device.createBuffer({ size: Math.max(16, M * N * 8), usage: SU }) : C;
         if (needFinal) cleanup.push(dAcc);
 
         const pRowExp = await getPipeline("core", "soft_f64_ops", "ozaki_row_max_exp");
         const pColExp = await getPipeline("core", "soft_f64_ops", "ozaki_col_max_exp");
-        const pSlA    = await getPipeline("core", "soft_f64_ops", "ozaki_slice_a");
-        const pSlB    = await getPipeline("core", "soft_f64_ops", "ozaki_slice_b");
-        const pSgemm  = await getPipeline("blas", "sgemm_nn");
-        const pAccum  = await getPipeline("core", "soft_f64_ops", "ozaki_accum_plane");
-        const wgX = Math.ceil(nPad / 128);
-        const wgY = Math.ceil(M / 128);
+        const dExpA = scratch?.dExpA ?? (() => { const b = device.createBuffer({ size: Math.max(16, M * 4), usage: SU }); cleanup.push(b); return b; })();
+        const dExpB = scratch?.dExpB ?? (() => { const b = device.createBuffer({ size: Math.max(16, N * 4), usage: SU }); cleanup.push(b); return b; })();
+        const dP    = scratch?.dP    ?? (() => { const b = device.createBuffer({ size: Math.max(16, maxSlots * planeBytes), usage: SU }); cleanup.push(b); return b; })();
 
-        let isFirstPlane = true;
-        for (let kOff = 0; kOff < K; kOff += kBlkMax) {
-          const kBlk = Math.min(kBlkMax, K - kOff);
-          const kPad = Math.ceil(kBlk / 4) * 4;
+        if (useInt8Pipe) {
+          // ---- TIER 1 (INT8 Tensor Cores 16x16x32 IMMA) OR TIER 2 (INT8 DP4A): 0 K-blocking up to K = 16,384! ----
+          const kBlkMax = Math.min(K, Math.max(4, Math.min(16384, kBlock ?? 16384)));
+          const k4Max = Math.ceil(kBlkMax / 4);
+          const dAs = scratch?.dAs ?? (() => { const b = device.createBuffer({ size: Math.max(16, S * M * k4Max * 4), usage: SU }); cleanup.push(b); return b; })();
+          const dBs = scratch?.dBs ?? (() => { const b = device.createBuffer({ size: Math.max(16, S * k4Max * nPad * 4), usage: SU }); cleanup.push(b); return b; })();
 
-          const uRow = coreApi._packSoftF64(M, N, K, kOff, kBlk, kPad);
-          const uCol = coreApi._packSoftF64(M, N, K, kOff, kBlk, kPad);
-          const uSlA = coreApi._packSoftF64(M, N, K, kOff, kBlk, kPad);
-          const uSlB = coreApi._packSoftF64(nPad, N, K, kOff, kBlk, kPad);
-          cleanup.push(uRow, uCol, uSlA, uSlB);
+          const pSlA   = await getPipeline("core", "soft_f64_ops", "ozaki_slice_a_i8");
+          const pSlB   = await getPipeline("core", "soft_f64_ops", "ozaki_slice_b_i8");
+          const pIgemm = useTcI8
+            ? await getPipeline("blas", "tc_gemm_i8_subgroup_matrix", "tc_gemm_i8_16x16x32")
+            : await getPipeline("blas", "igemm_dp4a", "igemm_dp4a_nn");
+          const pAccum = await getPipeline("core", "soft_f64_ops", "ozaki_accum_i32_plane");
+          const tileDim = 128;
+          const wgX = Math.ceil(nPad / tileDim);
+          const wgY = Math.ceil(M / tileDim);
 
-          {
-            const bg = device.createBindGroup({
-              layout: pRowExp.getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: { buffer: uRow } },
-                { binding: 1, resource: { buffer: A } },
-                { binding: 6, resource: { buffer: dExpA } },
-              ],
-            });
-            const pass = encoder.beginComputePass();
-            pass.setPipeline(pRowExp); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(M); pass.end();
-          }
-          {
-            const bg = device.createBindGroup({
-              layout: pColExp.getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: { buffer: uCol } },
-                { binding: 2, resource: { buffer: B } },
-                { binding: 6, resource: { buffer: dExpB } },
-              ],
-            });
-            const pass = encoder.beginComputePass();
-            pass.setPipeline(pColExp); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(N); pass.end();
-          }
-          {
-            const bg = device.createBindGroup({
-              layout: pSlA.getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: { buffer: uSlA } },
-                { binding: 1, resource: { buffer: A } },
-                { binding: 5, resource: { buffer: dAs } },
-                { binding: 7, resource: { buffer: dExpA } },
-              ],
-            });
-            const pass = encoder.beginComputePass();
-            pass.setPipeline(pSlA); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil((M * kPad) / 256)); pass.end();
-          }
-          {
-            const bg = device.createBindGroup({
-              layout: pSlB.getBindGroupLayout(0),
-              entries: [
-                { binding: 0, resource: { buffer: uSlB } },
-                { binding: 2, resource: { buffer: B } },
-                { binding: 5, resource: { buffer: dBs } },
-                { binding: 8, resource: { buffer: dExpB } },
-              ],
-            });
-            const pass = encoder.beginComputePass();
-            pass.setPipeline(pSlB); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil((kPad * nPad) / 256)); pass.end();
-          }
+          let isFirstPlane = true;
+          for (let kOff = 0; kOff < K; kOff += kBlkMax) {
+            const kBlk = Math.min(kBlkMax, K - kOff);
+            const k4 = Math.ceil(kBlk / 4);
+            const uRow = coreApi._packSoftF64(M, N, K, kOff, kBlk, k4);
+            const uCol = coreApi._packSoftF64(M, N, K, kOff, kBlk, k4);
+            const uSlA = coreApi._packSoftF64(M, N, K, kOff, kBlk, k4);
+            const uSlB = coreApi._packSoftF64(nPad, N, K, kOff, kBlk, k4);
+            cleanup.push(uRow, uCol, uSlA, uSlB);
 
-          const planeSizeA = M * kPad;
-          const planeSizeB = kPad * nPad;
-          const dLim = Math.min(2 * (S - 1), maxDiag);
-          for (let d = 0; d <= dLim; d++) {
-            const pStart = Math.max(0, d - (S - 1));
-            const pEnd = Math.min(S - 1, d);
-            const pairs = [];
-            for (let p = pStart; p <= pEnd; p++) pairs.push([p, d - p]);
-            const shift = -(8 * (d + 2));
+            {
+              const bg = device.createBindGroup({
+                layout: pRowExp.getBindGroupLayout(0),
+                entries: [
+                  { binding: 0, resource: { buffer: uRow } },
+                  { binding: 1, resource: { buffer: A } },
+                  { binding: 6, resource: { buffer: dExpA } },
+                ],
+              });
+              const pass = encoder.beginComputePass();
+              pass.setPipeline(pRowExp); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(M); pass.end();
+            }
+            {
+              const bg = device.createBindGroup({
+                layout: pColExp.getBindGroupLayout(0),
+                entries: [
+                  { binding: 0, resource: { buffer: uCol } },
+                  { binding: 2, resource: { buffer: B } },
+                  { binding: 6, resource: { buffer: dExpB } },
+                ],
+              });
+              const pass = encoder.beginComputePass();
+              pass.setPipeline(pColExp); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(N); pass.end();
+            }
+            {
+              const bg = device.createBindGroup({
+                layout: pSlA.getBindGroupLayout(0),
+                entries: [
+                  { binding: 0, resource: { buffer: uSlA } },
+                  { binding: 1, resource: { buffer: A } },
+                  { binding: 7, resource: { buffer: dExpA } },
+                  { binding: 9, resource: { buffer: dAs } },
+                ],
+              });
+              const pass = encoder.beginComputePass();
+              pass.setPipeline(pSlA); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil((M * k4) / 256)); pass.end();
+            }
+            {
+              const bg = device.createBindGroup({
+                layout: pSlB.getBindGroupLayout(0),
+                entries: [
+                  { binding: 0, resource: { buffer: uSlB } },
+                  { binding: 2, resource: { buffer: B } },
+                  { binding: 8, resource: { buffer: dExpB } },
+                  { binding: 9, resource: { buffer: dBs } },
+                ],
+              });
+              const pass = encoder.beginComputePass();
+              pass.setPipeline(pSlB); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil((k4 * nPad) / 256)); pass.end();
+            }
 
-            for (let off = 0; off < pairs.length; off += maxSlots) {
-              const chunk = pairs.slice(off, off + maxSlots);
-              // Single compute pass for all SGEMMs in this diagonal chunk into disjoint dP slots
-              const passSg = encoder.beginComputePass();
-              passSg.setPipeline(pSgemm);
-              for (let slot = 0; slot < chunk.length; slot++) {
-                const [p, q] = chunk[slot];
-                const ab = new ArrayBuffer(48), dv = new DataView(ab);
-                dv.setUint32(0, M, true); dv.setUint32(4, nPad, true); dv.setUint32(8, kPad, true);
-                dv.setUint32(12, kPad, true); dv.setUint32(16, nPad, true); dv.setUint32(20, nPad, true);
-                dv.setUint32(24, p * planeSizeA, true);
-                dv.setUint32(28, q * planeSizeB, true);
-                dv.setUint32(32, slot * planeSizeC, true);
-                dv.setFloat32(36, 1.0, true); dv.setFloat32(40, 0.0, true); dv.setUint32(44, 0, true);
-                const uSg = makeUniform(new Uint8Array(ab));
-                cleanup.push(uSg);
-                const bgSg = device.createBindGroup({
-                  layout: pSgemm.getBindGroupLayout(0),
+            const planeSizeA = M * k4;
+            const planeSizeB = k4 * nPad;
+            const dLim = Math.min(2 * (S - 1), maxDiag);
+            for (let d = 0; d <= dLim; d++) {
+              const pStart = Math.max(0, d - (S - 1));
+              const pEnd = Math.min(S - 1, d);
+              const pairs = [];
+              for (let p = pStart; p <= pEnd; p++) pairs.push([p, d - p]);
+              const shift = -(8 * (d + 2));
+
+              for (let off = 0; off < pairs.length; off += maxSlots) {
+                const chunk = pairs.slice(off, off + maxSlots);
+                const passIg = encoder.beginComputePass();
+                passIg.setPipeline(pIgemm);
+                for (let slot = 0; slot < chunk.length; slot++) {
+                  const [p, q] = chunk[slot];
+                  const ab = new ArrayBuffer(48), dv = new DataView(ab);
+                  dv.setUint32(0, M, true); dv.setUint32(4, nPad, true); dv.setUint32(8, k4, true);
+                  dv.setUint32(12, k4, true); dv.setUint32(16, nPad, true); dv.setUint32(20, nPad, true);
+                  dv.setUint32(24, p * planeSizeA, true);
+                  dv.setUint32(28, q * planeSizeB, true);
+                  dv.setUint32(32, slot * planeSizeC, true);
+                  dv.setUint32(36, 0, true); dv.setUint32(40, 0, true); dv.setUint32(44, 0, true);
+                  const uIg = makeUniform(new Uint8Array(ab));
+                  cleanup.push(uIg);
+                  const bgIg = device.createBindGroup({
+                    layout: pIgemm.getBindGroupLayout(0),
+                    entries: [
+                      { binding: 0, resource: { buffer: uIg } },
+                      { binding: 1, resource: { buffer: dAs } },
+                      { binding: 2, resource: { buffer: dBs } },
+                      { binding: 3, resource: { buffer: dP } },
+                    ],
+                  });
+                  passIg.setBindGroup(0, bgIg);
+                  passIg.dispatchWorkgroups(wgX, wgY);
+                }
+                passIg.end();
+
+                const uAcc = coreApi._packSoftF64(M, N, nPad, shift >>> 0, isFirstPlane ? 1 : 0, chunk.length);
+                cleanup.push(uAcc);
+                const bgAcc = device.createBindGroup({
+                  layout: pAccum.getBindGroupLayout(0),
                   entries: [
-                    { binding: 0, resource: { buffer: uSg } },
-                    { binding: 1, resource: { buffer: dAs } },
-                    { binding: 2, resource: { buffer: dBs } },
-                    { binding: 3, resource: { buffer: dP } },
+                    { binding: 0, resource: { buffer: uAcc } },
+                    { binding: 3, resource: { buffer: dAcc } },
+                    { binding: 7, resource: { buffer: dExpA } },
+                    { binding: 8, resource: { buffer: dExpB } },
+                    { binding: 10, resource: { buffer: dP } },
                   ],
                 });
-                passSg.setBindGroup(0, bgSg);
-                passSg.dispatchWorkgroups(wgX, wgY);
+                const passAcc = encoder.beginComputePass();
+                passAcc.setPipeline(pAccum); passAcc.setBindGroup(0, bgAcc); dispatchLinear(passAcc, Math.ceil((M * N) / 256)); passAcc.end();
+                isFirstPlane = false;
               }
-              passSg.end();
+            }
+          }
+        } else {
+          // ---- TIER 1 (Tensor Cores f16->f32) or TIER 3 (Portable f32 SGEMM) ----
+          const kBlkMax = Math.min(K, Math.max(4, Math.min(512, kBlock ?? 512)));
+          const kPadMax = Math.ceil(kBlkMax / 4) * 4;
+          const dAs   = scratch?.dAs   ?? (() => { const b = device.createBuffer({ size: Math.max(16, S * M * kPadMax * 4), usage: SU }); cleanup.push(b); return b; })();
+          const dBs   = scratch?.dBs   ?? (() => { const b = device.createBuffer({ size: Math.max(16, S * kPadMax * nPad * 4), usage: SU }); cleanup.push(b); return b; })();
+          const dAsH  = useTcF16 ? device.createBuffer({ size: Math.max(16, S * M * kPadMax * 2), usage: SU }) : null;
+          const dBsH  = useTcF16 ? device.createBuffer({ size: Math.max(16, S * kPadMax * nPad * 2), usage: SU }) : null;
+          if (dAsH) cleanup.push(dAsH, dBsH);
 
-              // Sum all `chunk.length` planes of diagonal d in exact i32 -> ONE soft_f64 add!
-              const uAcc = coreApi._packSoftF64(M, N, nPad, shift >>> 0, isFirstPlane ? 1 : 0, chunk.length);
-              cleanup.push(uAcc);
-              const bgAcc = device.createBindGroup({
-                layout: pAccum.getBindGroupLayout(0),
+          const pSlA   = await getPipeline("core", "soft_f64_ops", "ozaki_slice_a");
+          const pSlB   = await getPipeline("core", "soft_f64_ops", "ozaki_slice_b");
+          const pGemm  = useTcF16
+            ? await getPipeline("blas", "tc_gemm_subgroup_matrix", subgroupMatrixF16Tile === 8 ? "tc_gemm_f16_8x8" : "tc_gemm_f16_16x16")
+            : await getPipeline("blas", "sgemm_nn");
+          const pAccum = await getPipeline("core", "soft_f64_ops", "ozaki_accum_plane");
+          const tileDim = useTcF16 ? 64 : 128;
+          const wgX = Math.ceil(nPad / tileDim);
+          const wgY = Math.ceil(M / tileDim);
+
+          let isFirstPlane = true;
+          for (let kOff = 0; kOff < K; kOff += kBlkMax) {
+            const kBlk = Math.min(kBlkMax, K - kOff);
+            const kPad = Math.ceil(kBlk / 4) * 4;
+
+            const uRow = coreApi._packSoftF64(M, N, K, kOff, kBlk, kPad);
+            const uCol = coreApi._packSoftF64(M, N, K, kOff, kBlk, kPad);
+            const uSlA = coreApi._packSoftF64(M, N, K, kOff, kBlk, kPad);
+            const uSlB = coreApi._packSoftF64(nPad, N, K, kOff, kBlk, kPad);
+            cleanup.push(uRow, uCol, uSlA, uSlB);
+
+            {
+              const bg = device.createBindGroup({
+                layout: pRowExp.getBindGroupLayout(0),
                 entries: [
-                  { binding: 0, resource: { buffer: uAcc } },
-                  { binding: 3, resource: { buffer: dAcc } },
-                  { binding: 4, resource: { buffer: dP } },
+                  { binding: 0, resource: { buffer: uRow } },
+                  { binding: 1, resource: { buffer: A } },
+                  { binding: 6, resource: { buffer: dExpA } },
+                ],
+              });
+              const pass = encoder.beginComputePass();
+              pass.setPipeline(pRowExp); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(M); pass.end();
+            }
+            {
+              const bg = device.createBindGroup({
+                layout: pColExp.getBindGroupLayout(0),
+                entries: [
+                  { binding: 0, resource: { buffer: uCol } },
+                  { binding: 2, resource: { buffer: B } },
+                  { binding: 6, resource: { buffer: dExpB } },
+                ],
+              });
+              const pass = encoder.beginComputePass();
+              pass.setPipeline(pColExp); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(N); pass.end();
+            }
+            {
+              const bg = device.createBindGroup({
+                layout: pSlA.getBindGroupLayout(0),
+                entries: [
+                  { binding: 0, resource: { buffer: uSlA } },
+                  { binding: 1, resource: { buffer: A } },
+                  { binding: 5, resource: { buffer: dAs } },
                   { binding: 7, resource: { buffer: dExpA } },
+                ],
+              });
+              const pass = encoder.beginComputePass();
+              pass.setPipeline(pSlA); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil((M * kPad) / 256)); pass.end();
+            }
+            {
+              const bg = device.createBindGroup({
+                layout: pSlB.getBindGroupLayout(0),
+                entries: [
+                  { binding: 0, resource: { buffer: uSlB } },
+                  { binding: 2, resource: { buffer: B } },
+                  { binding: 5, resource: { buffer: dBs } },
                   { binding: 8, resource: { buffer: dExpB } },
                 ],
               });
-              const passAcc = encoder.beginComputePass();
-              passAcc.setPipeline(pAccum); passAcc.setBindGroup(0, bgAcc); dispatchLinear(passAcc, Math.ceil((M * N) / 256)); passAcc.end();
-              isFirstPlane = false;
+              const pass = encoder.beginComputePass();
+              pass.setPipeline(pSlB); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil((kPad * nPad) / 256)); pass.end();
+            }
+
+            if (useTcF16) {
+              // Exact f32 -> f16 conversion (every integer in [-128,+127] is 100% bit-exact in f16!)
+              cleanup.push(await this.encodeCastF32ToF16(encoder, { n: S * M * kPad, input: dAs, output: dAsH }));
+              cleanup.push(await this.encodeCastF32ToF16(encoder, { n: S * kPad * nPad, input: dBs, output: dBsH }));
+            }
+
+            const planeSizeA = M * kPad;
+            const planeSizeB = kPad * nPad;
+            const dLim = Math.min(2 * (S - 1), maxDiag);
+            for (let d = 0; d <= dLim; d++) {
+              const pStart = Math.max(0, d - (S - 1));
+              const pEnd = Math.min(S - 1, d);
+              const pairs = [];
+              for (let p = pStart; p <= pEnd; p++) pairs.push([p, d - p]);
+              const shift = -(8 * (d + 2));
+
+              for (let off = 0; off < pairs.length; off += maxSlots) {
+                const chunk = pairs.slice(off, off + maxSlots);
+                const passSg = encoder.beginComputePass();
+                passSg.setPipeline(pGemm);
+                for (let slot = 0; slot < chunk.length; slot++) {
+                  const [p, q] = chunk[slot];
+                  const ab = new ArrayBuffer(48), dv = new DataView(ab);
+                  dv.setUint32(0, M, true); dv.setUint32(4, nPad, true); dv.setUint32(8, kPad, true);
+                  dv.setUint32(12, kPad, true); dv.setUint32(16, nPad, true); dv.setUint32(20, nPad, true);
+                  dv.setUint32(24, p * planeSizeA, true);
+                  dv.setUint32(28, q * planeSizeB, true);
+                  dv.setUint32(32, slot * planeSizeC, true);
+                  dv.setFloat32(36, 1.0, true); dv.setFloat32(40, 0.0, true); dv.setUint32(44, 0, true);
+                  const uSg = makeUniform(new Uint8Array(ab));
+                  cleanup.push(uSg);
+                  const bgSg = device.createBindGroup({
+                    layout: pGemm.getBindGroupLayout(0),
+                    entries: [
+                      { binding: 0, resource: { buffer: uSg } },
+                      { binding: 1, resource: { buffer: useTcF16 ? dAsH : dAs } },
+                      { binding: 2, resource: { buffer: useTcF16 ? dBsH : dBs } },
+                      { binding: 3, resource: { buffer: dP } },
+                    ],
+                  });
+                  passSg.setBindGroup(0, bgSg);
+                  passSg.dispatchWorkgroups(wgX, wgY);
+                }
+                passSg.end();
+
+                const uAcc = coreApi._packSoftF64(M, N, nPad, shift >>> 0, isFirstPlane ? 1 : 0, chunk.length);
+                cleanup.push(uAcc);
+                const bgAcc = device.createBindGroup({
+                  layout: pAccum.getBindGroupLayout(0),
+                  entries: [
+                    { binding: 0, resource: { buffer: uAcc } },
+                    { binding: 3, resource: { buffer: dAcc } },
+                    { binding: 4, resource: { buffer: dP } },
+                    { binding: 7, resource: { buffer: dExpA } },
+                    { binding: 8, resource: { buffer: dExpB } },
+                  ],
+                });
+                const passAcc = encoder.beginComputePass();
+                passAcc.setPipeline(pAccum); passAcc.setBindGroup(0, bgAcc); dispatchLinear(passAcc, Math.ceil((M * N) / 256)); passAcc.end();
+                isFirstPlane = false;
+              }
             }
           }
         }

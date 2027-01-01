@@ -34,6 +34,8 @@ struct SoftF64Params {
 @group(0) @binding(6) var<storage, read_write> exp_buf: array<i32>;
 @group(0) @binding(7) var<storage, read> exp_a: array<i32>;
 @group(0) @binding(8) var<storage, read> exp_b: array<i32>;
+@group(0) @binding(9) var<storage, read_write> out_u32: array<u32>;
+@group(0) @binding(10) var<storage, read> in_i32: array<i32>;
 
 // Shared memory: 2 KiB + 2 KiB + 1 KiB = 5 KiB total (<< 16 KiB baseline!)
 var<workgroup> sm_a: array<vec2<u32>, 256>;
@@ -176,9 +178,11 @@ fn f64_gemm_exact(
 // `soft_f64` delivers ~5.5e-16 accuracy across the entire 10^+-308 f64 range!
 
 // Helper: slice finite f64 `val` relative to `max_exp = max_e + 2` into 7
-// balanced signed 8-bit integers in [-128, +128] stored into an array<f32, 7>.
-fn _ozaki_slice_7(val: vec2<u32>, max_exp: i32) -> array<f32, 7> {
-  var out: array<f32, 7>;
+// balanced signed 8-bit integers strictly in [-128, +127] (exact i8!).
+// Proof: `out[1..6]` satisfy `b in [0,256]` -> `[-128,+127]`; `max_exp = best+2`
+// bounds `|m56| < 2^55`, so `top_signed in [-64,+63]` -> `out[0] in [-64,+64]`.
+fn _ozaki_slice_7_i32(val: vec2<u32>, max_exp: i32) -> array<i32, 7> {
+  var out: array<i32, 7>;
   if (f64_is_zero(val) || !f64_is_finite(val) || max_exp <= -1900) {
     return out;
   }
@@ -209,17 +213,33 @@ fn _ozaki_slice_7(val: vec2<u32>, max_exp: i32) -> array<f32, 7> {
     }
     let b = raw_byte + carry;
     if (b >= 128u) {
-      out[6u - k] = f32(i32(b) - 256);
+      out[6u - k] = i32(b) - 256;
       carry = 1u;
     } else {
-      out[6u - k] = f32(i32(b));
+      out[6u - k] = i32(b);
       carry = 0u;
     }
   }
   let top_raw = (v.y >> 16u) & 0xFFu;
   let top_signed = select(i32(top_raw), i32(top_raw) - 256, top_raw >= 128u);
-  out[0] = f32(top_signed + i32(carry));
+  out[0] = top_signed + i32(carry);
   return out;
+}
+
+fn _ozaki_slice_7(val: vec2<u32>, max_exp: i32) -> array<f32, 7> {
+  let si = _ozaki_slice_7_i32(val, max_exp);
+  var out: array<f32, 7>;
+  for (var s: u32 = 0u; s < 7u; s = s + 1u) {
+    out[s] = f32(si[s]);
+  }
+  return out;
+}
+
+fn _pack4_i8(v0: i32, v1: i32, v2: i32, v3: i32) -> u32 {
+  return (u32(v0) & 0xFFu)
+       | ((u32(v1) & 0xFFu) << 8u)
+       | ((u32(v2) & 0xFFu) << 16u)
+       | ((u32(v3) & 0xFFu) << 24u);
 }
 
 // 4a. Compute per-row shared max exponent for A[M, K] over [k_off, k_off + k_blk)
@@ -258,7 +278,7 @@ fn ozaki_row_max_exp(
   }
   if (tid == 0u) {
     let best = sm_exp[0];
-    exp_buf[row] = select(-2000, best + 2, best > -1900);
+    exp_buf[row] = select(-2000, best + 3, best > -1900);
   }
 }
 
@@ -298,7 +318,7 @@ fn ozaki_col_max_exp(
   }
   if (tid == 0u) {
     let best = sm_exp[0];
-    exp_buf[col] = select(-2000, best + 2, best > -1900);
+    exp_buf[col] = select(-2000, best + 3, best > -1900);
   }
 }
 
@@ -421,4 +441,116 @@ fn ozaki_finalize_c(
     res = f64_add(res, f64_mul(fp.beta, out_c[idx]));
   }
   out_c[idx] = res;
+}
+
+// 4g. Ozaki-INT8 (DP4A): Pack A[M, k_off..k_off+k_blk] into 7 packed 4xI8 u32 planes:
+//     out_u32[s * (M * k4) + row * k4 + g] packs K-elements (4*g + 0..3).
+//     p0 = M, p2 = K, p3 = k_off, p4 = k_blk, p5 = k4 (ceil(k_blk / 4)).
+@compute @workgroup_size(256)
+fn ozaki_slice_a_i8(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let M = fp.p0;
+  let K = fp.p2;
+  let k_off = fp.p3;
+  let k_blk = fp.p4;
+  let k4 = fp.p5;
+  let total = M * k4;
+  let idx = (wid.y * nwg.x + wid.x) * 256u + lid.x;
+  if (idx >= total) { return; }
+  let row = idx / k4;
+  let g = idx - row * k4;
+  let ea = exp_a[row];
+  let lk0 = g * 4u;
+  var s0: array<i32, 7>;
+  var s1: array<i32, 7>;
+  var s2: array<i32, 7>;
+  var s3: array<i32, 7>;
+  if (lk0 < k_blk && k_off + lk0 < K) { s0 = _ozaki_slice_7_i32(in_a[row * K + k_off + lk0], ea); }
+  if (lk0 + 1u < k_blk && k_off + lk0 + 1u < K) { s1 = _ozaki_slice_7_i32(in_a[row * K + k_off + lk0 + 1u], ea); }
+  if (lk0 + 2u < k_blk && k_off + lk0 + 2u < K) { s2 = _ozaki_slice_7_i32(in_a[row * K + k_off + lk0 + 2u], ea); }
+  if (lk0 + 3u < k_blk && k_off + lk0 + 3u < K) { s3 = _ozaki_slice_7_i32(in_a[row * K + k_off + lk0 + 3u], ea); }
+  for (var s: u32 = 0u; s < 7u; s = s + 1u) {
+    out_u32[s * total + idx] = _pack4_i8(s0[s], s1[s], s2[s], s3[s]);
+  }
+}
+
+// 4h. Ozaki-INT8 (DP4A): Pack B[k_off..k_off+k_blk, N] into 7 packed 4xI8 u32 planes:
+//     out_u32[s * (k4 * n_pad) + g * n_pad + col] packs K-elements (4*g + 0..3) for column `col`.
+//     p0 = n_pad, p1 = N, p2 = K, p3 = k_off, p4 = k_blk, p5 = k4.
+@compute @workgroup_size(256)
+fn ozaki_slice_b_i8(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let n_pad = fp.p0;
+  let N = fp.p1;
+  let K = fp.p2;
+  let k_off = fp.p3;
+  let k_blk = fp.p4;
+  let k4 = fp.p5;
+  let total = k4 * n_pad;
+  let idx = (wid.y * nwg.x + wid.x) * 256u + lid.x;
+  if (idx >= total) { return; }
+  let g = idx / n_pad;
+  let col = idx - g * n_pad;
+  let lk0 = g * 4u;
+  var s0: array<i32, 7>;
+  var s1: array<i32, 7>;
+  var s2: array<i32, 7>;
+  var s3: array<i32, 7>;
+  if (col < N) {
+    let eb = exp_b[col];
+    if (lk0 < k_blk && k_off + lk0 < K) { s0 = _ozaki_slice_7_i32(in_b[(k_off + lk0) * N + col], eb); }
+    if (lk0 + 1u < k_blk && k_off + lk0 + 1u < K) { s1 = _ozaki_slice_7_i32(in_b[(k_off + lk0 + 1u) * N + col], eb); }
+    if (lk0 + 2u < k_blk && k_off + lk0 + 2u < K) { s2 = _ozaki_slice_7_i32(in_b[(k_off + lk0 + 2u) * N + col], eb); }
+    if (lk0 + 3u < k_blk && k_off + lk0 + 3u < K) { s3 = _ozaki_slice_7_i32(in_b[(k_off + lk0 + 3u) * N + col], eb); }
+  }
+  for (var s: u32 = 0u; s < 7u; s = s + 1u) {
+    out_u32[s * total + idx] = _pack4_i8(s0[s], s1[s], s2[s], s3[s]);
+  }
+}
+
+// 4i. Ozaki-INT8 (DP4A): Accumulate `num_planes` exact `i32` planes from `igemm_dp4a_nn`
+//     sharing the same Ozaki diagonal directly into `out_c[idx]` (IEEE-754 f64).
+//     Safe without i32 overflow for K_blk <= 16,384 (1 single K-block for up to 16K x 16K!).
+@compute @workgroup_size(256)
+fn ozaki_accum_i32_plane(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(num_workgroups) nwg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let M = fp.p0;
+  let N = fp.p1;
+  let n_pad = fp.p2;
+  let plane_shift = bitcast<i32>(fp.p3);
+  let init_zero = fp.p4;
+  let num_planes = max(1u, fp.p5);
+  let total = M * N;
+  let idx = (wid.y * nwg.x + wid.x) * 256u + lid.x;
+  if (idx >= total) { return; }
+  let row = idx / N;
+  let col = idx - row * N;
+  let ea = exp_a[row];
+  let eb = exp_b[col];
+  var term = F64_ZERO;
+  if (ea > -1900 && eb > -1900) {
+    let plane_stride = M * n_pad;
+    let base_off = row * n_pad + col;
+    var sum_i: i32 = 0;
+    for (var s: u32 = 0u; s < num_planes; s = s + 1u) {
+      sum_i = sum_i + in_i32[s * plane_stride + base_off];
+    }
+    if (sum_i != 0) {
+      term = f64_from_i32_ldexp(sum_i, ea + eb + plane_shift);
+    }
+  }
+  if (init_zero != 0u) {
+    out_c[idx] = term;
+  } else {
+    out_c[idx] = f64_add(out_c[idx], term);
+  }
 }

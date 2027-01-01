@@ -170,6 +170,14 @@ export type BatchNorm2dArgs =
 
 export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): {
   device: GPUDevice;
+  hasF16: boolean;
+  hasSubgroups: boolean;
+  hasDp4a: boolean;
+  hasSubgroupMatrix: boolean;
+  hasSubgroupMatrixI8: boolean;
+  subgroupMatrixF16Tile: number;
+  subgroupMatrixConfigs: Array<{ componentType: string; resultComponentType: string; M: number; N: number; K: number }>;
+  ozakiBackend: "tensor-core-i8" | "tensor-core" | "dp4a-int8" | "f32";
   getSource(relPath: string): Promise<string>;
   getModule(group: string, name: string): Promise<GPUShaderModule>;
   getPipeline(group: string, name: string, entryPoint?: string): Promise<GPUComputePipeline>;
@@ -299,6 +307,19 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
       alpha?: number; beta?: number; transA?: boolean; transB?: boolean;
       ldA?: number; ldB?: number; ldC?: number; offA?: number; offB?: number; offC?: number;
     }): Promise<GPUBuffer>;
+    encodeIgemmDp4a(encoder: GPUCommandEncoder, args: {
+      M: number; N: number; K4: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;
+      ldA?: number; ldB?: number; ldC?: number; offA?: number; offB?: number; offC?: number; accum?: boolean;
+    }): Promise<GPUBuffer>;
+    encodeTcGemmI8(encoder: GPUCommandEncoder, args: {
+      M: number; N: number; K4: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;
+      ldA?: number; ldB?: number; ldC?: number; offA?: number; offB?: number; offC?: number; accum?: boolean;
+    }): Promise<GPUBuffer>;
+    encodeTcGemmF16(encoder: GPUCommandEncoder, args: {
+      M: number; N: number; K: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;
+      alpha?: number; beta?: number; ldA?: number; ldB?: number; ldC?: number;
+      offA?: number; offB?: number; offC?: number; tileSize?: 8 | 16;
+    }): Promise<GPUBuffer>;
     encodeDgemmExact(encoder: GPUCommandEncoder, args: {
       M: number; N: number; K: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;
       alpha?: number; beta?: number;
@@ -306,6 +327,8 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
     encodeDgemmOzaki(encoder: GPUCommandEncoder, args: {
       M: number; N: number; K: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;
       alpha?: number; beta?: number; maxDiag?: number; kBlock?: number;
+      backend?: "tensor-core-i8" | "tensor-core" | "dp4a-int8" | "f32";
+      scratch?: { dExpA?: GPUBuffer; dExpB?: GPUBuffer; dAs?: GPUBuffer; dBs?: GPUBuffer; dP?: GPUBuffer };
     }): Promise<DestroyableHandle>;
     encodeDgemm(encoder: GPUCommandEncoder, args: {
       M: number; N: number; K: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;

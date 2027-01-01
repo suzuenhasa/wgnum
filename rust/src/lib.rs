@@ -62,6 +62,14 @@ pub mod core {
             .collect::<Vec<_>>()
             .join("\n")
     }
+
+    /// Prepare a WebGPU `requires packed_4x8_integer_dot_product;` WGSL shader for native `naga`.
+    pub fn strip_requires_dp4a(src: &str) -> String {
+        src.lines()
+            .filter(|line| line.trim() != "requires packed_4x8_integer_dot_product;")
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 /// Shared `wgBLAS-core` Level-1, Level-2 & Level-3 WGSL sources (`SGEMM`, `DF64-GEMM`, `GEMV`, `GER`, `SSYRK`, `STRSM`).
@@ -78,6 +86,10 @@ pub mod blas {
     pub const Q4_LINEAR: &str = include_str!("../shaders/blas/q4_linear.wgsl");
     pub const Q4_LINEAR_SUBGROUPS: &str = include_str!("../shaders/blas/q4_linear_subgroups.wgsl");
     pub const HGEMM_F16: &str = include_str!("../shaders/blas/hgemm_f16.wgsl");
+    pub const IGEMM_DP4A: &str = include_str!("../shaders/blas/igemm_dp4a.wgsl");
+    pub const TC_GEMM_SUBGROUP_MATRIX: &str = include_str!("../shaders/blas/tc_gemm_subgroup_matrix.wgsl");
+    pub const TC_GEMM_I8_SUBGROUP_MATRIX: &str = include_str!("../shaders/blas/tc_gemm_i8_subgroup_matrix.wgsl");
+    pub const TC_GEMM_COOP_WGPU: &str = include_str!("../shaders/blas/tc_gemm_coop_wgpu.wgsl");
 }
 
 /// `wgSOLVER` (`cuSOLVER` / LAPACK) dense & batched WGSL sources.
@@ -740,6 +752,13 @@ mod tests {
         assert!(fft::FFT_1D_C2C_F16.contains("enable f16;"));
         let q4_linear_sg_naga = core::strip_enable_subgroups(blas::Q4_LINEAR_SUBGROUPS);
         let flash_attn_sg_naga = core::strip_enable_subgroups(dnn::FLASH_ATTENTION_SUBGROUPS);
+        let igemm_dp4a_naga = core::strip_requires_dp4a(blas::IGEMM_DP4A);
+        assert!(blas::IGEMM_DP4A.contains("requires packed_4x8_integer_dot_product;"));
+        assert!(blas::TC_GEMM_SUBGROUP_MATRIX.contains("enable chromium_experimental_subgroup_matrix;"));
+        assert!(blas::TC_GEMM_SUBGROUP_MATRIX.contains("subgroupMatrixMultiplyAccumulate"));
+        assert!(blas::TC_GEMM_I8_SUBGROUP_MATRIX.contains("enable chromium_experimental_subgroup_matrix;"));
+        assert!(blas::TC_GEMM_I8_SUBGROUP_MATRIX.contains("tc_gemm_i8_16x16x32"));
+        assert!(blas::TC_GEMM_COOP_WGPU.contains("enable wgpu_cooperative_matrix;"));
 
         // Also verify standalone library modules parse & validate cleanly on their own!
         validate_wgsl("core/trig_exact", core::TRIG_EXACT_LIB);
@@ -770,6 +789,8 @@ mod tests {
             ("blas/q4_linear", blas::Q4_LINEAR),
             ("blas/q4_linear_subgroups", &q4_linear_sg_naga),
             ("blas/hgemm_f16", blas::HGEMM_F16),
+            ("blas/igemm_dp4a", &igemm_dp4a_naga),
+            ("blas/tc_gemm_coop_wgpu", blas::TC_GEMM_COOP_WGPU),
             ("solver/polar3x3_batched", solver::POLAR3X3_BATCHED),
             ("solver/potrf_batched_16", solver::POTRF_BATCHED_16),
             ("solver/syevj_batched_16", solver::SYEVJ_BATCHED_16),
@@ -839,7 +860,7 @@ mod tests {
             ("demos/fft_spectral_lab", demos::FFT_SPECTRAL_LAB),
             ("demos/fft_spectral_render", demos::FFT_SPECTRAL_RENDER),
         ];
-        assert_eq!(all.len(), 89); // 89 modules + 6 shared libraries (df64, trig_exact, df64_trig, tf72, soft_f64, bvh_ray_lib) = 95 .wgsl files
+        assert_eq!(all.len(), 91); // 91 Naga-validated modules + 2 Chrome-only experimental subgroup_matrix (f16 + i8) + 6 shared libraries = 99 .wgsl files
 
         for (name, src) in all {
             validate_wgsl(name, src);

@@ -31,6 +31,7 @@
     tr:last-child td { border-bottom: 0; }
     .ok { color: var(--ok); font-weight: 700; }
     .fail { color: var(--fail); font-weight: 700; }
+    .warn { color: var(--amber); font-weight: 700; }
     .purp { color: var(--purple); font-weight: 700; }
     pre { background: #060a14; border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow: auto; max-height: 280px; font-size: 11.8px; color: #b7c9ea; }
     h2 { margin: 20px 0 8px; font-size: 16.5px; color: #dbeafe; }
@@ -46,7 +47,9 @@
   </p>
 
   <div class="bar">
-    <button id="btnRun">▶ Run Full NumPy + SciPy GPU Suite</button>
+    <button id="btnRun">▶ Run Verification Suite (7 Checks)</button>
+    <button id="btnShootout" style="background:linear-gradient(135deg,#059669,#0284c7);color:#fff;">⚡ Standard Shootout (10 Workloads)</button>
+    <button id="btnHeavy" style="background:linear-gradient(135deg,#d97706,#dc2626);color:#fff;">🔥 Heavy Shootout (4K / 32M / 500K)</button>
     <button id="btnCopy" class="sec" disabled>📋 Copy JSON</button>
     <span id="statusTxt" style="color:var(--muted);font-size:13px;">Ready</span>
   </div>
@@ -58,12 +61,23 @@
     <div class="card"><div class="k">GPU Errors</div><div class="v" id="hwErr">—</div></div>
   </div>
 
-  <h2>Live GPU Verification Table</h2>
+  <h2>1. Live GPU Verification Table</h2>
   <table>
     <thead>
       <tr><th>Namespace</th><th>Demo / Operation</th><th>Result / Metric</th><th>Error vs Reference</th><th>Time</th><th>Pass</th></tr>
     </thead>
     <tbody id="tbody"></tbody>
+  </table>
+
+  <h2>2. Live Workload Shootout: <code>wgnum/np + /scipy</code> (WebGPU) vs. Native Python <code>numpy 2.2.6 + scipy 1.15.3</code> (Ryzen 7 2700X CPU)</h2>
+  <p class="lead" style="margin-bottom:10px;font-size:12.8px;">
+    Identical problem sizes &amp; dtypes. CPU baseline measured directly on this machine's <strong>AMD Ryzen 7 2700X</strong> (8 vCPUs, OpenBLAS AVX2 + all-core PocketFFT/KDTree via <code>benchmarks/cpu_oracle/bench_numpy_scipy_cpu.py</code>). GPU timings are warmed-up medians (both <strong>single-call synced wall</strong> and <strong>batched pipeline</strong> inside <code>np.tidy()</code>).
+  </p>
+  <table>
+    <thead>
+      <tr><th>Workload</th><th>CPU NumPy/SciPy (ms)</th><th>wgnum GPU Batched (ms)</th><th>wgnum GPU 1-Call Wall (ms)</th><th>Speedup (Batched)</th><th>Winner</th></tr>
+    </thead>
+    <tbody id="tbShootout"></tbody>
   </table>
 
   <h2>Copy-Paste Example</h2>
@@ -98,6 +112,8 @@ let lastJson = null;
 
 async function runSuite() {
   $("btnRun").disabled = true;
+  $("btnShootout").disabled = true;
+  $("btnHeavy").disabled = true;
   $("statusTxt").textContent = "Initializing WebGPU...";
   $("tbody").innerHTML = "";
   const gpuErrors = [];
@@ -288,11 +304,392 @@ async function runSuite() {
   $("jsonOut").textContent = lastJson;
   $("btnCopy").disabled = false;
   $("btnRun").disabled = false;
+  $("btnShootout").disabled = false;
+  $("btnHeavy").disabled = false;
+  sp.dispose();
+  np.dispose();
+}
+
+// Measured directly on this machine via benchmarks/cpu_oracle/bench_numpy_scipy_cpu.py
+const CPU_ORACLE = {
+  cpu: "AMD Ryzen 7 2700X (8 vCPUs, OpenBLAS + PocketFFT)",
+  numpyVersion: "2.2.6",
+  scipyVersion: "1.15.3",
+  standard: {
+    matmul_f32_32:       { name: "np.matmul (32×32 f32 — tiny latency check)",              ms: 0.007 },
+    matmul_f32_2048:     { name: "np.matmul (2048×2048 f32 — 17.2 GFLOP)",                  ms: 89.834 },
+    matmul_f64_1024:     { name: "np.matmul (1024×1024 f64 — Ozaki vs OpenBLAS f64!)",      ms: 24.198 },
+    trig_var_4m:         { name: "np.var(sin²(x) + cos²(x)) (4.19M f32, exact trig+df64)",  ms: 40.278 },
+    random_normal_16m:   { name: "np.random.normal (16.8M f32 / 64 MB)",                    ms: 172.300 },
+    rfft_1024x4096:      { name: "np.fft.rfft (1024×4096 f32, vs all-core PocketFFT)",      ms: 2.673 },
+    fftconvolve_2d_1024: { name: "sp.signal.fftconvolve (1024² * 31² 2D)",                  ms: 19.269 },
+    kdtree_32k_k8:       { name: "sp.spatial.KDTree build + k=8 (32,768 3D pts)",           ms: 23.913 },
+    polar_3x3_100k:      { name: "sp.linalg.polar (100K × 3×3 F=RS)",                       ms: 309.573 },
+    norm_cdf_4m:         { name: "sp.stats.norm.cdf (4.19M f32)",                           ms: 134.147 },
+  },
+  heavy: {
+    matmul_f32_4096:     { name: "np.matmul (4096×4096 f32 — 137.4 GFLOP)",                 ms: 649.256 },
+    matmul_f16_4096:     { name: "np.matmul (4096×4096 f16 HGEMM vs CPU f32 BLAS)",         ms: 649.256 },
+    matmul_df64_2048:    { name: "np.matmul (2048×2048 df64 — 48-bit vs OpenBLAS f64!)",    ms: 186.729 },
+    matmul_f64_2048:     { name: "np.matmul (2048×2048 f64 — 53-bit Ozaki vs OpenBLAS f64!)", ms: 186.729 },
+    trig_var_16m:        { name: "np.var(sin²(x) + cos²(x)) (16.8M f32 / 64 MB)",           ms: 146.750 },
+    random_normal_32m:   { name: "np.random.normal (33.5M f32 / 128 MB)",                   ms: 341.569 },
+    rfft_4096x4096:      { name: "np.fft.rfft (4096×4096 f32 = 16.8M, all-core PocketFFT)", ms: 17.809 },
+    fftconvolve_2d_4k:   { name: "sp.signal.fftconvolve (1984×3968 * 65² — 7.9MP 2D)",      ms: 193.863 },
+    kdtree_262k_k16:     { name: "sp.spatial.KDTree build + k=16 (262,144 3D pts)",         ms: 426.477 },
+    polar_3x3_500k:      { name: "sp.linalg.polar (500K × 3×3 F=RS)",                       ms: 1583.558 },
+    norm_cdf_16m:        { name: "sp.stats.norm.cdf (16.8M f32 / 64 MB)",                   ms: 593.819 },
+  },
+};
+
+async function runShootout(mode = "standard") {
+  $("btnRun").disabled = true;
+  $("btnShootout").disabled = true;
+  $("btnHeavy").disabled = true;
+  $("tbShootout").innerHTML = "";
+  $("statusTxt").textContent = `Initializing WebGPU for ${mode} shootout...`;
+  const gpuErrors = [];
+  const oracleMap = CPU_ORACLE[mode];
+
+  const np = await createNp(null, {
+    shaderBaseUrl: "/shaders",
+    maxPoolBytes: mode === "heavy" ? (1536 * 1024 * 1024) : (768 * 1024 * 1024),
+  });
+  const sp = await createScipy(np);
+  np.device.addEventListener("uncapturederror", (e) => {
+    if (gpuErrors.length < 20) gpuErrors.push(e.error?.message || String(e.error));
+  });
+  const info = (await navigator.gpu.requestAdapter())?.info ?? {};
+  const adapterMeta = {
+    vendor: info.vendor || "", architecture: info.architecture || "", device: info.device || "", description: info.description || "",
+    hasF16: np.wg.hasF16, hasDp4a: np.wg.hasDp4a, hasSubgroupMatrix: np.wg.hasSubgroupMatrix,
+    hasSubgroupMatrixI8: np.wg.hasSubgroupMatrixI8,
+    subgroupMatrixF16Tile: np.wg.subgroupMatrixF16Tile,
+    subgroupMatrixConfigs: (np.wg.subgroupMatrixConfigs || []).map((c) => ({
+      in: c.componentType, out: c.resultComponentType, M: c.M, N: c.N, K: c.K,
+    })),
+    ozakiBackend: np.wg.ozakiBackend,
+  };
+  const hasF16 = np.wg.hasF16;
+  const hwTags = [
+    hasF16 ? "f16" : null,
+    np.wg.hasDp4a ? "DP4A" : null,
+    np.wg.hasSubgroupMatrixI8 ? "TC-I8(16×16×32)" : (np.wg.hasSubgroupMatrix ? `TC(${np.wg.subgroupMatrixF16Tile || "?"})` : null),
+    `ozaki:${np.wg.ozakiBackend}`,
+  ].filter(Boolean).join(" · ");
+  $("hwAdapter").textContent = `${adapterMeta.vendor || "WebGPU"} (${adapterMeta.architecture || "ready"}) · ${hwTags}`;
+
+  const median = (arr) => { const s = [...arr].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
+
+  // Measure both 1-call wall (immediate flush) and batched pipeline throughput (reps in 1 flush)
+  async function measureGpu(fn, { reps = 4, trials = 5, asyncOp = false } = {}) {
+    // 2 warmups so WGSL pipelines compile & GPU boost clocks stabilize
+    for (let w = 0; w < 2; w++) {
+      await np.tidy(async () => { const r = fn(); if (r?.then) await r; await np.flush(); });
+    }
+    const wallSamples = [];
+    for (let t = 0; t < trials; t++) {
+      const t0 = performance.now();
+      await np.tidy(async () => { const r = fn(); if (r?.then) await r; await np.flush(); });
+      wallSamples.push(performance.now() - t0);
+    }
+    let batchMs;
+    if (asyncOp || reps <= 1) {
+      batchMs = median(wallSamples);
+    } else {
+      // Warm up pooled slots for `reps` simultaneous outputs before timing
+      await np.tidy(async () => { for (let r = 0; r < reps; r++) fn(); await np.flush(); });
+      const bSamples = [];
+      for (let t = 0; t < trials; t++) {
+        const t0 = performance.now();
+        await np.tidy(async () => {
+          for (let r = 0; r < reps; r++) fn();
+          await np.flush();
+        });
+        bSamples.push((performance.now() - t0) / reps);
+      }
+      batchMs = median(bSamples);
+    }
+    return { wallMs: median(wallSamples), batchMs };
+  }
+
+  const rows = [];
+  const runBench = async (key, setupAndRun) => {
+    const ref = oracleMap[key];
+    $("statusTxt").textContent = `Benchmarking ${ref.name}...`;
+    try {
+      const res = await setupAndRun();
+      if (res?.skipped) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td>${ref.name}</td><td>${ref.ms.toFixed(3)} ms</td><td class="warn" colspan="4">SKIPPED: ${res.skipped}</td>`;
+        $("tbShootout").appendChild(tr);
+        rows.push({ key, name: ref.name, cpuMs: ref.ms, skipped: res.skipped });
+        return;
+      }
+      const { wallMs, batchMs } = res;
+      const bestMs = Math.min(wallMs, batchMs);
+      const spBatch = ref.ms / batchMs;
+      const spWall = ref.ms / wallMs;
+      const gpuWins = (ref.ms / bestMs) >= 1.0;
+      const spTxt = spBatch >= 1.0 ? `${spBatch.toFixed(1)}× faster` : `${(1 / spBatch).toFixed(1)}× slower`;
+      const winTxt = gpuWins ? `wgnum GPU 🚀` : `CPU (tiny!)`;
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td>${ref.name}</td><td>${ref.ms.toFixed(3)} ms</td><td class="purp">${batchMs.toFixed(3)} ms</td><td>${wallMs.toFixed(3)} ms</td><td class="${gpuWins ? "ok" : "warn"}">${spTxt}</td><td class="${gpuWins ? "ok" : "warn"}">${winTxt}</td>`;
+      $("tbShootout").appendChild(tr);
+      rows.push({
+        key, name: ref.name,
+        cpuMs: ref.ms, gpuBatchMs: +batchMs.toFixed(4), gpuWallMs: +wallMs.toFixed(4),
+        speedupBatched: +spBatch.toFixed(2), speedupWall: +spWall.toFixed(2),
+        winner: gpuWins ? "wgnum_gpu" : "cpu",
+      });
+    } catch (err) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td>${ref.name}</td><td>${ref.ms.toFixed(3)} ms</td><td class="fail" colspan="4">ERROR: ${err?.message || err}</td>`;
+      $("tbShootout").appendChild(tr);
+      rows.push({ key, name: ref.name, cpuMs: ref.ms, error: err?.message || String(err) });
+    } finally {
+      // Release pooled VRAM between independent benchmarks so peak VRAM stays lean on 8 GB GPUs!
+      await np.flush();
+      np.clearPool();
+    }
+  };
+
+  if (mode === "standard") {
+    // 1. Tiny 32x32 f32 matmul (honest CPU-wins latency benchmark!)
+    await runBench("matmul_f32_32", async () => {
+      const A = np.random.normal(0, 1, [32, 32]), B = np.random.normal(0, 1, [32, 32]);
+      await np.flush();
+      try { return await measureGpu(() => np.matmul(A, B), { reps: 10, trials: 5 }); }
+      finally { A.dispose(); B.dispose(); }
+    });
+
+    // 2. Large 2048x2048 f32 matmul
+    await runBench("matmul_f32_2048", async () => {
+      const A = np.random.normal(0, 1, [2048, 2048]), B = np.random.normal(0, 1, [2048, 2048]);
+      await np.flush();
+      try { return await measureGpu(() => np.matmul(A, B), { reps: 3, trials: 5 }); }
+      finally { A.dispose(); B.dispose(); }
+    });
+
+    // 3. 1024x1024 f64 matmul (Ozaki Emulated IEEE-754 f64 vs native OpenBLAS f64!)
+    await runBench("matmul_f64_1024", async () => {
+      const a64 = new Float64Array(1024 * 1024), b64 = new Float64Array(1024 * 1024);
+      for (let i = 0; i < a64.length; i++) { a64[i] = Math.sin(i * 0.13); b64[i] = Math.cos(i * 0.17); }
+      const A = np.array(a64, [1024, 1024], { dtype: "f64" }), B = np.array(b64, [1024, 1024], { dtype: "f64" });
+      await np.flush();
+      try { return await measureGpu(() => np.matmul(A, B, { mode: "ozaki" }), { reps: 1, trials: 5 }); }
+      finally { A.dispose(); B.dispose(); }
+    });
+
+    // 4. Chained trig + exact df64 variance (4.19M f32)
+    await runBench("trig_var_4m", async () => {
+      const x = np.linspace(0, 10000, 4194304);
+      await np.flush();
+      try { return await measureGpu(() => np.var(np.add(np.square(np.sin(x)), np.square(np.cos(x)))), { reps: 3, trials: 5 }); }
+      finally { x.dispose(); }
+    });
+
+    // 5. Normal RNG (16.8M f32 / 64 MB)
+    await runBench("random_normal_16m", async () => {
+      return await measureGpu(() => np.random.normal(0, 1, [16777216]), { reps: 4, trials: 5 });
+    });
+
+    // 6. Batched 1D Real FFT (1024 x 4096)
+    await runBench("rfft_1024x4096", async () => {
+      const sig = np.random.normal(0, 1, [1024, 4096]);
+      await np.flush();
+      try { return await measureGpu(() => np.fft.rfft(sig), { reps: 8, trials: 5 }); }
+      finally { sig.dispose(); }
+    });
+
+    // 7. 2D FFT Convolution (1024^2 * 31^2)
+    await runBench("fftconvolve_2d_1024", async () => {
+      const img = np.random.normal(0, 1, [1024, 1024]), ker = np.random.normal(0, 1, [31, 31]);
+      await np.flush();
+      try { return await measureGpu(() => sp.signal.fftconvolve(img, ker, { mode: "same" }), { reps: 3, trials: 5 }); }
+      finally { img.dispose(); ker.dispose(); }
+    });
+
+    // 8. 3D KDTree build + exact k=8 query (32,768 points)
+    await runBench("kdtree_32k_k8", async () => {
+      const pts = np.random.uniform(-1, 1, [32768, 3]);
+      await np.flush();
+      try {
+        return await measureGpu(async () => {
+          const tree = await sp.spatial.KDTree(pts);
+          const { distances, indices } = tree.query(pts, { k: 8 });
+          await np.flush();
+          distances.dispose(); indices.dispose(); tree.dispose();
+        }, { reps: 1, trials: 5, asyncOp: true });
+      } finally { pts.dispose(); }
+    });
+
+    // 9. Batched 3x3 Polar Decomposition (100,000 matrices)
+    await runBench("polar_3x3_100k", async () => {
+      const F = np.tidy(() => np.add(np.random.normal(0, 1, [100000, 3, 3]), np.eye(3).reshape([1, 3, 3])));
+      await np.flush();
+      try { return await measureGpu(() => sp.linalg.polar(F), { reps: 10, trials: 5 }); }
+      finally { F.dispose(); }
+    });
+
+    // 10. scipy.stats.norm.cdf (4.19M f32)
+    await runBench("norm_cdf_4m", async () => {
+      const z = np.random.normal(0, 1, [4194304]);
+      await np.flush();
+      try { return await measureGpu(() => sp.stats.norm.cdf(z), { reps: 6, trials: 5 }); }
+      finally { z.dispose(); }
+    });
+  } else {
+    // =========================================================================
+    // HEAVY (LARGE GPU-SCALE) SHOOTOUT — 4096×4096, 33.5M RNG, 262K KDTree, 500K Polar!
+    // =========================================================================
+
+    // H1. 4096x4096 f32 matmul (137.4 GFLOP!)
+    await runBench("matmul_f32_4096", async () => {
+      const A = np.random.normal(0, 1, [4096, 4096]), B = np.random.normal(0, 1, [4096, 4096]);
+      await np.flush();
+      try { return await measureGpu(() => np.matmul(A, B), { reps: 3, trials: 3 }); }
+      finally { A.dispose(); B.dispose(); }
+    });
+
+    // H2. 4096x4096 f16 HGEMM (Mixed Precision vs CPU f32 OpenBLAS!)
+    await runBench("matmul_f16_4096", async () => {
+      if (!hasF16) return { skipped: "shader-f16 not supported on adapter" };
+      const A = np.tidy(() => np.random.normal(0, 1, [4096, 4096]).astype("f16"));
+      const B = np.tidy(() => np.random.normal(0, 1, [4096, 4096]).astype("f16"));
+      await np.flush();
+      try { return await measureGpu(() => np.matmul(A, B), { reps: 3, trials: 3 }); }
+      finally { A.dispose(); B.dispose(); }
+    });
+
+    // H2b. 2048x2048 df64 matmul (48-bit fused hardware-FMA double-float vs CPU OpenBLAS f64!)
+    await runBench("matmul_df64_2048", async () => {
+      const a64 = new Float64Array(2048 * 2048), b64 = new Float64Array(2048 * 2048);
+      for (let i = 0; i < a64.length; i++) { a64[i] = Math.sin(i * 0.13); b64[i] = Math.cos(i * 0.17); }
+      const A = np.array(a64, [2048, 2048], { dtype: "df64" }), B = np.array(b64, [2048, 2048], { dtype: "df64" });
+      await np.flush();
+      try { return await measureGpu(() => np.matmul(A, B), { reps: 1, trials: 3 }); }
+      finally { A.dispose(); B.dispose(); }
+    });
+
+    // H3. 2048x2048 f64 matmul (53-bit IEEE-754 Ozaki: Tensor Core / INT8 DP4A / f32 vs Native CPU OpenBLAS f64!)
+    await runBench("matmul_f64_2048", async () => {
+      // Quick accuracy check on 64x64 at 1e200 (normalized to avoid (1e200)^2 > 1e308 overflow!)
+      const chkA = new Float64Array(64 * 64), chkB = new Float64Array(64 * 64);
+      for (let i = 0; i < 64 * 64; i++) { chkA[i] = Math.sin(i * 0.37) * 1e100; chkB[i] = Math.cos(i * 0.29) * 1e100; }
+      const gA = np.array(chkA, [64, 64], { dtype: "f64" }), gB = np.array(chkB, [64, 64], { dtype: "f64" });
+      const gC = np.matmul(gA, gB, { mode: "ozaki" });
+      const got64 = await gC.toArray();
+      gA.dispose(); gB.dispose(); gC.dispose();
+      const invScale = 1e-200;
+      let sqE = 0, sqR = 0;
+      for (let r = 0; r < 64; r++) for (let c = 0; c < 64; c++) {
+        let s = 0; for (let k = 0; k < 64; k++) s += chkA[r * 64 + k] * chkB[k * 64 + c];
+        const refN = s * invScale, gotN = got64[r * 64 + c] * invScale;
+        const d = gotN - refN; sqE += d * d; sqR += refN * refN;
+      }
+      adapterMeta.ozaki64RelL2 = Number((Math.sqrt(sqE / (sqR || 1))).toExponential(2));
+
+      const a64 = new Float64Array(2048 * 2048), b64 = new Float64Array(2048 * 2048);
+      for (let i = 0; i < a64.length; i++) { a64[i] = Math.sin(i * 0.13); b64[i] = Math.cos(i * 0.17); }
+      const A = np.array(a64, [2048, 2048], { dtype: "f64" }), B = np.array(b64, [2048, 2048], { dtype: "f64" });
+      await np.flush();
+      try { return await measureGpu(() => np.matmul(A, B, { mode: "ozaki" }), { reps: 1, trials: 3 }); }
+      finally { A.dispose(); B.dispose(); }
+    });
+
+    // H4. Chained exact trig + df64 variance (16.8M f32 / 64 MB)
+    await runBench("trig_var_16m", async () => {
+      const x = np.linspace(0, 10000, 16777216);
+      await np.flush();
+      try { return await measureGpu(() => np.var(np.add(np.square(np.sin(x)), np.square(np.cos(x)))), { reps: 2, trials: 4 }); }
+      finally { x.dispose(); }
+    });
+
+    // H5. Normal RNG (33.5M f32 / 128 MB)
+    await runBench("random_normal_32m", async () => {
+      return await measureGpu(() => np.random.normal(0, 1, [33554432]), { reps: 3, trials: 4 });
+    });
+
+    // H6. Batched 1D Real FFT (4096 x 4096 = 16.8M samples)
+    await runBench("rfft_4096x4096", async () => {
+      const sig = np.random.normal(0, 1, [4096, 4096]);
+      await np.flush();
+      try { return await measureGpu(() => np.fft.rfft(sig), { reps: 3, trials: 4 }); }
+      finally { sig.dispose(); }
+    });
+
+    // H7. 2D FFT Convolution (1984x3968 * 65^2 -> 2048x4096 2D FFT = 7.9 MP!)
+    await runBench("fftconvolve_2d_4k", async () => {
+      const img = np.random.normal(0, 1, [1984, 3968]), ker = np.random.normal(0, 1, [65, 65]);
+      await np.flush();
+      try { return await measureGpu(() => sp.signal.fftconvolve(img, ker, { mode: "same" }), { reps: 2, trials: 4 }); }
+      finally { img.dispose(); ker.dispose(); }
+    });
+
+    // H8. 3D KDTree build + exact k=16 query (262,144 points!)
+    await runBench("kdtree_262k_k16", async () => {
+      const pts = np.random.uniform(-1, 1, [262144, 3]);
+      await np.flush();
+      try {
+        return await measureGpu(async () => {
+          const tree = await sp.spatial.KDTree(pts);
+          const { distances, indices } = tree.query(pts, { k: 16 });
+          await np.flush();
+          distances.dispose(); indices.dispose(); tree.dispose();
+        }, { reps: 1, trials: 3, asyncOp: true });
+      } finally { pts.dispose(); }
+    });
+
+    // H9. Batched 3x3 Polar Decomposition (500,000 matrices!)
+    await runBench("polar_3x3_500k", async () => {
+      const F = np.tidy(() => np.add(np.random.normal(0, 1, [500000, 3, 3]), np.eye(3).reshape([1, 3, 3])));
+      await np.flush();
+      try { return await measureGpu(() => sp.linalg.polar(F), { reps: 6, trials: 4 }); }
+      finally { F.dispose(); }
+    });
+
+    // H10. scipy.stats.norm.cdf (16.8M f32 / 64 MB)
+    await runBench("norm_cdf_16m", async () => {
+      const z = np.random.normal(0, 1, [16777216]);
+      await np.flush();
+      try { return await measureGpu(() => sp.stats.norm.cdf(z), { reps: 3, trials: 4 }); }
+      finally { z.dispose(); }
+    });
+  }
+
+  await np.flush();
+  const finalMem = np.memory();
+  const gpuWon = rows.filter((r) => r.winner === "wgnum_gpu").length;
+  $("hwMem").textContent = `${finalMem.numArrays} arrays / ${finalMem.numBytes} B`;
+  $("hwMem").className = `v ${finalMem.numArrays === 0 ? "ok" : "fail"}`;
+  $("hwPass").textContent = `GPU won ${gpuWon} / ${rows.length}`;
+  $("hwPass").className = "v ok";
+  $("hwErr").textContent = gpuErrors.length === 0 ? "0 ✓" : `${gpuErrors.length} ERRORS`;
+  $("hwErr").className = `v ${gpuErrors.length === 0 ? "ok" : "fail"}`;
+  $("statusTxt").textContent = gpuErrors.length === 0 ? `${mode === "heavy" ? "Heavy" : "Standard"} shootout complete!` : "Done with errors";
+
+  lastJson = JSON.stringify({
+    timestamp: new Date().toISOString(),
+    mode,
+    cpuOracle: { cpu: CPU_ORACLE.cpu, numpy: CPU_ORACLE.numpyVersion, scipy: CPU_ORACLE.scipyVersion },
+    gpuAdapter: adapterMeta,
+    memoryAfter: finalMem,
+    gpuErrors,
+    shootout: rows,
+  }, null, 2);
+  $("jsonOut").textContent = lastJson;
+  $("btnCopy").disabled = false;
+  $("btnRun").disabled = false;
+  $("btnShootout").disabled = false;
+  $("btnHeavy").disabled = false;
   sp.dispose();
   np.dispose();
 }
 
 $("btnRun").onclick = runSuite;
+$("btnShootout").onclick = () => runShootout("standard");
+$("btnHeavy").onclick = () => runShootout("heavy");
 $("btnCopy").onclick = () => lastJson && navigator.clipboard.writeText(lastJson);
 </script>
 </body>

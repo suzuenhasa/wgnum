@@ -972,14 +972,20 @@ export async function createScipy(npOrDevice = null, opts = {}) {
     },
     pdf(x, { loc = 0, scale = 1 } = {}) {
       return np.tidy(() => {
-        const z = np.div(np.sub(x, loc), scale);
-        return np.mul(np.exp(np.mul(np.square(z), -0.5)), INV_SQRT_2PI / scale);
+        const z = (loc === 0 && scale === 1) ? x : np._unaryOp(UNARY_OP.mulAddScalar, x, 1.0 / scale, -loc / scale);
+        return np._unaryOp(
+          UNARY_OP.mulAddScalar,
+          np.exp(np._unaryOp(UNARY_OP.mulAddScalar, np.square(z), -0.5, 0.0)),
+          INV_SQRT_2PI / scale,
+          0.0,
+        );
       });
     },
     cdf(x, { loc = 0, scale = 1 } = {}) {
       return np.tidy(() => {
-        const z = np.div(np.sub(x, loc), scale);
-        return np.mul(np.add(special.erf(np.mul(z, INV_SQRT_2)), 1.0), 0.5);
+        const s = INV_SQRT_2 / scale;
+        const scaled = np._unaryOp(UNARY_OP.mulAddScalar, x, s, -loc * s);
+        return np._unaryOp(UNARY_OP.mulAddScalar, special.erf(scaled), 0.5, 0.5);
       });
     },
   };
