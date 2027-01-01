@@ -1746,6 +1746,242 @@ export function createWgNum(device, options = {}) {
       u.numWorkgroups = wgs;
       return u;
     },
+
+    // ---------------- High-Level Array Ops (`core/array_ops.wgsl`) ----------------
+
+    _packArrayOps({ total = 0, op = 0, p2 = 0, p3 = 0, p4 = 0, p5 = 0, val0 = 0, val1 = 0, shape = [], strA = [], strB = [], strC = [] }) {
+      const ab = new ArrayBuffer(160), dv = new DataView(ab);
+      dv.setUint32(0, total >>> 0, true);
+      dv.setUint32(4, op >>> 0, true);
+      dv.setUint32(8, p2 >>> 0, true);
+      dv.setUint32(12, p3 >>> 0, true);
+      dv.setUint32(16, p4 >>> 0, true);
+      dv.setUint32(20, p5 >>> 0, true);
+      dv.setFloat32(24, val0, true);
+      dv.setFloat32(28, val1, true);
+      for (let i = 0; i < 8; i++) {
+        dv.setUint32(32 + i * 4, (shape[i] ?? 1) >>> 0, true);
+        dv.setUint32(64 + i * 4, (strA[i] ?? 0) >>> 0, true);
+        dv.setUint32(96 + i * 4, (strB[i] ?? 0) >>> 0, true);
+        dv.setUint32(128 + i * 4, (strC[i] ?? 0) >>> 0, true);
+      }
+      return makeUniform(new Uint8Array(ab));
+    },
+
+    async encodeFillF32(encoder, { n, value = 0, step = 0, arange = false, output }) {
+      if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeFillF32: invalid n (${n})`);
+      if (n === 0) return { destroy() {} };
+      assertMinBufSize("encodeFillF32", "output", output, n * 4);
+      const pipe = await getPipeline("core", "array_ops", "fill_f32");
+      const u = this._packArrayOps({ total: n, op: arange ? 1 : 0, val0: value, val1: step });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: u } }, { binding: 5, resource: { buffer: output } }],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeFillU32(encoder, { n, value = 0, step = 1, arange = false, output }) {
+      if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeFillU32: invalid n (${n})`);
+      if (n === 0) return { destroy() {} };
+      assertMinBufSize("encodeFillU32", "output", output, n * 4);
+      const pipe = await getPipeline("core", "array_ops", "fill_u32");
+      const u = this._packArrayOps({ total: n, op: arange ? 1 : 0, p2: value >>> 0, p3: step >>> 0 });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: u } }, { binding: 6, resource: { buffer: output } }],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeEyeF32(encoder, { rows, cols = rows, k = 0, output }) {
+      const total = rows * cols;
+      if (total <= 0) return { destroy() {} };
+      assertMinBufSize("encodeEyeF32", "output", output, total * 4);
+      const pipe = await getPipeline("core", "array_ops", "eye_f32");
+      const u = this._packArrayOps({ total, op: 0, p2: rows, p3: cols, p4: k | 0 });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: u } }, { binding: 5, resource: { buffer: output } }],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(total / 256)); pass.end();
+      return u;
+    },
+
+    async encodeDiagTriF32(encoder, { op, rows, cols = rows, k = 0, total, input, output }) {
+      const n = total ?? (rows * cols);
+      if (n <= 0) return { destroy() {} };
+      assertMinBufSize("encodeDiagTriF32", "output", output, n * 4);
+      const pipe = await getPipeline("core", "array_ops", "diag_tri_f32");
+      const u = this._packArrayOps({ total: n, op, p2: rows, p3: cols, p4: k | 0 });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: input } },
+          { binding: 5, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeUnaryF32(encoder, { n, op, input, output, val0 = 0, val1 = 0 }) {
+      if (!Number.isInteger(n) || n < 0) throw new RangeError(`encodeUnaryF32: invalid n (${n})`);
+      if (n === 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "array_ops", "unary_f32");
+      const u = this._packArrayOps({ total: n, op, val0, val1 });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: input } },
+          { binding: 5, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeBinaryBroadcastF32(encoder, { shape, strA, strB, strC, op, a, b, c, output, total, bLenComplex = 0 }) {
+      const rank = shape ? shape.length : 1;
+      const tot = total ?? shape.reduce((acc, d) => acc * d, 1);
+      if (tot <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "array_ops", "binary_broadcast_f32");
+      const u = this._packArrayOps({ total: tot, op, p2: rank, p3: bLenComplex, shape: shape ?? [tot], strA: strA ?? [1], strB: strB ?? [1], strC: strC ?? [0] });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: a } },
+          { binding: 2, resource: { buffer: b } },
+          { binding: 3, resource: { buffer: c ?? a } },
+          { binding: 5, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(tot / 256)); pass.end();
+      return u;
+    },
+
+    async encodeSliceCopyNdF32(encoder, { shape, strIn, strOut, inOffset = 0, outOffset = 0, input, output }) {
+      const rank = shape.length;
+      const total = shape.reduce((acc, d) => acc * d, 1);
+      if (total <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "array_ops", "slice_copy_nd_f32");
+      const u = this._packArrayOps({ total, op: 0, p2: rank, p3: inOffset, p4: outOffset, shape, strA: strIn, strB: strOut });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: input } },
+          { binding: 5, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(total / 256)); pass.end();
+      return u;
+    },
+
+    async encodeCastToU32(encoder, { n, op = 0, input, output }) {
+      if (n <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "array_ops", "cast_to_u32");
+      const u = this._packArrayOps({ total: n, op });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: input } },
+          { binding: 6, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeCastToF32(encoder, { n, op = 0, input, output }) {
+      if (n <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "array_ops", "cast_to_f32");
+      const u = this._packArrayOps({ total: n, op });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 4, resource: { buffer: input } },
+          { binding: 5, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeArgmaxRows(encoder, { mOut, kRed, isMin = false, input, output }) {
+      if (mOut <= 0 || kRed <= 0) return { destroy() {} };
+      assertMinBufSize("encodeArgmaxRows", "input", input, mOut * kRed * 4);
+      assertMinBufSize("encodeArgmaxRows", "output", output, mOut * 4);
+      const pipe = await getPipeline("core", "array_ops", "argmax_argmin_rows");
+      const u = this._packArrayOps({ total: mOut, op: isMin ? 1 : 0, p2: kRed });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: input } },
+          { binding: 6, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, mOut); pass.end();
+      return u;
+    },
+
+    async encodeCumsumRowsF32(encoder, { mOut, kLen, isProd = false, input, output }) {
+      if (mOut <= 0 || kLen <= 0) return { destroy() {} };
+      assertMinBufSize("encodeCumsumRowsF32", "input", input, mOut * kLen * 4);
+      assertMinBufSize("encodeCumsumRowsF32", "output", output, mOut * kLen * 4);
+      const pipe = await getPipeline("core", "array_ops", "cumsum_rows_f32");
+      const u = this._packArrayOps({ total: mOut, op: isProd ? 1 : 0, p2: kLen });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: input } },
+          { binding: 5, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, mOut); pass.end();
+      return u;
+    },
+
+    async encodeCubicSplineEval(encoder, { nKnots, nQueries, batch = 1, xKnots, yKnots, mCoeffs, xQueries, yOut }) {
+      const total = batch * nQueries;
+      if (total <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "array_ops", "cubic_spline_eval");
+      const u = this._packArrayOps({ total, op: 0, p2: nKnots, p3: nQueries, p4: batch });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: xKnots } },
+          { binding: 2, resource: { buffer: yKnots } },
+          { binding: 3, resource: { buffer: mCoeffs } },
+          { binding: 4, resource: { buffer: xQueries } },
+          { binding: 5, resource: { buffer: yOut } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(total / 256)); pass.end();
+      return u;
+    },
   };
 
   function assertWorkgroupStorage(fnName, requiredBytes) {

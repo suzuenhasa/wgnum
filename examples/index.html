@@ -75,6 +75,11 @@
         <h2>Precision &amp; Speed Ladder: FP16, Emulated <code>binary64</code> Ozaki <code>DGEMM</code> &amp; 72-Bit <code>tf72</code></h2>
         <p class="desc">Interactive precision &amp; performance lab: runs a live Hilbert Cholesky ladder (<code>H₆&ndash;H₁₅</code>) proving WebGPU <code>tf72</code> (~21.6 digits) solves <code>H₁₄&ndash;H₁₅</code> where CPU <code>float64</code> crashes, verifies <strong>0-ULP bit-exact <code>soft_f64</code></strong> &amp; <strong>CUDA-style Ozaki <code>DGEMM</code></strong> on raw <code>Float64Array</code>s at <code>1e+301</code> (100+ GFLOPS), plus GPU-timestamped <code>shader-f16</code> vs. <code>f32</code> speedups.</p>
       </a>
+      <a class="card cinema" href="./14_numpy_scipy_playground.html">
+        <div class="tag cinema">14 &bull; @suzuenhasa/wgnum/np + /scipy &bull; WgArray &amp; tidy()</div>
+        <h2>NumPy &amp; SciPy on WebGPU Playground (<code>wgnum/np</code> + <code>wgnum/scipy</code>)</h2>
+        <p class="desc">Array-first GPU computing with automatic <code>tidy()</code> VRAM scopes, single-submit command batching, NumPy broadcasting, multi-precision <code>matmul</code> (<code>f16</code>/<code>f32</code>/<code>df64</code>/<code>f64</code> Ozaki/<code>tf72</code>), <code>np.linalg</code>, <code>np.fft</code>, and <code>scipy.{linalg, sparse, csgraph, spatial, signal, interpolate, special, stats}</code>.</p>
+      </a>
     </div>
 
     <h3 class="sec">Core GPU Scientific Transformation Tutorials</h3>

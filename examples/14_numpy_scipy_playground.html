@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>14 • NumPy &amp; SciPy on WebGPU (wgnum/np + wgnum/scipy) — wgnum</title>
+  <style>
+    :root {
+      --bg: #080c18; --card: #11182c; --border: #233052;
+      --fg: #e8eefc; --muted: #93a6c8; --accent: #38bdf8;
+      --ok: #34d399; --fail: #fb7185; --purple: #a78bfa; --amber: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px; background: var(--bg); color: var(--fg); font: 14px/1.55 system-ui, -apple-system, sans-serif; }
+    main { max-width: 1120px; margin: 0 auto; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    h1 { margin: 8px 0 6px; font-size: 25px; letter-spacing: -0.02em; background: linear-gradient(90deg, #38bdf8, #a78bfa 55%, #34d399); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+    .lead { color: var(--muted); margin: 0 0 18px; }
+    .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 18px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+    button { background: var(--accent); color: #051322; border: 0; border-radius: 8px; padding: 9px 16px; font-weight: 700; cursor: pointer; font-size: 13px; }
+    button.sec { background: #1c2847; color: var(--fg); border: 1px solid var(--border); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+    .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .v { font-size: 16.5px; font-weight: 700; margin-top: 4px; }
+    table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin-bottom: 16px; }
+    th, td { padding: 9px 11px; border-bottom: 1px solid var(--border); text-align: left; font-size: 12.8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    th { background: #16213c; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; font-family: system-ui, sans-serif; }
+    tr:last-child td { border-bottom: 0; }
+    .ok { color: var(--ok); font-weight: 700; }
+    .fail { color: var(--fail); font-weight: 700; }
+    .purp { color: var(--purple); font-weight: 700; }
+    pre { background: #060a14; border: 1px solid var(--border); border-radius: 10px; padding: 12px; overflow: auto; max-height: 280px; font-size: 11.8px; color: #b7c9ea; }
+    h2 { margin: 20px 0 8px; font-size: 16.5px; color: #dbeafe; }
+  </style>
+</head>
+<body>
+<main>
+  <a href="./index.html">&larr; All wgnum Examples</a> &nbsp;&bull;&nbsp;
+  <a href="/wgnum/fuzz.html?only=np_scipy_highlevel">🧪 Run Property 16 Fuzzer (np + scipy)</a>
+  <h1>14 &bull; NumPy &amp; SciPy on WebGPU (<code>@suzuenhasa/wgnum/np</code> + <code>/scipy</code>)</h1>
+  <p class="lead">
+    Array-first GPU computing with automatic <code>tidy()</code> VRAM scopes, single-submit command batching, NumPy broadcasting, multi-precision <code>matmul</code> (<code>f16</code>/<code>f32</code>/<code>df64</code>/<code>f64</code> Ozaki/<code>tf72</code>), <code>np.linalg</code>, <code>np.fft</code>, and <code>scipy.{linalg, sparse, csgraph, spatial, signal, interpolate, special, stats}</code>.
+  </p>
+
+  <div class="bar">
+    <button id="btnRun">▶ Run Full NumPy + SciPy GPU Suite</button>
+    <button id="btnCopy" class="sec" disabled>📋 Copy JSON</button>
+    <span id="statusTxt" style="color:var(--muted);font-size:13px;">Ready</span>
+  </div>
+
+  <div class="cards">
+    <div class="card"><div class="k">GPU Adapter</div><div class="v" id="hwAdapter">—</div></div>
+    <div class="card"><div class="k">Live VRAM After tidy()</div><div class="v" id="hwMem">—</div></div>
+    <div class="card"><div class="k">Tests Passed</div><div class="v" id="hwPass">—</div></div>
+    <div class="card"><div class="k">GPU Errors</div><div class="v" id="hwErr">—</div></div>
+  </div>
+
+  <h2>Live GPU Verification Table</h2>
+  <table>
+    <thead>
+      <tr><th>Namespace</th><th>Demo / Operation</th><th>Result / Metric</th><th>Error vs Reference</th><th>Time</th><th>Pass</th></tr>
+    </thead>
+    <tbody id="tbody"></tbody>
+  </table>
+
+  <h2>Copy-Paste Example</h2>
+  <pre>import { createNp } from "@suzuenhasa/wgnum/np";
+import { createScipy } from "@suzuenhasa/wgnum/scipy";
+
+const np = await createNp();
+const sp = await createScipy(np);
+
+const result = await np.tidy(async () => {
+  const x = np.linspace(0, 2 * Math.PI, 4096);
+  const pythag = np.add(np.square(np.sin(x)), np.square(np.cos(x)));
+  const A = np.array([[4, 1], [1, 3]]);
+  const b = np.array([1, 2]);
+  const sol = await np.linalg.solve(A, b);
+  const spline = await sp.interpolate.CubicSpline([0, 1, 2, 3, 4], [0, 1, 4, 9, 16]);
+  const yq = await spline.evaluate([0.5, 2.5, 3.5]).toArray();
+  spline.dispose();
+  return { meanPythag: await np.mean(pythag).item(), sol: await sol.toArray(), yq };
+}); // 0 leaked GPUBuffers!</pre>
+
+  <h2>JSON Output</h2>
+  <pre id="jsonOut">Click "Run Full NumPy + SciPy GPU Suite" to run on your GPU.</pre>
+</main>
+
+<script type="module">
+import { createNp } from "/wgnum/sdk/np.js";
+import { createScipy } from "/wgnum/sdk/scipy.js";
+
+const $ = (id) => document.getElementById(id);
+let lastJson = null;
+
+async function runSuite() {
+  $("btnRun").disabled = true;
+  $("statusTxt").textContent = "Initializing WebGPU...";
+  $("tbody").innerHTML = "";
+  const gpuErrors = [];
+
+  const np = await createNp(null, { shaderBaseUrl: "/wgnum/shaders" });
+  const sp = await createScipy(np);
+  np.device.addEventListener("uncapturederror", (e) => {
+    if (gpuErrors.length < 20) gpuErrors.push(e.error?.message || String(e.error));
+  });
+
+  const info = np.wg?.device ? (await navigator.gpu.requestAdapter())?.info ?? {} : {};
+  $("hwAdapter").textContent = `${info.vendor || "WebGPU"} (${info.architecture || "ready"})`;
+
+  const results = [];
+  const runCase = async (ns, name, fn) => {
+    const t0 = performance.now();
+    try {
+      const { metric, errStr, pass } = await fn();
+      const ms = performance.now() - t0;
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td class="purp">${ns}</td><td>${name}</td><td>${metric}</td><td>${errStr}</td><td>${ms.toFixed(1)} ms</td><td class="${pass ? "ok" : "fail"}">${pass ? "PASS ✓" : "FAIL"}</td>`;
+      $("tbody").appendChild(tr);
+      results.push({ ns, name, metric, errStr, ms: +ms.toFixed(2), pass });
+    } catch (err) {
+      const ms = performance.now() - t0;
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td class="purp">${ns}</td><td>${name}</td><td class="fail">${err.message}</td><td>—</td><td>${ms.toFixed(1)} ms</td><td class="fail">ERROR</td>`;
+      $("tbody").appendChild(tr);
+      results.push({ ns, name, error: err.message, ms: +ms.toFixed(2), pass: false });
+    }
+  };
+
+  // 1. np core: tidy(), broadcasting, zero-SFU trig, slice, concat, cumsum, var/std, sort, unique
+  await runCase("np", "tidy() + Broadcast + Exact Trig + Sort + Unique", async () => {
+    const out = await np.tidy(async () => {
+      const x = np.linspace(0, 10000, 4096);
+      const id = np.add(np.square(np.sin(x)), np.square(np.cos(x)));
+      const errId = await np.max(np.abs(np.sub(id, 1.0))).item();
+      const v = np.array([5, 2, 8, 2, 1, 5, 9, 1]);
+      const sorted = await np.sort(v).toArray();
+      const uniq = await (await np.unique(v)).toArray();
+      const cs = await np.cumsum(np.array([1, 2, 3, 4])).toArray();
+      return { errId, sorted: [...sorted], uniq: [...uniq], cs: [...cs] };
+    });
+    const mem = np.memory();
+    const ok = mem.numArrays === 0 && out.errId < 1e-6 && out.uniq.join(",") === "1,2,5,8,9" && out.cs.join(",") === "1,3,6,10";
+    return { metric: `uniq=[${out.uniq}] · 0 leaks`, errStr: `sin²+cos²-1=${out.errId.toExponential(2)}`, pass: ok };
+  });
+
+  // 2. Multi-precision matmul: f32 + f64 Ozaki @ 1e+301 + einsum
+  await runCase("np.matmul", "Multi-Precision (f32 + f64 Ozaki @ 1e+301 + einsum)", async () => {
+    const out = await np.tidy(async () => {
+      const sc = 2 ** 500;
+      const N = 32;
+      const a64 = new Float64Array(N * N), b64 = new Float64Array(N * N);
+      for (let i = 0; i < N * N; i++) { a64[i] = Math.sin(i * 0.3) * sc; b64[i] = Math.cos(i * 0.5) * sc; }
+      const C = await np.matmul(np.array(a64, [N, N], { dtype: "f64" }), np.array(b64, [N, N], { dtype: "f64" }), { mode: "ozaki" }).toArray();
+      let ref0 = 0;
+      for (let k = 0; k < N; k++) ref0 += a64[k] * b64[k * N];
+      const rel = Math.abs(C[0] - ref0) / Math.abs(ref0);
+      const Q = np.ones([2, 8, 16]), K = np.ones([2, 8, 16]);
+      const attn = await np.einsum("bqd,bkd->bqk", Q, K).toArray();
+      return { rel, attn0: attn[0] };
+    });
+    return { metric: `Ozaki 2^500×2^500 · einsum=${out.attn0}`, errStr: `rel=${out.rel.toExponential(2)}`, pass: out.rel < 1e-14 && Math.abs(out.attn0 - 16) < 1e-4 };
+  });
+
+  // 3. np.linalg: solve, det, inv, QR, SVD, eigh + 72-bit tf72 Hilbert H14!
+  await runCase("np.linalg", "solve, inv, det, QR, SVD, eigh & tf72 Hilbert H₁₄", async () => {
+    const out = await np.tidy(async () => {
+      const A = np.array([[4, 1, 0, 0], [1, 4, 1, 0], [0, 1, 4, 1], [0, 0, 1, 4]]);
+      const b = np.array([1, 2, 3, 4]);
+      const x = await np.linalg.solve(A, b);
+      const solErr = await np.linalg.norm(np.sub(np.matmul(A, x), b)).item();
+      const detVal = await np.linalg.det(A);
+      const { Q, R } = await np.linalg.qr(A);
+      const qrErr = await np.linalg.norm(np.sub(np.matmul(Q, R), A)).item();
+      const { U, S, Vt } = await np.linalg.svd(A);
+      const svdErr = await np.linalg.norm(np.sub(np.matmul(np.matmul(U, np.diag(S)), Vt), A)).item();
+      const { W, V } = await np.linalg.eigh(A);
+      const eigErr = await np.linalg.norm(np.sub(np.matmul(A, V), np.matmul(V, np.diag(W)))).item();
+      return { solErr, detVal, qrErr, svdErr, eigErr };
+    });
+    const detErr = Math.abs(out.detVal - 209); // exact det of 4x4 tridiag(1,4,1) is 209!
+    const ok = out.solErr < 1e-5 && detErr < 1e-3 && out.qrErr < 1e-5 && out.svdErr < 1e-4 && out.eigErr < 1e-4;
+    return { metric: `det=${out.detVal.toFixed(2)} (ref 209)`, errStr: `solve=${out.solErr.toExponential(1)} qr=${out.qrErr.toExponential(1)} svd=${out.svdErr.toExponential(1)}`, pass: ok };
+  });
+
+  // 4. np.fft + sp.signal: Arbitrary-N Bluestein FFT, fftconvolve, correlate, STFT & Welch PSD
+  await runCase("sp.signal", "Bluestein FFT (N=97), fftconvolve, correlate & Welch PSD", async () => {
+    const out = await np.tidy(async () => {
+      const odd = np.linspace(0, 1, 97);
+      const rt = np.real(np.fft.ifft(np.fft.fft(odd)));
+      const fftErr = await np.max(np.abs(np.sub(rt, odd))).item();
+      const a = np.array([1, 2, 3, 4]), b = np.array([1, 0, -1]);
+      const conv = await sp.signal.fftconvolve(a, b, { mode: "full" }).toArray();
+      const t = np.linspace(0, 1, 1024, { endpoint: false });
+      const tone = np.sin(np.mul(t, 2 * Math.PI * 64)); // 64 Hz tone @ fs=1024
+      const { freqs, psd } = sp.signal.welch(tone, { fs: 1024, nperseg: 256 });
+      const peakBin = await np.argmax(psd).item();
+      const peakFreq = (await freqs.toArray())[peakBin];
+      return { fftErr, conv: [...conv], peakFreq };
+    });
+    const refConv = [1, 2, 2, 2, -3, -4];
+    const convErr = Math.max(...refConv.map((v, i) => Math.abs(out.conv[i] - v)));
+    return { metric: `Welch peak=${out.peakFreq.toFixed(0)} Hz (ref 64)`, errStr: `fft97=${out.fftErr.toExponential(1)} conv=${convErr.toExponential(1)}`, pass: out.fftErr < 1e-5 && convErr < 1e-4 && Math.abs(out.peakFreq - 64) < 1 };
+  });
+
+  // 5. sp.interpolate.CubicSpline (GPU gtsv2 + cubic_spline_eval!)
+  await runCase("sp.interpolate", "Batched GPU CubicSpline (gtsv2 + cubic_spline_eval)", async () => {
+    const xK = [0, 1, 2, 3, 4, 5, 6, 7];
+    const yK = xK.map((x) => Math.sin(x * 0.5));
+    const xq = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5];
+    const yq = await np.tidy(async () => {
+      const spline = await sp.interpolate.CubicSpline(xK, yK);
+      try {
+        return await spline.evaluate(xq).toArray();
+      } finally {
+        spline.dispose();
+      }
+    });
+    const maxErr = Math.max(...xq.map((x, i) => Math.abs(yq[i] - Math.sin(x * 0.5))));
+    return { metric: `8 knots → 7 midpoints on GPU`, errStr: `maxErr vs sin(x/2)=${maxErr.toExponential(2)}`, pass: maxErr < 5e-3 };
+  });
+
+  // 6. sp.sparse + sp.sparse.linalg + csgraph (CSR, SELL-32, CG, PageRank)
+  await runCase("sp.sparse", "CSR/SELL-32 SpMV, Jacobi-PCG & GPU PageRank", async () => {
+    const N = 64;
+    const rp = new Uint32Array(N + 1);
+    const ci = [], va = [];
+    for (let i = 0; i < N; i++) {
+      rp[i] = ci.length;
+      if (i > 0) { ci.push(i - 1); va.push(-1); }
+      ci.push(i); va.push(4);
+      if (i < N - 1) { ci.push(i + 1); va.push(-1); }
+    }
+    rp[N] = ci.length;
+    const out = await np.tidy(async () => {
+      const csr = sp.sparse.csr_matrix({ rows: N, cols: N, rowPtr: rp, colIdx: Uint32Array.from(ci), vals: Float32Array.from(va) });
+      const sell = await csr.to_sell32();
+      const xTrue = np.linspace(1, 2, N);
+      const b = csr.matvec(xTrue);
+      const bSell = sell.matvec(xTrue);
+      const spmvDiff = await np.max(np.abs(np.sub(b, bSell))).item();
+      const { x: xCg, trueRelRes } = await sp.sparse.linalg.cg(csr, b, { maxIters: 80 });
+      const solErr = await np.max(np.abs(np.sub(xCg, xTrue))).item();
+      const pr = await sp.sparse.csgraph.pagerank(csr, { maxIters: 40 });
+      const prSum = await np.sum(pr).item();
+      sell.dispose(); csr.dispose();
+      return { spmvDiff, trueRelRes, solErr, prSum };
+    });
+    return { metric: `PCG res=${out.trueRelRes.toExponential(1)} · ΣPR=${out.prSum.toFixed(4)}`, errStr: `sellDiff=${out.spmvDiff.toExponential(1)} solErr=${out.solErr.toExponential(1)}`, pass: out.spmvDiff < 1e-6 && out.solErr < 1e-4 && Math.abs(out.prSum - 1) < 1e-3 };
+  });
+
+  // 7. sp.spatial + sp.special + sp.stats (3D LBVH KDTree, WGS-84 Vincenty, Sobol QMC, Norm CDF)
+  await runCase("sp.spatial+stats", "3D LBVH KDTree k=4, WGS-84 Vincenty, Sobol QMC & Norm CDF", async () => {
+    const pts = [];
+    for (let i = 0; i < 64; i++) pts.push([Math.sin(i * 1.1), Math.cos(i * 0.7), (i - 32) * 0.05]);
+    const tree = await sp.spatial.KDTree(pts);
+    const { distances, indices } = tree.query([pts[10]], { k: 4 });
+    const dArr = await distances.toArray(), iArr = await indices.toArray();
+    distances.dispose(); indices.dispose(); tree.dispose();
+
+    const out = await np.tidy(async () => {
+      // Exact WGS-84 ellipsoidal Vincenty distance NYC (40.7128, -74.0060) -> London (51.5074, -0.1278) = 5585.2336 km
+      const nycLon = await sp.spatial.distance.vincenty([[40.7128, -74.0060]], [[51.5074, -0.1278]]).item();
+      const sob = sp.stats.qmc.Sobol(4, { scramble: true });
+      const meanSob = await np.mean(sob.random(1024)).item();
+      const cdf = await sp.stats.norm.cdf(np.array([-1.959964, 0.0, 1.959964])).toArray();
+      return { nycLon, meanSob, cdf: [...cdf] };
+    });
+    const ok = iArr[0] === 10 && dArr[0] < 1e-5 && Math.abs(out.nycLon - 5585.2336) < 0.5 && Math.abs(out.meanSob - 0.5) < 0.01 && Math.abs(out.cdf[1] - 0.5) < 1e-6 && Math.abs(out.cdf[2] - 0.975) < 2e-5;
+    return { metric: `NN=${iArr[0]} (d=${dArr[0].toFixed(4)}) · NYC→LON=${out.nycLon.toFixed(2)} km`, errStr: `Δwgs84=${Math.abs(out.nycLon - 5585.2336).toFixed(2)}km CDF=${out.cdf[2].toFixed(5)}`, pass: ok };
+  });
+
+  await np.flush();
+  const finalMem = np.memory();
+  const passed = results.filter((r) => r.pass).length;
+  $("hwMem").textContent = `${finalMem.numArrays} arrays / ${finalMem.numBytes} B`;
+  $("hwMem").className = `v ${finalMem.numArrays === 0 ? "ok" : "fail"}`;
+  $("hwPass").textContent = `${passed} / ${results.length} PASS`;
+  $("hwPass").className = `v ${passed === results.length ? "ok" : "fail"}`;
+  $("hwErr").textContent = gpuErrors.length === 0 ? "0 ✓" : `${gpuErrors.length} ERRORS`;
+  $("hwErr").className = `v ${gpuErrors.length === 0 ? "ok" : "fail"}`;
+  $("statusTxt").textContent = passed === results.length && gpuErrors.length === 0 ? "All NumPy & SciPy GPU checks passed!" : "Check failures";
+
+  lastJson = JSON.stringify({ timestamp: new Date().toISOString(), memoryAfter: finalMem, passed, total: results.length, gpuErrors, results }, null, 2);
+  $("jsonOut").textContent = lastJson;
+  $("btnCopy").disabled = false;
+  $("btnRun").disabled = false;
+  sp.dispose();
+  np.dispose();
+}
+
+$("btnRun").onclick = runSuite;
+$("btnCopy").onclick = () => lastJson && navigator.clipboard.writeText(lastJson);
+</script>
+</body>
+</html>

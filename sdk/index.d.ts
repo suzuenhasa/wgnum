@@ -274,6 +274,18 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
     encodeF64DotPass1(encoder: GPUCommandEncoder, args: {
       n: number; a: GPUBuffer; b: GPUBuffer; partials: GPUBuffer; numWorkgroups?: number;
     }): Promise<GPUBuffer & { numWorkgroups: number }>;
+    encodeFillF32(encoder: GPUCommandEncoder, args: { n: number; value?: number; step?: number; arange?: boolean; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeFillU32(encoder: GPUCommandEncoder, args: { n: number; value?: number; step?: number; arange?: boolean; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeEyeF32(encoder: GPUCommandEncoder, args: { rows: number; cols?: number; k?: number; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeDiagTriF32(encoder: GPUCommandEncoder, args: { op: number; rows: number; cols?: number; k?: number; total?: number; input: GPUBuffer; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeUnaryF32(encoder: GPUCommandEncoder, args: { n: number; op: number; input: GPUBuffer; output: GPUBuffer; val0?: number; val1?: number }): Promise<DestroyableHandle>;
+    encodeBinaryBroadcastF32(encoder: GPUCommandEncoder, args: { shape?: number[]; strA?: number[]; strB?: number[]; strC?: number[]; op: number; a: GPUBuffer; b: GPUBuffer; c?: GPUBuffer; output: GPUBuffer; total?: number; bLenComplex?: number }): Promise<DestroyableHandle>;
+    encodeSliceCopyNdF32(encoder: GPUCommandEncoder, args: { shape: number[]; strIn: number[]; strOut: number[]; inOffset?: number; outOffset?: number; input: GPUBuffer; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeCastToU32(encoder: GPUCommandEncoder, args: { n: number; op?: number; input: GPUBuffer; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeCastToF32(encoder: GPUCommandEncoder, args: { n: number; op?: number; input: GPUBuffer; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeArgmaxRows(encoder: GPUCommandEncoder, args: { mOut: number; kRed: number; isMin?: boolean; input: GPUBuffer; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeCumsumRowsF32(encoder: GPUCommandEncoder, args: { mOut: number; kLen: number; isProd?: boolean; input: GPUBuffer; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeCubicSplineEval(encoder: GPUCommandEncoder, args: { nKnots: number; nQueries: number; batch?: number; xKnots: GPUBuffer; yKnots: GPUBuffer; mCoeffs: GPUBuffer; xQueries: GPUBuffer; yOut: GPUBuffer }): Promise<DestroyableHandle>;
   };
   blas: {
     encodeCastF32ToF16(encoder: GPUCommandEncoder, args: {

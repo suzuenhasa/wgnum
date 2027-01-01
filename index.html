@@ -133,19 +133,17 @@
     <section class="hero">
       <h1>Zero-Dependency WebGPU Numerics</h1>
       <p class="lead">
-        94 pure-WGSL compute shaders spanning 10 CUDA-equivalent pillars (<code>wgBLAS</code>, <code>wgSOLVER</code>,
-        <code>wgSPARSE</code>, <code>wgFFT</code>, <code>wgRAND</code>, <code>wgTENSOR</code>, <code>wgDNN</code>,
-        <code>wgGRAPH</code>, <code>wgSPATIAL</code> + Triangle BVH Raytracing), a complete precision ladder
-        (FP16 <code>shader-f16</code>, <code>f32</code>, 48-bit <code>df64</code>, <strong>0-ULP Emulated IEEE-754
-        <code>soft_f64</code> + CUDA-style Ozaki <code>DGEMM</code></strong> on raw <code>Float64Array</code>s, and
-        72-bit <code>tf72</code> &gt; <code>float64</code>), plus <code>&le; 1.29 ULP</code> zero-SFU trig.
+        95 pure-WGSL compute shaders spanning 10 CUDA-equivalent pillars, a high-level <strong>NumPy + SciPy</strong>
+        GPU API (<code>wgnum/np</code> + <code>wgnum/scipy</code>), a complete precision ladder (FP16 <code>shader-f16</code>,
+        <code>f32</code>, 48-bit <code>df64</code>, <strong>0-ULP Emulated IEEE-754 <code>soft_f64</code> + CUDA-style Ozaki
+        <code>DGEMM</code></strong>, and 72-bit <code>tf72</code> &gt; <code>float64</code>), plus <code>&le; 1.29 ULP</code> zero-SFU trig.
       </p>
       <div class="hw-strip">
         <span id="hw-gpu" class="pill">Probing WebGPU adapter…</span>
         <span id="hw-f16" class="pill">shader-f16: —</span>
         <span id="hw-sg" class="pill">subgroups: —</span>
         <span id="hw-ts" class="pill">timestamp-query: —</span>
-        <span class="pill accent">94 WGSL shaders · 100% baseline 16 KiB safe</span>
+        <span class="pill accent">95 WGSL shaders · 100% baseline 16 KiB safe</span>
       </div>
     </section>
 
@@ -168,28 +166,28 @@
 
       <div class="card">
         <div>
-          <div class="tag">13 Interactive Showcases</div>
+          <div class="tag">14 Interactive Showcases</div>
           <h2>🎨 Demos &amp; Precision Labs</h2>
           <p>
-            Real-time 3D WebGPU raytracing, 131K MPM wet sandcastle &amp; surf, 24K SPH liquid tank, 32K starling
-            murmuration, 65K galaxy collision, spectral prism path tracer, Emulated FP64 Ozaki / 72-bit
-            <code>tf72</code> / FP16 precision lab, plus 4 tutorials.
+            NumPy/SciPy WebGPU playground, real-time 3D raytracing, 131K MPM wet sandcastle &amp; surf, 24K SPH liquid
+            tank, 32K starling murmuration, 65K galaxy collision, Emulated FP64 Ozaki / 72-bit <code>tf72</code> / FP16
+            precision lab, plus 4 tutorials.
           </p>
         </div>
         <div class="btn-row">
-          <a class="btn primary" href="/wgnum/examples/">Open All 13 Demos &rarr;</a>
+          <a class="btn primary" href="/wgnum/examples/">Open All 14 Demos &rarr;</a>
         </div>
       </div>
 
       <div class="card">
         <div>
-          <div class="tag">15 Randomized GPU Properties</div>
+          <div class="tag">16 Randomized GPU Properties</div>
           <h2>🧪 Live Property Fuzzer</h2>
           <p>
-            Adversarially fuzzes live GPU kernels across irregular shapes, non-aligned strides, <code>k&middot;&pi;/2</code>
-            trig ULP straddles, 0-ULP <code>soft_f64</code> &amp; <code>1e&plusmn;289</code> Ozaki <code>DGEMM</code>,
-            <code>&kappa;=10&sup1;&sup8;</code> cancellation, and Hilbert <code>H&sub1;&sub4;</code> — automatically
-            shrinking failures to minimal counterexamples.
+            Adversarially fuzzes live GPU kernels across irregular shapes, <code>wgnum/np</code> + <code>/scipy</code>,
+            <code>k&middot;&pi;/2</code> trig ULP straddles, 0-ULP <code>soft_f64</code> &amp; <code>1e&plusmn;289</code>
+            Ozaki <code>DGEMM</code>, and Hilbert <code>H&sub1;&sub4;</code> — automatically shrinking failures to minimal
+            counterexamples.
           </p>
         </div>
         <div class="btn-row">
@@ -215,6 +213,10 @@
 
     <div class="section-title">Featured Live Demos &amp; Labs</div>
     <section class="quick-demos">
+      <a class="mini" href="/wgnum/examples/14_numpy_scipy_playground.html">
+        <div class="t">14 · NumPy &amp; SciPy Playground</div>
+        <div class="d">WgArray, tidy() scopes, linalg, signal, CubicSpline, KDTree &amp; stats</div>
+      </a>
       <a class="mini" href="/wgnum/examples/13_fp16_tf72_lab.html">
         <div class="t">13 · FP16 / Emulated FP64 / tf72 Lab</div>
         <div class="d">0-ULP soft_f64 + 102 GF Ozaki DGEMM, Hilbert H₆–H₁₅ &amp; FP16 shootout</div>
