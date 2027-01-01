@@ -22,6 +22,8 @@ import {
   unpackTf72Array,
 } from "/sdk/index.js";
 import { createRng, gen, checkProperty } from "/sdk/propcheck.js";
+import { createNp } from "/sdk/np.js";
+import { createScipy } from "/sdk/scipy.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -1693,6 +1695,159 @@ function buildProperties(device, wg, { injectFault = false } = {}) {
           return { pass: false, reason: `encodeDgemmOzaki(${M}x${N}x${K}, 2^${scaleExp}) relL2=${relOz.toExponential(2)}` };
         }
         return { pass: true, metric: `0-ULP scalar · exact=${relEx.toExponential(1)} ozaki=${relOz.toExponential(1)} (2^${scaleExp})` };
+      },
+    },
+
+    // 16. High-Level `@suzuenhasa/wgnum/np` & `/scipy` (`WgArray`, `tidy()`, broadcasting, linalg, fft, signal, interpolate, stats)
+    {
+      id: "np_scipy_highlevel",
+      pillar: "NP/SciPy",
+      name: "wgnum/np & /scipy: WgArray tidy(), Broadcast, QR/Solve, FFTConvolve, CubicSpline & Norm CDF",
+      gen: gen.record({
+        rows: gen.int(4, 24),
+        cols: gen.int(4, 18),
+        sigA: gen.int(12, 48),
+        sigB: gen.int(5, 19),
+        nKnots: gen.int(5, 18),
+        seed: gen.int(1, 1000000),
+      }),
+      async prop({ rows, cols, sigA, sigB, nKnots, seed }) {
+        const r = createRng(seed);
+        const np = await createNp(wg);
+        const sp = await createScipy(np);
+        try {
+          const baseLive = np.memory().numArrays;
+
+          // A. Broadcasting, trig_exact, slice, concat, cumsum, argmax, var/std inside tidy()
+          const aHost = new Float32Array(rows * cols);
+          const bHost = new Float32Array(cols);
+          for (let i = 0; i < aHost.length; i++) aHost[i] = r.f64() * 4 - 2;
+          for (let j = 0; j < cols; j++) bHost[j] = r.f64() * 2 + 0.5;
+
+          const resA = await np.tidy(async () => {
+            const A = np.array(aHost, [rows, cols]);
+            const B = np.array(bHost, [1, cols]);
+            const Z = np.where(np.greater(A, 0), np.div(np.add(A, B), B), np.sub(A, B));
+            const sl = np.slice(Z, [1, rows], [0, cols - 1]);
+            const cs = np.cumsum(Z, 1);
+            const am = np.argmax(Z, 1);
+            const v = np.var(Z);
+            return {
+              z: await Z.toArray(),
+              sl: await sl.toArray(),
+              cs: await cs.toArray(),
+              am: await am.toArray(),
+              v: await v.item(),
+            };
+          });
+          if (np.memory().numArrays !== baseLive) {
+            return { pass: false, reason: `np.tidy() leaked ${np.memory().numArrays - baseLive} WgArray(s)` };
+          }
+          // Verify Z, slice, cumsum, argmax, var against FP64 CPU oracle
+          const zRef = new Float64Array(rows * cols);
+          let sumZ = 0;
+          for (let i = 0; i < rows; i++) {
+            let run = 0, bestV = -Infinity, bestJ = 0;
+            for (let j = 0; j < cols; j++) {
+              const av = aHost[i * cols + j], bv = bHost[j];
+              const zv = av > 0 ? (av + bv) / bv : (av - bv);
+              zRef[i * cols + j] = zv;
+              sumZ += zv;
+              run += zv;
+              if (Math.abs(resA.z[i * cols + j] - zv) > 1e-4) {
+                return { pass: false, reason: `broadcast/where mismatch at (${i},${j}): got=${resA.z[i * cols + j]} ref=${zv}` };
+              }
+              if (Math.abs(resA.cs[i * cols + j] - run) > 2e-4) {
+                return { pass: false, reason: `cumsum mismatch at (${i},${j}): got=${resA.cs[i * cols + j]} ref=${run}` };
+              }
+              if (zv > bestV) { bestV = zv; bestJ = j; }
+            }
+            if (resA.am[i] !== bestJ && Math.abs(zRef[i * cols + resA.am[i]] - bestV) > 1e-5) {
+              return { pass: false, reason: `argmax row ${i}: got=${resA.am[i]} ref=${bestJ}` };
+            }
+          }
+          const meanRef = sumZ / zRef.length;
+          let varRef = 0;
+          for (let i = 0; i < zRef.length; i++) varRef += (zRef[i] - meanRef) ** 2;
+          varRef /= zRef.length;
+          if (Math.abs(resA.v - varRef) / Math.max(1, varRef) > 1e-4) {
+            return { pass: false, reason: `np.var mismatch: got=${resA.v} ref=${varRef}` };
+          }
+          // Verify slice [1:rows, 0:cols-1]
+          for (let i = 1; i < rows; i++) {
+            for (let j = 0; j < cols - 1; j++) {
+              const got = resA.sl[(i - 1) * (cols - 1) + j];
+              const ref = zRef[i * cols + j];
+              if (Math.abs(got - ref) > 1e-4) {
+                return { pass: false, reason: `slice mismatch at (${i},${j}): got=${got} ref=${ref}` };
+              }
+            }
+          }
+
+          // B. np.linalg (QR + solve + det) & sp.signal.fftconvolve & sp.interpolate.CubicSpline & sp.stats.norm.cdf
+          const m = Math.max(rows, cols);
+          const n = Math.min(rows, cols);
+          const matHost = new Float32Array(m * n);
+          const sqHost = new Float32Array(n * n);
+          const rhsHost = new Float32Array(n);
+          for (let i = 0; i < matHost.length; i++) matHost[i] = r.f64() * 2 - 1;
+          for (let i = 0; i < n; i++) {
+            rhsHost[i] = r.f64() * 2 - 1;
+            for (let j = 0; j < n; j++) sqHost[i * n + j] = (r.f64() - 0.5) * 0.4 + (i === j ? 4.0 : 0.0);
+          }
+          const sAHost = new Float32Array(sigA), sBHost = new Float32Array(sigB);
+          for (let i = 0; i < sigA; i++) sAHost[i] = r.f64() * 2 - 1;
+          for (let i = 0; i < sigB; i++) sBHost[i] = r.f64() * 2 - 1;
+
+          // Quadratic polynomial y = 0.5*x^2 - x + 1 -> natural cubic spline interpolates knots exactly!
+          const xK = new Float32Array(nKnots), yK = new Float32Array(nKnots);
+          for (let i = 0; i < nKnots; i++) {
+            xK[i] = i * 0.5;
+            yK[i] = 0.5 * xK[i] * xK[i] - xK[i] + 1.0;
+          }
+
+          const resB = await np.tidy(async () => {
+            const M = np.array(matHost, [m, n]);
+            const { Q, R } = await np.linalg.qr(M);
+            const reconErr = await np.linalg.norm(np.sub(np.matmul(Q, R), M)).item();
+            const S = np.array(sqHost, [n, n]);
+            const bVec = np.array(rhsHost, [n]);
+            const xSol = await np.linalg.solve(S, bVec);
+            const solveErr = await np.linalg.norm(np.sub(np.matmul(S, xSol), bVec)).item();
+            const conv = await sp.signal.fftconvolve(np.array(sAHost, [sigA]), np.array(sBHost, [sigB]), { mode: "full" }).toArray();
+            const spline = await sp.interpolate.CubicSpline(xK, yK);
+            const spAtKnots = await spline.evaluate(xK).toArray();
+            spline.dispose();
+            const cdf0 = await sp.stats.norm.cdf(np.array([0.0, 1.959964])).toArray();
+            return { reconErr, solveErr, conv, spAtKnots, cdf0 };
+          });
+          if (np.memory().numArrays !== baseLive) {
+            return { pass: false, reason: `Part B tidy() leaked ${np.memory().numArrays - baseLive} WgArray(s)` };
+          }
+          if (resB.reconErr > 1e-4) return { pass: false, reason: `np.linalg.qr(${m}x${n}) err=${resB.reconErr}` };
+          if (resB.solveErr > 1e-4) return { pass: false, reason: `np.linalg.solve(${n}x${n}) err=${resB.solveErr}` };
+          // Direct O(N*M) convolution oracle
+          let maxConvErr = 0;
+          for (let k = 0; k < sigA + sigB - 1; k++) {
+            let ref = 0;
+            for (let j = 0; j < sigB; j++) {
+              const i = k - j;
+              if (i >= 0 && i < sigA) ref += sAHost[i] * sBHost[j];
+            }
+            maxConvErr = Math.max(maxConvErr, Math.abs(resB.conv[k] - ref));
+          }
+          if (maxConvErr > 5e-4) return { pass: false, reason: `sp.signal.fftconvolve err=${maxConvErr.toExponential(2)}` };
+          let maxSpErr = 0;
+          for (let i = 0; i < nKnots; i++) maxSpErr = Math.max(maxSpErr, Math.abs(resB.spAtKnots[i] - yK[i]));
+          if (maxSpErr > 5e-5) return { pass: false, reason: `sp.interpolate.CubicSpline knot err=${maxSpErr.toExponential(2)}` };
+          if (Math.abs(resB.cdf0[0] - 0.5) > 1e-6 || Math.abs(resB.cdf0[1] - 0.975) > 2e-5) {
+            return { pass: false, reason: `sp.stats.norm.cdf mismatch: ${resB.cdf0[0]}, ${resB.cdf0[1]}` };
+          }
+          return { pass: true, metric: `0 leaks · qr=${resB.reconErr.toExponential(1)} conv=${maxConvErr.toExponential(1)} spline=${maxSpErr.toExponential(1)}` };
+        } finally {
+          sp.dispose();
+          np.dispose();
+        }
       },
     },
   ];

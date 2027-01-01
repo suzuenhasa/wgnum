@@ -1,6 +1,6 @@
 # Getting Started with `wgnum`
 
-> **Zero-dependency, cross-vendor GPU numerics** (`wgThrust` · `wgBLAS` · `wgSOLVER` · `wgSPARSE` · `wgFFT` · `wgRAND` · `wgTENSOR` · `wgDNN` · `wgGRAPH` · `wgSPATIAL` · `df64` · **Emulated IEEE-754 `soft_f64` + Ozaki `DGEMM`** · **72-bit `tf72`** · **FP16 `shader-f16`** · zero-SFU `trig_exact` · triangle BVH raytracing) running from the **exact same 94 pure-WGSL shaders** in WebGPU browsers (Chrome, Edge, Safari/Firefox WebGPU, Android Chrome Vulkan) and native Rust `wgpu` (NVIDIA, Apple Silicon, ARM, AMD, Intel).
+> **Zero-dependency, cross-vendor GPU numerics** (`wgThrust` · `wgBLAS` · `wgSOLVER` · `wgSPARSE` · `wgFFT` · `wgRAND` · `wgTENSOR` · `wgDNN` · `wgGRAPH` · `wgSPATIAL` · **`@suzuenhasa/wgnum/np` + `/scipy`** · `df64` · **Emulated IEEE-754 `soft_f64` + Ozaki `DGEMM`** · **72-bit `tf72`** · **FP16 `shader-f16`** · zero-SFU `trig_exact` · triangle BVH raytracing) running from the **exact same 95 pure-WGSL shaders** in WebGPU browsers (Chrome, Edge, Safari/Firefox WebGPU, Android Chrome Vulkan) and native Rust `wgpu` (NVIDIA, Apple Silicon, ARM, AMD, Intel).
 
 If you are coming from **NumPy, SciPy, MATLAB, R, or Fortran** and want to understand *how* to reshape CPU scientific workloads so they fly on a GPU, read **[Thinking in GPU: A Scientist's Guide](THINKING_IN_GPU.md)** right alongside this page!
 
@@ -212,7 +212,7 @@ u.destroy();
 
 ## 4. Native Rust `wgpu` Quickstart
 
-The `rust/` crate embeds the **exact same 94 `.wgsl` files** via `include_str!` with zero runtime dependencies, plus matching host helpers (`f64_to_df64`, `f64_to_tf72`, `f32_to_f16_bits`, `pack_f16_array`, `build_df64_fft_twiddles`, `build_sobol32_direction_table`, `parse_einsum_plan`, `csr_to_sell32`, `analyze_level_sets`, `bvh_buffer_sizes`, `compute_mesh_bounds`) and WGSL composers (`core::compose_df64`, `core::compose_soft_f64`, `core::compose_tf72`, `core::compose_trig_exact`, `core::compose_df64_trig`, `spatial::compose_bvh_rt`):
+The `rust/` crate embeds the **exact same 95 `.wgsl` files** via `include_str!` with zero runtime dependencies, plus matching host helpers (`f64_to_df64`, `f64_to_tf72`, `f32_to_f16_bits`, `pack_f16_array`, `build_df64_fft_twiddles`, `build_sobol32_direction_table`, `parse_einsum_plan`, `csr_to_sell32`, `analyze_level_sets`, `bvh_buffer_sizes`, `compute_mesh_bounds`) and WGSL composers (`core::compose_df64`, `core::compose_soft_f64`, `core::compose_tf72`, `core::compose_trig_exact`, `core::compose_df64_trig`, `spatial::compose_bvh_rt`):
 
 ```toml
 # Cargo.toml
@@ -243,12 +243,12 @@ let sell = csr_to_sell32(rows, &row_ptr, &col_idx, &vals);
 let schedule = analyze_level_sets(rows, &lower_row_ptr, &lower_col_idx);
 ```
 
-Run the built-in `naga` validator test suite at any time to confirm all 94 `.wgsl` shaders parse and validate cleanly:
+Run the built-in `naga` validator test suite at any time to confirm all 95 `.wgsl` shaders parse and validate cleanly:
 ```bash
 cd rust && cargo test
 ```
 
-And to verify or fuzz your live WebGPU hardware directly in the browser, run `bun run web/server.ts` and open `/` (Hub), `/bench.html` (complete M0–M12 Desktop & Mobile-Safe benchmark suite), `/examples/` (13 demos & labs including `13_fp16_tf72_lab.html`), `/fuzz.html` (live 15-property fuzzer & automatic shrinker), or `/verify.html` (15-test cross-vendor check).
+And to verify or fuzz your live WebGPU hardware directly in the browser, run `bun run web/server.ts` and open `/` (Hub), `/bench.html` (complete M0–M12 Desktop & Mobile-Safe benchmark suite), `/examples/` (14 demos & labs including `13_fp16_tf72_lab.html` & `14_numpy_scipy_playground.html`), `/fuzz.html` (live 16-property fuzzer & automatic shrinker), or `/verify.html` (15-test cross-vendor check).
 
 ---
 

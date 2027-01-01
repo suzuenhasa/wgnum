@@ -3,9 +3,9 @@
 > [!WARNING]
 > **Still very early (`v0.2.x` — active development):** APIs and shader internals may change, and WebGPU shader compiler behavior varies across GPU vendors and drivers. If you hit a bug, numerical discrepancy, or driver quirk on your hardware, please [report it in Issues](https://github.com/suzuenhasa/wgnum/issues) (attaching the JSON export from `/verify.html`, `/fuzz.html`, or `/bench.html` helps hugely!) or open a PR!
 
-A zero-dependency WebGPU numerical computing library written in pure WGSL (`94` shaders), with a browser/Bun JavaScript & TypeScript SDK (`sdk/`) and a native Rust `wgpu` crate (`rust/`) sharing the same shader source.
+A zero-dependency WebGPU numerical computing library written in pure WGSL (`95` shaders), with both a low-level CUDA-style SDK (`sdk/`), a high-level **NumPy + SciPy GPU API (`@suzuenhasa/wgnum/np` & `/scipy`)**, and a native Rust `wgpu` crate (`rust/`) sharing the same shader source.
 
-**Try it live in your browser (GitHub Pages):** [Hub](https://suzuenhasa.github.io/wgnum/) · [M0–M12 Benchmark](https://suzuenhasa.github.io/wgnum/bench.html) ([Mobile-Safe](https://suzuenhasa.github.io/wgnum/bench.html?mode=mobile)) · [13 Demos & Labs](https://suzuenhasa.github.io/wgnum/examples/) · [15-Property Fuzzer](https://suzuenhasa.github.io/wgnum/fuzz.html) · [15-Test Verifier](https://suzuenhasa.github.io/wgnum/verify.html)
+**Try it live in your browser (GitHub Pages):** [Hub](https://suzuenhasa.github.io/wgnum/) · [M0–M12 Benchmark](https://suzuenhasa.github.io/wgnum/bench.html) ([Mobile-Safe](https://suzuenhasa.github.io/wgnum/bench.html?mode=mobile)) · [14 Demos & Labs](https://suzuenhasa.github.io/wgnum/examples/) ([NumPy/SciPy Playground](https://suzuenhasa.github.io/wgnum/examples/14_numpy_scipy_playground.html)) · [16-Property Fuzzer](https://suzuenhasa.github.io/wgnum/fuzz.html) · [15-Test Verifier](https://suzuenhasa.github.io/wgnum/verify.html)
 
 Built by `@suzuenhasa`.
 
@@ -17,9 +17,9 @@ The library implements partial equivalents of NVIDIA's CUDA math ecosystem. Kern
 
 ## Modules
 
-| Module | CUDA counterpart | Included routines & shaders (`94` `.wgsl` total) |
+| Module | CUDA counterpart | Included routines & shaders (`95` `.wgsl` total) |
 |---|---|---|
-| `core` / `wgThrust` | Thrust / CUB | Full extended-precision stack: 48-bit `df64` + automatic FMA/Dekker canary, **bit-exact 0-ULP IEEE-754 `binary64` (`soft_f64.wgsl` + `soft_f64_ops.wgsl`) & CUDA-style Ozaki `DGEMM`** (`102 GFLOPS` on RTX 2070, zero-copy `Float64Array`, full `10±308` / subnormal / `Inf` / `NaN`), **`tf72` 72-bit triple-float** (`~21.67` digits, solving Hilbert `H₁₄`/`H₁₅` where CPU `f64` crashes), **zero-SFU 24-bit `f32` (`trig_exact.wgsl`, `<= 1.29 ULP` across `[-102k, 102k]`) & 48-bit `df64` (`df64_trig.wgsl`) trigonometry**, arbitrary-`n` exclusive & inclusive prefix scan, `u32`/`f32`/`i32` key-value radix sort, `df64` parallel reductions, stream compaction (`copy_if`), `unique`, `reduce_by_key`, `gather`/`scatter`, stream copy (`13` shaders) |
+| `core` / `wgThrust` | Thrust / CUB | Full extended-precision stack: 48-bit `df64` + automatic FMA/Dekker canary, **bit-exact 0-ULP IEEE-754 `binary64` (`soft_f64.wgsl` + `soft_f64_ops.wgsl`) & CUDA-style Ozaki `DGEMM`** (`102 GFLOPS` on RTX 2070, zero-copy `Float64Array`, full `10±308` / subnormal / `Inf` / `NaN`), **`tf72` 72-bit triple-float** (`~21.67` digits, solving Hilbert `H₁₄`/`H₁₅` where CPU `f64` crashes), **zero-SFU 24-bit `f32` (`trig_exact.wgsl`, `<= 1.29 ULP` across `[-102k, 102k]`) & 48-bit `df64` (`df64_trig.wgsl`) trigonometry**, **`array_ops.wgsl`** (broadcasted ufuncs, N-D slice/concat, `cumsum`, `argmax`/`argmin`, `erf`/`gammaln`, GPU cubic splines), arbitrary-`n` exclusive & inclusive prefix scan, `u32`/`f32`/`i32` key-value radix sort, `df64` parallel reductions, stream compaction (`copy_if`), `unique`, `reduce_by_key`, `gather`/`scatter`, stream copy (`14` shaders) |
 | `wgBLAS` | cuBLAS | Full Level-1 (`AXPY`, auto-Dekker `df64` `DOT`/`NRM2`/`ASUM`, `SCAL`, `SWAP`, `ROT`, `IAMAX`, `IAMIN`), Level-2 (`GEMV` `N`/`T`, `GER`, `SYMV`, `TRMV`, `TRSV`), Level-3 (`SGEMM NN`/`NT` with unaligned fallback, **optional `shader-f16` `HGEMM` & `f32↔f16` casts**, **zero-copy `Float64Array` `encodeDgemm` (`soft_f64` Exact + CUDA-style 7-slice Ozaki `DGEMM`)**, `df64` GEMM, `SSYRK`, `SYMM`, `TRMM`, general 8-mode `STRSM`, complex `CGEMM`), and Group-32 W4A32 quantized linear/embed + fused Gate+Up+SwiGLU & RMSNorm+Gate+Up+SwiGLU with portable & Warp-32 subgroup fast paths (`12` shaders) |
 | `wgSOLVER` | cuSOLVER | Batched `16×16` `potrf` / `syevj` / scale-invariant null-space-complete `gesvdj` (+ 16 KiB auto-fallback), single-WG `32×32` `syevj` / `gesvdj`, symmetric indefinite Bunch–Kaufman `LDLᵀ` (`1×1` + `2×2` pivots), batched `3×3` polar decomposition, turnkey blocked `potrf`/`getrf`/`geqrf`, turnkey `solveCholesky` & `solveLu` with `df64` iterative refinement, thin rectangular SVD (`M ≥ N`, `N ≤ 32`), turnkey randomized top-$K$ symmetric eigensolver & low-rank SVD (`15` shaders) |
 | `wgSPARSE` | cuSPARSE | `CSR` (scalar/vec8), `SELL-32`, and `BSR 3×3` SpMV; `CSR × Dense` `SpMM`, `SDDMM`, 2-phase `CSR × CSR` `SpGEMM`, `COO → CSR`, batched tridiagonal `gtsv2` (with optional per-system zero-pivot `info` status), level-set `SpSV`, multi-RHS `SpSM`, scale-safe `IC(0)`, non-symmetric level-set `ILU(0)`, graph coloring (`csrcolor`), turnkey Jacobi-`PCG`, `IC(0)-PCG`, and non-symmetric `BiCGSTAB` (all with fresh-SpMV true residual verification) (`12` shaders) |
@@ -42,8 +42,9 @@ Host helpers included in both `sdk/` and `rust/`: `f64ToDf64` / `packDf64Array` 
   - **`tf72` (`core/tf72.wgsl`)**: 72-bit triple-float (`~21.67` decimal digits — **solving Hilbert `H₁₄` (`κ ≈ 2.5×10¹⁹`) and `H₁₅` (`κ ≈ 6.1×10²⁰`) where native CPU `float64` crashes at row 14!**).
   - **`core/trig_exact.wgsl` & `core/df64_trig.wgsl`**: compensated 6-part Cody–Waite + `trig_init(u0)` fast-math barrier (`<= 1.29 ULP` exhaustively verified across every `f32` in `[-102,943, +102,943]`) and 48-bit `df64` trig (`< 0.0001″`).
 - **Optional `shader-f16` mixed-precision tier:** `blas/hgemm_f16.wgsl`, `dnn/flash_attention_f16.wgsl`, and `fft/fft_1d_c2c_f16.wgsl` live in isolated `enable f16;` modules gated on `wg.hasF16` (`device.features.has("shader-f16")`), keeping online softmax and GEMM/FFT outer accumulators in `f32` while delivering `1.14×–1.87×` speedups on RTX 2070 (`HGEMM 2048`: `5.30 TFLOPS`, `FA2 D=128`: `1.50×`, `1D FFT`: `651 GFLOPS`).
-- **Property-based testing & automatic shrinking:** `@suzuenhasa/wgnum/propcheck` (`sdk/propcheck.js`) provides seeded randomized generators with automatic delta-shrinking for both Bun host tests (`sdk/propcheck.test.js`) and live **15-property** WebGPU kernel fuzzing (`web/fuzz.html`, covering all 10 pillars + triangle BVH raytracing + ULP-checked zero-SFU trig + 72-bit `tf72` + FP16 mixed precision + 0-ULP `soft_f64` & `1e±289` Ozaki `DGEMM`).
-- **Single WGSL source of truth:** All `94` `.wgsl` files in `shaders/` are packaged into both `@suzuenhasa/wgnum` (`sdk/`) and the standalone `wgnum` Rust crate (`rust/`), with automated tests asserting byte-for-byte parity (`naga` validates all 94 shaders, including `SHADER_FLOAT16` modules; `core::strip_enable_subgroups` bridges upstream `gfx-rs/wgpu#5555` for the 2 optional `enable subgroups;` modules).
+- **High-level NumPy & SciPy GPU API (`@suzuenhasa/wgnum/np` & `@suzuenhasa/wgnum/scipy`):** Array-first `WgArray` (`NDArray`) with ref-counted views, automatic `np.tidy()` / `np.keep()` VRAM scopes (0 leaks!), single-submit lazy command batching, NumPy broadcasting, multi-precision `matmul` (`f16`/`f32`/`df64`/`f64` Ozaki/`tf72`/`c64`), `np.linalg`, `np.fft`, `np.random`, and `scipy.{linalg, sparse, sparse.linalg, sparse.csgraph, spatial, signal, interpolate, special, stats}` with both `camelCase` and Python `snake_case` aliases.
+- **Property-based testing & automatic shrinking:** `@suzuenhasa/wgnum/propcheck` (`sdk/propcheck.js`) provides seeded randomized generators with automatic delta-shrinking for both Bun host tests (`sdk/propcheck.test.js`) and live **16-property** WebGPU kernel fuzzing (`web/fuzz.html`, covering all 10 pillars + triangle BVH raytracing + ULP-checked zero-SFU trig + 72-bit `tf72` + FP16 mixed precision + 0-ULP `soft_f64`/Ozaki `DGEMM` + `wgnum/np` & `/scipy`).
+- **Single WGSL source of truth:** All `95` `.wgsl` files in `shaders/` are packaged into both `@suzuenhasa/wgnum` (`sdk/`) and the standalone `wgnum` Rust crate (`rust/`), with automated tests asserting byte-for-byte parity (`naga` validates all 95 shaders, including `SHADER_FLOAT16` modules; `core::strip_enable_subgroups` bridges upstream `gfx-rs/wgpu#5555` for the 2 optional `enable subgroups;` modules).
 - **100% baseline `16 KiB` WebGPU portability:** Every SDK encoder runs within WebGPU's guaranteed `16,384`-byte workgroup storage and `8`-storage-buffer-per-stage limits. Where wider `64`-column panel shaders exist for desktop throughput (`gesvdj_batched_16`, `potrf_diag_64`, `strsm_rlt_diag`, `strsm_lln_unit_64`), the SDK automatically routes default-limit devices to dedicated `≤ 10 KiB` equivalents (`gesvdj_batched_16_16k`, `potrf_diag_32`, `strsm_rlt_diag_32`, `strsm_lln_unit_32`).
 
 ## Quickstart
@@ -54,17 +55,37 @@ bun run web/server.ts
 ```
 - `http://localhost:8787/` — **Clean `wgnum` Hub** with live GPU feature detection and direct links to Benchmarks, Demos, Fuzzer & Verifier
 - `http://localhost:8787/bench.html` — **complete M0–M12 hardware benchmark suite** (Desktop & Mobile-Safe presets, including `tf72`, Emulated FP64 Ozaki `DGEMM`, FP16 `shader-f16`, zero-SFU trig & BVH raytracing) with 1-click JSON export
-- `http://localhost:8787/examples/` — **13 standalone HTML demos & labs** (4 CPU-to-GPU tutorials, 8 interactive 3D/physics/raytracing demos, and the live FP16 / Emulated FP64 Ozaki / 72-bit `tf72` precision & speed lab at `examples/13_fp16_tf72_lab.html`)
-- `http://localhost:8787/fuzz.html` — **live 15-property WebGPU fuzzer & automatic shrinker** (all 10 compute pillars + triangle BVH raytracing + ULP-checked zero-SFU trig + 72-bit `tf72` + FP16 `shader-f16` + 0-ULP `soft_f64` & Ozaki `DGEMM`)
+- `http://localhost:8787/examples/` — **14 standalone HTML demos & labs** (4 CPU-to-GPU tutorials, 8 interactive 3D/physics/raytracing demos, the FP16/FP64/tf72 lab at `13_fp16_tf72_lab.html`, and the live NumPy + SciPy GPU playground at `14_numpy_scipy_playground.html`)
+- `http://localhost:8787/fuzz.html` — **live 16-property WebGPU fuzzer & automatic shrinker** (all 10 compute pillars + triangle BVH raytracing + ULP-checked zero-SFU trig + 72-bit `tf72` + FP16 `shader-f16` + 0-ULP `soft_f64`/Ozaki `DGEMM` + `wgnum/np` & `/scipy`)
 - `http://localhost:8787/verify.html` — **1-click cross-vendor verification page**: 15 independent FP64-checked tests across all 10 pillars + strict `16 KiB` baseline portability
 
 ### Run automated tests
 ```bash
-# JS/TS SDK tests (manifest, host helpers, df64 FMA-canary fallback, TS/JS parity)
+# JS/TS SDK tests (manifest, host helpers, df64 FMA-canary, wgnum/np & /scipy, TS/JS parity)
 cd sdk && bun test
 
-# Rust crate tests (parses and validates all 94 WGSL modules with naga)
+# Rust crate tests (parses and validates all 95 WGSL modules with naga)
 cd rust && cargo test
+```
+
+### High-level NumPy & SciPy usage (`@suzuenhasa/wgnum/np` + `/scipy`)
+```js
+import { createNp } from "./sdk/np.js";
+import { createScipy } from "./sdk/scipy.js";
+
+const np = await createNp();
+const sp = await createScipy(np);
+
+const out = await np.tidy(async () => {
+  const A = np.array([[4, 1], [1, 3]]);
+  const b = np.array([1, 2]);
+  const x = await np.linalg.solve(A, b);
+  const conv = sp.signal.fftconvolve(np.array([1, 2, 3, 4]), np.array([1, 0, -1]));
+  const spline = await sp.interpolate.CubicSpline([0, 1, 2, 3, 4], [0, 1, 4, 9, 16]);
+  const yq = await spline.evaluate([0.5, 2.5, 3.5]).toArray();
+  spline.dispose();
+  return { x: await x.toArray(), conv: await conv.toArray(), yq };
+}); // 0 leaked GPUBuffers!
 ```
 
 ### Browser / TypeScript usage (`sdk/`)
@@ -203,7 +224,7 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 - [`docs/THREEJS_INTEGRATION.md`](docs/THREEJS_INTEGRATION.md) — Sharing a `GPUDevice` and storage buffers/textures with `Three.js` `WebGPURenderer`.
 - [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) — SDK encoders, Rust helpers, and shader catalog.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — Shipped milestones (**72-bit `tf72`**, **Emulated IEEE-754 `soft_f64` + Ozaki `DGEMM`**, **FP16 `shader-f16`**) & next-up plans (SAH/TLAS raytracing, zero-SFU `exp`/`log`, and AMD/Intel/Adreno cross-vendor matrix).
-- [`examples/index.html`](examples/index.html) — 13 standalone runnable browser examples & labs.
+- [`examples/index.html`](examples/index.html) — 14 standalone runnable browser examples & labs.
 - [`THE_WEBGPU_JOURNEY.md`](THE_WEBGPU_JOURNEY.md) — Full M0–M10 benchmark notes and architecture log.
 
 ## Repository layout
@@ -212,10 +233,10 @@ Measured on one NVIDIA RTX 2070 (Turing, SM75) using WebGPU `timestamp-query` me
 ├── README.md
 ├── THE_WEBGPU_JOURNEY.md   # Full M0–M10 benchmark tables and notes
 ├── docs/                   # Guides, API reference, roadmap, and module parity specs
-├── shaders/                # 94 pure-WGSL shaders (core, blas, solver, sparse, fft, rand, tensor, dnn, graph, spatial, demos)
-├── sdk/                    # Zero-dependency JS/TS SDK, propcheck fuzzer, and Bun tests
+├── shaders/                # 95 pure-WGSL shaders (core, blas, solver, sparse, fft, rand, tensor, dnn, graph, spatial, demos)
+├── sdk/                    # Zero-dependency JS/TS SDK, wgnum/np, wgnum/scipy, propcheck fuzzer, and Bun tests
 ├── rust/                   # Native Rust wgpu crate sharing ../shaders + naga validation tests
-├── examples/               # 13 standalone runnable HTML/JS examples & precision/FP16 lab
+├── examples/               # 14 standalone runnable HTML/JS examples, precision lab & NumPy/SciPy playground
 ├── web/                    # Local Bun server, /bench.html, /verify.html, /fuzz.html, and demos
 └── benchmarks/             # CUDA oracles & archived RTX 2070, Apple M5 Pro, and ARM Valhall JSON reports
 ```

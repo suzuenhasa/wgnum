@@ -18,6 +18,7 @@ export const SHADER_MANIFEST = {
     exclusive_scan:   { path: "core/exclusive_scan_u32.wgsl", entryPoints: ["scan_local", "add_offsets"] },
     radix_sort_kv:    { path: "core/radix_sort_u32.wgsl",   entryPoints: ["radix_hist", "radix_scatter"] },
     thrust_ops:       { path: "core/thrust_ops.wgsl",       entryPoints: ["reduce_f32_pass1", "scan_inclusive_fix", "radix_f32_encode", "radix_f32_decode", "radix_i32_flip", "compact_scatter_f32", "compact_scatter_u32", "gather_f32", "scatter_f32", "unique_mark_u32", "reduce_by_key_seg"] },
+    array_ops:        { path: "core/array_ops.wgsl",        entryPoints: ["fill_f32", "fill_u32", "eye_f32", "diag_tri_f32", "unary_f32", "binary_broadcast_f32", "slice_copy_nd_f32", "cast_to_u32", "cast_to_f32", "argmax_argmin_rows", "cumsum_rows_f32", "cubic_spline_eval"] },
   },
   blas: {
     level1_vec:       { path: "blas/level1_vec.wgsl",       entryPoints: ["axpy_main", "dot_df64_pass1"] },

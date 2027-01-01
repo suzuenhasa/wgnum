@@ -1,6 +1,6 @@
 # `wgnum` API & Shader Reference
 
-Complete lookup reference for the **Browser/Bun JS/TS SDK (`sdk/`)**, **Native Rust `wgpu` crate (`rust/`)**, and all **94 pure-WGSL shaders (`shaders/`)** spanning all 10 CUDA-equivalent pillars, **0-ULP Emulated IEEE-754 `binary64` (`soft_f64`) + CUDA-style Ozaki `DGEMM`**, 72-bit triple-float (`tf72`), optional FP16 (`shader-f16`) acceleration, zero-SFU exact trigonometry, and pure-WGSL triangle BVH raytracing.
+Complete lookup reference for the **Browser/Bun JS/TS SDK (`sdk/`, including `@suzuenhasa/wgnum/np` & `/scipy`)**, **Native Rust `wgpu` crate (`rust/`)**, and all **95 pure-WGSL shaders (`shaders/`)** spanning all 10 CUDA-equivalent pillars, **0-ULP Emulated IEEE-754 `binary64` (`soft_f64`) + CUDA-style Ozaki `DGEMM`**, 72-bit triple-float (`tf72`), optional FP16 (`shader-f16`) acceleration, zero-SFU exact trigonometry, and pure-WGSL triangle BVH raytracing.
 
 ---
 
@@ -22,7 +22,7 @@ Complete lookup reference for the **Browser/Bun JS/TS SDK (`sdk/`)**, **Native R
 | `computeMeshBounds(verts, idx?, stride?)` | `compute_mesh_bounds(verts, idx, stride)` | Computes tight `{ bboxMin, bboxMax, numTris }` directly on Three.js packed `stride=3` or `vec4` `stride=4` meshes |
 | — | `core::compose_df64`, `core::compose_soft_f64`, `core::compose_tf72`, `core::compose_trig_exact`, `core::compose_df64_trig`, `spatial::compose_bvh_rt` | Prepends shared library snippets (`df64`, `soft_f64`, `tf72`, `trig_exact`, `df64_trig`, `bvh_ray_lib`) onto custom or built-in shader bodies |
 | — | `core::strip_enable_subgroups(src) -> String` | Strips `enable subgroups;` for native `wgpu` / `naga` (upstream `gfx-rs/wgpu#5555`) |
-| `listAllShaders()` / `SHADER_MANIFEST` | `core`, `blas`, `solver`, `sparse`, `fft`, `rand`, `tensor`, `dnn`, `graph`, `spatial`, `demos` | Canonical registry of all 94 `.wgsl` shader files & entry points |
+| `listAllShaders()` / `SHADER_MANIFEST` | `core`, `blas`, `solver`, `sparse`, `fft`, `rand`, `tensor`, `dnn`, `graph`, `spatial`, `demos` | Canonical registry of all 95 `.wgsl` shader files & entry points |
 
 ---
 
@@ -42,7 +42,8 @@ Zero-dependency property-checking module ([`sdk/propcheck.js`](../sdk/propcheck.
 - **`createRng(seed)`**: Deterministic `mulberry32` 32-bit seeded PRNG (`u32`, `f64`, `int`, `bool`, `pick`).
 - **`gen`**: Composable generators with automatic shrinking — `constant`, `bool`, `int`, `oneOf`, `f32`, `extremeF32`, `array`, `f32Array`, `permutation`, `record`, `tuple`, `chain`.
 - **`checkProperty({ name, gen, prop, trials, seed, maxShrinks, onProgress })`** / **`assertProperty(opts)`**: Sync or async property runner that automatically delta-shrinks any failing input down to a minimal seed-reproducible counterexample.
-- **Browser Test & Benchmark Harnesses (`web/`):** `/` (clean hub), `/bench.html` (unified M0–M12 Desktop & Mobile-Safe benchmark suite), `/examples/` (13 interactive demos & labs including `/examples/13_fp16_tf72_lab.html`), `/fuzz.html` (15-property live GPU fuzzer & shrinker), `/verify.html` (15-test cross-vendor verification).
+- **High-Level Array-First Frontends (`@suzuenhasa/wgnum/np` & `/scipy`):** [`sdk/np.js`](../sdk/np.js) (`WgArray`, sync/async `tidy()`/`keep()`, single-submit command batching, broadcasting, creation, ufuncs, `slice`/`concatenate`, `cumsum`/`argmax`, multi-precision `matmul`, `np.linalg`, `np.fft`, `np.random`) and [`sdk/scipy.js`](../sdk/scipy.js) (`linalg`, `sparse`/`CsrMatrix`/`Sell32Matrix`/`sparse.linalg`/`csgraph`, `spatial.KDTree`+`distance`, `signal`, `interpolate.CubicSpline`, `special`, `stats`+`qmc.Sobol`), with both `camelCase` and Python `snake_case` aliases.
+- **Browser Test & Benchmark Harnesses (`web/`):** `/` (clean hub), `/bench.html` (unified M0–M12 Desktop & Mobile-Safe benchmark suite), `/examples/` (14 interactive demos & labs including `13_fp16_tf72_lab.html` & `14_numpy_scipy_playground.html`), `/fuzz.html` (16-property live GPU fuzzer & shrinker), `/verify.html` (15-test cross-vendor verification).
 
 ### High-Level Compute Encoders & Turnkey Orchestrators (160+ methods across 10 namespaces)
 Every encoder writes its uniform buffer(s), encodes compute passes onto your `GPUCommandEncoder`, and returns a handle with `.destroy()` to release created uniform/scratch buffers after queue submission. High-level `solve*` / `run*` / `spgemmCsr` / `queryRadiusLists` methods orchestrate multi-pass GPU workflows end-to-end.
@@ -62,11 +63,11 @@ Every encoder writes its uniform buffer(s), encodes compute passes onto your `GP
 
 ---
 
-## 3. Complete 94-Shader Catalog (`shaders/`)
+## 3. Complete 95-Shader Catalog (`shaders/`)
 
 Every shader below is validated on both Dawn/Tint and Rust `naga`, with zero cross-workgroup spin-waits.
 
-### Core & `wgThrust` Parallel Primitives (`shaders/core/` — 13 files)
+### Core & `wgThrust` Parallel Primitives (`shaders/core/` — 14 files)
 | Shader | Entry Points | Notes |
 |---|---|---|
 | `core/df64.wgsl` | *(library)* | Prepended to `df64` shaders; runtime-uniform `df_init(0.0, 1.0)` anti-reassociation guards + Dekker & FMA `twoProd` |
@@ -82,6 +83,7 @@ Every shader below is validated on both Dawn/Tint and Rust `naga`, with zero cro
 | `core/exclusive_scan_u32.wgsl` | `scan_local`, `add_offsets` | Deadlock-free multi-pass Reduce-Then-Scan over `vec4<u32>` |
 | `core/radix_sort_u32.wgsl` | `radix_hist`, `radix_scatter` | Deadlock-free 4-bit LSD `(u32, u32)` KV sort |
 | `core/thrust_ops.wgsl` | `reduce_f32_pass1`, `scan_inclusive_fix`, `radix_f32_encode`, `radix_f32_decode`, `radix_i32_flip`, `compact_scatter_f32`, `compact_scatter_u32`, `gather_f32`, `scatter_f32`, `unique_mark_u32`, `reduce_by_key_seg` | Complete `wgThrust` reductions (`df64`), float/int radix sort codecs, stream compaction, unique, reduce-by-key, gather/scatter |
+| `core/array_ops.wgsl` | `fill_f32`, `fill_u32`, `eye_f32`, `diag_tri_f32`, `unary_f32`, `binary_broadcast_f32`, `slice_copy_nd_f32`, `cast_to_u32`, `cast_to_f32`, `argmax_argmin_rows`, `cumsum_rows_f32`, `cubic_spline_eval` | High-level NumPy/SciPy array primitives (`2 KiB` SMEM, 2D-grid-safe): creation, 36 unary/complex ufuncs (`erf`/`erfc`/`gammaln`), rank 1..8 broadcast binary/comparisons/`where`/`cmul`, N-D slice/concat, signed `argmax`/`argmin`, `cumsum`/`cumprod`, and batched GPU cubic spline evaluation |
 
 ### `wgBLAS` (`shaders/blas/` — 12 files)
 | Shader | Entry Points | Notes |

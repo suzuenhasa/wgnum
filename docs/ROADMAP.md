@@ -1,6 +1,6 @@
 # `wgnum` Roadmap & Precision Architecture Log
 
-This document tracks major capabilities beyond the initial `v0.2` baseline — both recently shipped tiers (**Emulated IEEE-754 `binary64` `soft_f64` + CUDA-style Ozaki `DGEMM`**, **72-bit `tf72`**, **FP16 `shader-f16`**, **compensated `<= 1.29 ULP` zero-SFU trig**) and upcoming milestones.
+This document tracks major capabilities beyond the initial `v0.2` baseline — both recently shipped tiers (**`@suzuenhasa/wgnum/np` + `/scipy`**, **Emulated IEEE-754 `binary64` `soft_f64` + CUDA-style Ozaki `DGEMM`**, **72-bit `tf72`**, **FP16 `shader-f16`**, **compensated `<= 1.29 ULP` zero-SFU trig**) and upcoming milestones.
 
 ---
 
@@ -46,7 +46,19 @@ This document tracks major capabilities beyond the initial `v0.2` baseline — b
 
 ---
 
-## 4. `wgSPATIAL` Raytracing Expansion
+## 4. High-Level NumPy & SciPy GPU Frontends (`@suzuenhasa/wgnum/np` + `/scipy`) — ✅ SHIPPED
+
+### What Shipped
+- **WGSL Module:** `shaders/core/array_ops.wgsl` (`12` entry points, `2 KiB` SMEM, 2D-grid-safe, Naga `95/95` validated).
+- **`@suzuenhasa/wgnum/np` (`sdk/np.js`, `sdk/np.d.ts`):** Ref-counted `WgArray` (`f16`, `f32`, `df64`, `f64`, `tf72`, `c64`, `u32`, `i32`), sync/async `np.tidy()` + `np.keep()` VRAM scopes, automatic single-submit command batching, NumPy broadcasting, zero-SFU trig, `slice`/`concatenate`, `df64` reductions, `cumsum`, `argmax`/`argmin`, `sort`/`argsort`/`unique`, multi-precision `matmul`/`einsum`, `np.linalg`, `np.fft`, and `np.random`.
+- **`@suzuenhasa/wgnum/scipy` (`sdk/scipy.js`, `sdk/scipy.d.ts`):** `linalg`, `sparse` (`CsrMatrix`, `Sell32Matrix`, `sparse.linalg`, `sparse.csgraph`), `spatial` (`KDTree` via 3D Karras LBVH & `1..128D` k-NN, `distance.{haversine, vincenty}`, `point_in_polygon`), `signal` (`fftconvolve`, `correlate`, `stft`, `welch`), `interpolate.CubicSpline` (`gtsv2` + GPU evaluation), `special`, and `stats` (`qmc.Sobol`, `norm.{rvs, pdf, cdf}`, Philox samplers) — with both `camelCase` and `snake_case` aliases.
+- **Live RTX 2070 Verification (`examples/14_numpy_scipy_playground.html` & `/fuzz.html` `np_scipy_highlevel`):**
+  - Playground: **7/7 PASS**, **`0` leaked arrays / `0 B` VRAM** after `tidy()`, `0` GPU errors (`NYC → London` WGS-84 Vincenty `5585.23 km`, `Δwgs84 = 0.00 km`).
+  - Property 16 fuzzer: **12/12 trials PASS** (`0 leaks · qr=1.6e-7 · conv=4.8e-7 · spline=0.0e+0`, `0` GPU errors).
+
+---
+
+## 5. `wgSPATIAL` Raytracing Expansion
 
 Building on `shaders/spatial/bvh_ray_lib.wgsl` and `shaders/spatial/bvh_raytrace.wgsl` (Karras LBVH + animated zero-alloc `refitTriangleBvh` + bank-conflict-free SMEM traversal stack):
 - **Binned SAH / PLOC BVH Builder:** Higher traversal quality than pure Morton LBVH for complex architectural meshes with mixed triangle sizes (2×–3× fewer AABB tests on high-overlap scenes).
@@ -55,7 +67,7 @@ Building on `shaders/spatial/bvh_ray_lib.wgsl` and `shaders/spatial/bvh_raytrace
 
 ---
 
-## 5. Expanded Zero-SFU Exact Transcendentals (`core/trig_exact.wgsl`)
+## 6. Expanded Zero-SFU Exact Transcendentals (`core/trig_exact.wgsl`)
 
 `core/trig_exact.wgsl` (compensated 6-part Cody–Waite 24-bit `f32`, exhaustively verified `<= 1.29 ULP` across `[-102,943, +102,943]` with `trig_init(u0)` fast-math guard) and `core/df64_trig.wgsl` (48-bit `df64`) already eliminate WebGPU's `2^-11` SFU error for `sin`, `cos`, `sincos`, `tan`, `atan`, `atan2`, `asin`, and `acos`. Planned extensions:
 - **`exp_exact` / `log_exact` / `pow_exact`** (24-bit `f32` and 48-bit `df64` variants — WGSL only guarantees `3 + 2*|x|` ULP for `exp`/`log` on `f32`, which degrades badly on mobile SFUs).
@@ -63,7 +75,7 @@ Building on `shaders/spatial/bvh_ray_lib.wgsl` and `shaders/spatial/bvh_raytrace
 
 ---
 
-## 6. Cross-Vendor Hardware Benchmark Matrix
+## 7. Cross-Vendor Hardware Benchmark Matrix
 
 Expand independent archived M0–M11 JSON benchmarks and vendor-specific subgroup tuning beyond NVIDIA Turing (RTX 2070 DX12), Apple M5 Pro (Metal), and ARM Mali Valhall (Android Vulkan) to cover:
 - **AMD RDNA 2 / 3 / 4** (Wave32 & Wave64 subgroup paths)

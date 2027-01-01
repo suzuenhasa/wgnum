@@ -15,6 +15,14 @@
       "types": "./propcheck.d.ts",
       "import": "./propcheck.js"
     },
+    "./np": {
+      "types": "./np.d.ts",
+      "import": "./np.js"
+    },
+    "./scipy": {
+      "types": "./scipy.d.ts",
+      "import": "./scipy.js"
+    },
     "./shaders/*": "./shaders/*"
   },
   "files": [
@@ -23,10 +31,14 @@
     "manifest.js",
     "propcheck.js",
     "propcheck.d.ts",
+    "np.js",
+    "np.d.ts",
+    "scipy.js",
+    "scipy.d.ts",
     "shaders/**/*.wgsl"
   ],
   "scripts": {
-    "test": "bun test ./sdk.test.js ./propcheck.test.js",
+    "test": "bun test ./sdk.test.js ./propcheck.test.js ./np_scipy.test.js",
     "prepack": "node ./scripts/sync_shaders.mjs copy",
     "postpack": "node ./scripts/sync_shaders.mjs clean"
   },

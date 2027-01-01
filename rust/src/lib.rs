@@ -1,6 +1,6 @@
 //! `wgnum` — Zero-Dependency, Cross-Vendor Pure-WGSL GPU Numerics Library
 //!
-//! Embeds the exact same 92 `.wgsl` compute & render kernels verified across
+//! Embeds the exact same 95 `.wgsl` compute & render kernels verified across
 //! Dawn/DX12, Vulkan, and Apple Silicon Metal across all 10 CUDA-equivalent pillars
 //! (`wgBLAS` incl. FP16 HGEMM, `df64` + 72-bit `tf72`, `wgSOLVER`, `wgSPARSE`,
 //! `wgFFT` incl. FP16 C2C, `wgThrust`, `wgRAND`, `wgTENSOR`, `wgDNN` incl. FP16 FlashAttention-2,
@@ -24,6 +24,7 @@ pub mod core {
     pub const EXCLUSIVE_SCAN_U32: &str = include_str!("../shaders/core/exclusive_scan_u32.wgsl");
     pub const RADIX_SORT_U32: &str = include_str!("../shaders/core/radix_sort_u32.wgsl");
     pub const THRUST_OPS: &str = include_str!("../shaders/core/thrust_ops.wgsl");
+    pub const ARRAY_OPS: &str = include_str!("../shaders/core/array_ops.wgsl");
 
     /// Compose `df64.wgsl` library with any downstream `df64` shader body.
     pub fn compose_df64(body: &str) -> String {
@@ -721,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn all_94_wgsl_shader_files_parse_and_validate_with_naga() {
+    fn all_95_wgsl_shader_files_parse_and_validate_with_naga() {
         let df64_canary = core::compose_df64(core::DF64_CANARY_BODY);
         let df64_trig_lib = core::compose_df64(core::DF64_TRIG_LIB);
         let trig_exact_batch = core::compose_df64_trig(core::TRIG_EXACT_BATCH_BODY);
@@ -756,6 +757,7 @@ mod tests {
             ("core/exclusive_scan_u32", core::EXCLUSIVE_SCAN_U32),
             ("core/radix_sort_u32", core::RADIX_SORT_U32),
             ("core/thrust_ops", core::THRUST_OPS),
+            ("core/array_ops", core::ARRAY_OPS),
             ("blas/level1_vec", blas::LEVEL1_VEC),
             ("blas/level2_gemv_ger", blas::LEVEL2_GEMV_GER),
             ("blas/blas_extended", blas::BLAS_EXTENDED),
@@ -837,7 +839,7 @@ mod tests {
             ("demos/fft_spectral_lab", demos::FFT_SPECTRAL_LAB),
             ("demos/fft_spectral_render", demos::FFT_SPECTRAL_RENDER),
         ];
-        assert_eq!(all.len(), 88); // 88 modules + 6 shared libraries (df64, trig_exact, df64_trig, tf72, soft_f64, bvh_ray_lib) = 94 .wgsl files
+        assert_eq!(all.len(), 89); // 89 modules + 6 shared libraries (df64, trig_exact, df64_trig, tf72, soft_f64, bvh_ray_lib) = 95 .wgsl files
 
         for (name, src) in all {
             validate_wgsl(name, src);
