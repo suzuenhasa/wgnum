@@ -1619,7 +1619,7 @@ async function main() {
 
   let adapter, device;
   try {
-    const res = await requestOptimalDevice({ powerPreference: "high-performance" });
+    const res = await requestOptimalDevice();
     adapter = res.adapter;
     device = res.device;
   } catch (err) {

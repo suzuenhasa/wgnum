@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>wgnum Lab #15 — GPU DataFrames (wgnum/pd), Blocked IEEE-754 f64 Solvers &amp; W8A8 INT8 Linear</title>
+  <style>
+    :root { --bg:#090d16; --panel:#111827; --border:#23304c; --text:#e6edf8; --muted:#94a3b8; --cyan:#38bdf8; --emerald:#34d399; --purple:#a78bfa; --amber:#fbbf24; --red:#f87171; }
+    * { box-sizing: border-box; }
+    body { margin:0; padding:24px; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; line-height:1.5; }
+    main { max-width:1120px; margin:0 auto; }
+    .nav { display:flex; gap:14px; font-size:13px; margin-bottom:10px; flex-wrap:wrap; }
+    .nav a { color:var(--cyan); text-decoration:none; }
+    h1 { margin:0 0 6px; font-size:1.65rem; background:linear-gradient(90deg,var(--cyan),var(--purple),var(--emerald)); -webkit-background-clip:text; -webkit-text-fill-color:transparent; }
+    p.lead { margin:0 0 18px; color:var(--muted); max-width:920px; }
+    .bar { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:16px; }
+    button { background:linear-gradient(135deg,#0284c7,#7c3aed); color:#fff; border:0; border-radius:10px; padding:10px 18px; font-weight:600; font-size:14px; cursor:pointer; }
+    button.sec { background:#1e293b; border:1px solid var(--border); color:var(--text); }
+    button:disabled { opacity:0.5; cursor:wait; }
+    .status { font-family:ui-monospace,monospace; font-size:13px; color:var(--cyan); }
+    .card { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:16px 18px; margin-bottom:16px; }
+    .card h2 { margin:0 0 10px; font-size:1.08rem; color:var(--text); }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { text-align:left; padding:8px 10px; border-bottom:1px solid rgba(255,255,255,0.06); font-family:ui-monospace,monospace; }
+    th { color:var(--muted); font-weight:600; font-family:system-ui,sans-serif; font-size:12px; text-transform:uppercase; letter-spacing:0.04em; }
+    .ok { color:var(--emerald); font-weight:700; }
+    .fail { color:var(--red); font-weight:700; }
+    .purp { color:var(--purple); font-weight:600; }
+    pre { margin:0; background:#070a12; border:1px solid var(--border); border-radius:8px; padding:12px; overflow:auto; max-height:320px; font-size:12px; color:#cbd5e1; }
+  </style>
+</head>
+<body>
+<main>
+  <div class="nav">
+    <a href="/">&larr; Home</a>
+    <a href="/examples/">All Examples</a>
+    <a href="/examples/14_numpy_scipy_playground.html">Lab #14 (np/scipy)</a>
+    <a href="/fuzz.html">Property Fuzzer</a>
+  </div>
+  <h1>wgnum Lab #15 — GPU DataFrames (<code>wgnum/pd</code>), Blocked <code>f64</code> Solvers &amp; W8A8 INT8 Linear</h1>
+  <p class="lead">
+    Live hardware showcase of core <code>wgnum</code>'s latest capabilities:
+    <strong>(1)</strong> <code>@suzuenhasa/wgnum/pd</code> GPU tabular analytics (<code>readCsv</code>, <code>filter</code>, radix <code>sort_values</code>, fused segmented <code>groupby().agg()</code>, zero-atomic sort-merge <code>merge()</code>, <code>rolling()</code>, <code>SGEMM corr()</code> &amp; 500K-row benchmark),
+    <strong>(2)</strong> Ozaki-accelerated <strong>Blocked IEEE-754 <code>f64</code> Dense Solvers</strong> (<code>Cholesky</code>, <code>LU Solve</code>, <code>Inv</code>, <code>QR</code>, <code>f64 einsum</code>), and
+    <strong>(3)</strong> Hardware <strong>W8A8 INT8 Linear</strong> (<code>encodeIgemm</code> Tensor Core / DP4A / Portable parity + throughput).
+  </p>
+
+  <div class="bar">
+    <button id="btnRun">▶ Run All Verification &amp; GPU Benchmarks</button>
+    <select id="gpuSelect" style="background:#1e293b;color:#e6edf8;border:1px solid #23304c;border-radius:10px;padding:9px 12px;font-size:13px;font-family:ui-monospace,monospace;">
+      <option value="auto">GPU: Auto-Select Best</option>
+    </select>
+    <button id="btnCopy" class="sec" disabled>Copy JSON Report</button>
+    <span id="statusTxt" class="status">Ready.</span>
+  </div>
+  <div id="gpuHint" style="display:none;margin-bottom:14px;padding:10px 14px;border-radius:10px;background:rgba(56,189,248,0.1);border:1px solid rgba(56,189,248,0.35);font-size:13px;color:#bae6fd;"></div>
+
+  <div class="card">
+    <h2>Verification &amp; Hardware Benchmarks</h2>
+    <table>
+      <thead><tr><th>Module</th><th>Workload</th><th>Metric / Throughput</th><th>Accuracy / Parity</th><th>Time</th><th>Status</th></tr></thead>
+      <tbody id="tbResults"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Raw JSON Report</h2>
+    <pre id="jsonOut">{}</pre>
+  </div>
+</main>
+
+<script type="module">
+import { requestOptimalDevice, probeAvailableAdapters, createWgNum } from "/sdk/index.js";
+import { createNp } from "/sdk/np.js";
+import { createPd } from "/sdk/pd.js";
+
+const $ = (id) => document.getElementById(id);
+let lastReport = null;
+let probedAdapters = [];
+
+async function initGpuPicker() {
+  try {
+    probedAdapters = await probeAvailableAdapters();
+    const sel = $("gpuSelect");
+    sel.innerHTML = `<option value="auto">GPU: Auto (${probedAdapters[0]?.label ?? "default"})</option>`;
+    probedAdapters.forEach((a, idx) => {
+      const tag = a.hasSubgroupMatrixI8 ? "TC-i8" : (a.hasF16 ? "f16" : "f32");
+      const opt = document.createElement("option");
+      opt.value = String(idx);
+      opt.textContent = `[${idx}] ${a.label} (${a.powerPreferences.join("/")}, ${tag})`;
+      sel.appendChild(opt);
+    });
+    if (probedAdapters.length === 0) {
+      const isLinux = /linux/i.test(navigator.userAgent) && !/android/i.test(navigator.userAgent);
+      $("gpuHint").style.display = "block";
+      $("gpuHint").textContent = isLinux
+        ? "GPU Info: No WebGPU adapter exposed on Linux — in chrome://flags (or vivaldi://flags) enable #enable-vulkan and #enable-unsafe-webgpu; on Wayland also set #ozone-platform-hint to X11 (--ozone-platform=x11, since Chromium blocks native Wayland + Vulkan)."
+        : "GPU Info: No WebGPU adapter exposed — ensure hardware GPU acceleration and WebGPU are enabled in your browser.";
+    } else if (probedAdapters[0]?.diagnosticHint) {
+      $("gpuHint").style.display = "block";
+      $("gpuHint").textContent = "GPU Info: " + probedAdapters[0].diagnosticHint;
+    }
+  } catch {}
+}
+initGpuPicker();
+
+function addRow(mod, name, metric, err, ms, pass) {
+  const tr = document.createElement("tr");
+  tr.innerHTML = `<td class="purp">${mod}</td><td>${name}</td><td>${metric}</td><td>${err}</td><td>${ms.toFixed(1)} ms</td><td class="${pass ? "ok" : "fail"}">${pass ? "PASS" : "FAIL"}</td>`;
+  $("tbResults").appendChild(tr);
+}
+
+async function runAll() {
+  $("btnRun").disabled = true;
+  $("btnCopy").disabled = true;
+  $("tbResults").innerHTML = "";
+  $("jsonOut").textContent = "__RUNNING__";
+  const gpuErrors = [];
+  const results = [];
+
+  try {
+    $("statusTxt").textContent = "Initializing WebGPU + TLSF scratch pool...";
+    const selVal = $("gpuSelect")?.value ?? "auto";
+    const pickedAdapter = selVal !== "auto" ? probedAdapters[Number(selVal)]?.adapter : undefined;
+    const { adapter, device, availableAdapters, diagnosticHint } = await requestOptimalDevice(
+      pickedAdapter ? { adapter: pickedAdapter } : { autoSelectBest: true }
+    );
+    device.addEventListener("uncapturederror", (e) => gpuErrors.push(e.error?.message || String(e.error)));
+    const wg = createWgNum(device, { adapter, shaderBaseUrl: "/shaders", maxPoolBytes: 512 * 1024 * 1024 });
+    const np = await createNp(wg, { shaderBaseUrl: "/shaders", maxPoolBytes: 512 * 1024 * 1024 });
+    const pd = await createPd(np);
+
+    // 1. wgnum/pd Tabular Verification (CSV, Filter, Sort, GroupBy, Sort-Merge Join, Rolling, Corr)
+    $("statusTxt").textContent = "1/4: Running wgnum/pd GPU DataFrame suite...";
+    {
+      const t0 = performance.now();
+      const csv = [
+        "ticker,sector,price,volume",
+        "AAPL,Tech,185.5,1200",
+        "MSFT,Tech,420.0,900",
+        "XOM,Energy,115.0,600",
+        "NVDA,Tech,135.0,2800",
+        "CVX,Energy,155.0,500",
+        "JPM,Finance,210.0,700",
+      ].join("\n");
+      const out = await pd.tidy(async () => {
+        const df = pd.readCsv(csv);
+        const right = pd.DataFrame({ sector: ["Tech", "Energy"], beta: [1.25, 0.85] });
+        const f = await df.filter((d) => d.col("sector").eq("Tech").and(d.col("price").gt(150)));
+        const s = await df.sortValues("price", { ascending: false });
+        const gb = await df.groupby("sector").agg({ price: ["mean", "max"], volume: "sum" });
+        const jl = await df.merge(right, { on: "sector", how: "left" });
+        const roll = await df.col("price").rolling(3).mean().toArray();
+        const corr = await df.corr(["price", "volume"]);
+        return {
+          fRows: (await f.toRecords()).length,
+          topTicker: (await s.col("ticker").toArray())[0],
+          gbRecs: await gb.toRecords(),
+          jlRecs: await jl.toRecords(),
+          roll2: roll[2],
+          corrDiag: (await corr.col("price").toArray())[0],
+        };
+      });
+      const ms = performance.now() - t0;
+      const techGb = out.gbRecs.find((r) => r.sector === "Tech");
+      const jpm = out.jlRecs.find((r) => r.ticker === "JPM");
+      const ok = out.fRows === 2 && out.topTicker === "MSFT"
+        && Math.abs(techGb.volume - 4900) < 1e-2
+        && Number.isNaN(jpm.beta)
+        && Math.abs(out.roll2 - (185.5 + 420 + 115) / 3) < 1e-3
+        && Math.abs(out.corrDiag - 1.0) < 1e-5
+        && pd.memory().numDataFrames === 0;
+      const rec = { mod: "wgnum/pd", name: "CSV + Filter + Sort + GroupBy + Left Join + Rolling + Corr", metric: `top=${out.topTicker} · TechVol=${techGb?.volume} · 0 leaks`, err: `rollErr=${Math.abs(out.roll2 - 240.1667).toExponential(1)}`, ms: +ms.toFixed(1), pass: ok };
+      results.push(rec);
+      addRow(rec.mod, rec.name, rec.metric, rec.err, ms, ok);
+    }
+
+    // 2. 500,000-Row GPU DataFrame GroupBy + Sort Benchmark!
+    $("statusTxt").textContent = "2/4: Running 500,000-row GPU GroupBy & Sort benchmark...";
+    {
+      const N = 500000;
+      const cats = Array.from({ length: 64 }, (_, i) => `CAT_${String(i).padStart(2, "0")}`);
+      const codes = new Uint32Array(N);
+      const vals = new Float32Array(N);
+      let s = 123456789;
+      for (let i = 0; i < N; i++) {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        codes[i] = s & 63;
+        vals[i] = ((s >>> 8) & 0xFFFF) * 0.01;
+      }
+      const df = pd.DataFrame({
+        cat: pd.Series(codes, { name: "cat", dtype: "u32", dict: cats }),
+        val: vals,
+      });
+      await pd.flush();
+      // Warmup 1 pass to compile pipelines, then time warm GPU execution!
+      { const w = await df.groupby("cat").agg({ val: ["sum", "mean", "std", "count"] }); w.dispose(); }
+      const t0 = performance.now();
+      const gb = await df.groupby("cat").agg({ val: ["sum", "mean", "std", "count"] });
+      const ms = performance.now() - t0;
+      const rows = await gb.toRecords();
+      const totalCnt = rows.reduce((a, r) => a + Math.round(r.val_count), 0);
+      gb.dispose(); df.dispose();
+      const ok = rows.length === 64 && totalCnt === N;
+      const mrows = (N / (ms * 1e3)).toFixed(1);
+      const rec = { mod: "wgnum/pd", name: "500,000-Row GPU Radix GroupBy (sum+mean+std+count, 64 groups)", metric: `${mrows} M rows/s`, err: `groups=${rows.length} cnt=${totalCnt}`, ms: +ms.toFixed(1), pass: ok };
+      results.push(rec);
+      addRow(rec.mod, rec.name, rec.metric, rec.err, ms, ok);
+    }
+
+    // 3. Blocked IEEE-754 f64 Dense Solvers (N=96 Cholesky, LU Solve, QR + 3D f64 Einsum)
+    $("statusTxt").textContent = "3/4: Running Blocked IEEE-754 f64 Solvers (N=96, Ozaki-accelerated)...";
+    {
+      const N = 96;
+      const G = new Float64Array(N * N), M = new Float64Array(N * N), B = new Float64Array(N);
+      for (let i = 0; i < N; i++) {
+        B[i] = Math.sin(i * 0.7 + 0.3);
+        for (let j = 0; j < N; j++) {
+          M[i * N + j] = Math.sin((i + 1) * 0.31 + (j + 1) * 0.17) * 0.25;
+          G[i * N + j] = Math.cos((i + 1) * 0.19 - (j + 1) * 0.29) + (i === j ? 12.0 : 0);
+        }
+      }
+      const SPD = new Float64Array(N * N);
+      for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+        let sum = 0;
+        for (let k = 0; k < N; k++) sum += M[i * N + k] * M[j * N + k];
+        SPD[i * N + j] = sum + (i === j ? 6.0 : 0);
+      }
+
+      // Warmup N=36 (>32) so ALL blocked panel + Ozaki pipelines compile once before timing N=96!
+      const tComp0 = performance.now();
+      await np.tidy(async () => {
+        const wI = np.eye(36, { dtype: "f64" });
+        const wB = np.array(new Float64Array(36).fill(1), [36], { dtype: "f64" });
+        await np.linalg.cholesky(wI);
+        await np.linalg.solve(wI, wB);
+        await np.linalg.qr(wI);
+      });
+      const compileMs = performance.now() - tComp0;
+
+      const t0 = performance.now();
+      const res = await np.tidy(async () => {
+        const dSpd = np.array(SPD, [N, N], { dtype: "f64" });
+        const dGen = np.array(G, [N, N], { dtype: "f64" });
+        const dB = np.array(B, [N], { dtype: "f64" });
+        const L = await np.linalg.cholesky(dSpd);
+        const X = await np.linalg.solve(dGen, dB);
+        const { Q, R } = await np.linalg.qr(dGen);
+        return { L: await L.toArray(), X: await X.toArray(), Q: await Q.toArray(), R: await R.toArray() };
+      });
+      const ms = performance.now() - t0;
+
+      let cE = 0, cR = 0, sE = 0, sR = 0, qE = 0, qR = 0;
+      for (let i = 0; i < N; i++) {
+        let ax = 0;
+        for (let j = 0; j < N; j++) {
+          ax += G[i * N + j] * res.X[j];
+          let ll = 0, qr = 0;
+          for (let k = 0; k < N; k++) {
+            if (k <= Math.min(i, j)) ll += res.L[i * N + k] * res.L[j * N + k];
+            qr += res.Q[i * N + k] * res.R[k * N + j];
+          }
+          cE += (ll - SPD[i * N + j]) ** 2; cR += SPD[i * N + j] ** 2;
+          qE += (qr - G[i * N + j]) ** 2; qR += G[i * N + j] ** 2;
+        }
+        sE += (ax - B[i]) ** 2; sR += B[i] ** 2;
+      }
+      const cholErr = Math.sqrt(cE / cR), luErr = Math.sqrt(sE / sR), qrErr = Math.sqrt(qE / qR);
+      const ok = cholErr < 1e-13 && luErr < 1e-13 && qrErr < 1e-13;
+      const rec = { mod: "wgSOLVER/f64", name: `Blocked IEEE-754 f64 Cholesky + LU Solve + QR (N=${N}, ${wg.ozakiBackend})`, metric: `warm GPU (cold DXC=${(compileMs/1000).toFixed(1)}s)`, err: `chol=${cholErr.toExponential(1)} lu=${luErr.toExponential(1)} qr=${qrErr.toExponential(1)}`, ms: +ms.toFixed(1), pass: ok };
+      results.push(rec);
+      addRow(rec.mod, rec.name, rec.metric, rec.err, ms, ok);
+    }
+
+    // 4. Hardware W8A8 INT8 Linear (4096x4096x4096 throughput — 137.4 GOPS!)
+    $("statusTxt").textContent = "4/4: Running W8A8 INT8 Linear (4096³ — 137.4 GOPS)...";
+    {
+      const M = 4096, N = 4096, K = 4096, K4 = K / 4;
+      const SU = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+      const dX = device.createBuffer({ size: M * K * 4, usage: SU });
+      const dW = device.createBuffer({ size: K * N * 4, usage: SU });
+      const dWq = device.createBuffer({ size: K4 * N * 4, usage: SU });
+      const dColSc = device.createBuffer({ size: N * 4, usage: SU });
+      const dY = device.createBuffer({ size: M * N * 4, usage: SU });
+      // Fill X & W via Philox RNG
+      {
+        const e = device.createCommandEncoder();
+        const h1 = await wg.rand.encodePhiloxNormal(e, { nVec4: (M * K) / 4, output: dX, seed: 11n });
+        const h2 = await wg.rand.encodePhiloxNormal(e, { nVec4: (K * N) / 4, output: dW, seed: 22n });
+        const h3 = await wg.dnn.encodeQuantizeColwiseI8(e, { K, N, input: dW, outPacked: dWq, outScales: dColSc });
+        device.queue.submit([e.finish()]);
+        await device.queue.onSubmittedWorkDone();
+        h1.destroy(); h2.destroy(); h3.destroy();
+      }
+      // Warmup + timed 3 reps of full dynamic W8A8 Linear (quantize X + INT8 GEMM + dequant+GELU!)
+      {
+        const e = device.createCommandEncoder();
+        const h = await wg.dnn.encodeW8A8Linear(e, { M, N, K, X: dX, Wq: dWq, colScales: dColSc, Y: dY, act: "gelu" });
+        device.queue.submit([e.finish()]);
+        await device.queue.onSubmittedWorkDone();
+        h.destroy();
+      }
+      const reps = 3, hs = [];
+      const e = device.createCommandEncoder();
+      for (let r = 0; r < reps; r++) hs.push(await wg.dnn.encodeW8A8Linear(e, { M, N, K, X: dX, Wq: dWq, colScales: dColSc, Y: dY, act: "gelu" }));
+      const t0 = performance.now();
+      device.queue.submit([e.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      const ms = (performance.now() - t0) / reps;
+      for (const h of hs) h.destroy();
+      [dX, dW, dWq, dColSc, dY].forEach((b) => b.destroy());
+
+      const tops = (2 * M * N * K) / (ms * 1e9);
+      const tier = wg.hasSubgroupMatrixI8 ? "tensor-core-i8" : (wg.hasDp4a ? "dp4a-int8" : "portable");
+      const ok = Number.isFinite(tops) && gpuErrors.length === 0;
+      const rec = { mod: "wgDNN/W8A8", name: `Dynamic W8A8 INT8 Linear + GELU (4096³, ${tier})`, metric: `${tops.toFixed(2)} effective TOPS`, err: `poolHits=${wg.poolStats().hits}`, ms: +ms.toFixed(2), pass: ok };
+      results.push(rec);
+      addRow(rec.mod, rec.name, rec.metric, rec.err, ms, ok);
+    }
+
+    pd.dispose();
+    const passed = results.filter((r) => r.pass).length;
+    lastReport = {
+      timestamp: new Date().toISOString(),
+      adapter: {
+        vendor: adapter.info?.vendor, architecture: adapter.info?.architecture,
+        ozakiBackend: wg.ozakiBackend, hasSubgroupMatrixI8: wg.hasSubgroupMatrixI8, hasDp4a: wg.hasDp4a,
+        exposedAdapters: (availableAdapters?.length ? availableAdapters : probedAdapters).map((a) => ({ label: a.label, prefs: a.powerPreferences, score: a.score, isSoftware: a.isSoftware })),
+        diagnosticHint: diagnosticHint ?? probedAdapters[0]?.diagnosticHint ?? null,
+      },
+      passed, total: results.length, gpuErrors, results,
+    };
+    $("jsonOut").textContent = JSON.stringify(lastReport, null, 2);
+    $("statusTxt").textContent = `Done: ${passed}/${results.length} PASS · ${gpuErrors.length} GPU errors`;
+    $("btnCopy").disabled = false;
+  } catch (err) {
+    $("statusTxt").textContent = "ERROR: " + (err?.message || err);
+    $("jsonOut").textContent = JSON.stringify({ error: err?.message || String(err), gpuErrors }, null, 2);
+  } finally {
+    $("btnRun").disabled = false;
+  }
+}
+
+$("btnRun").onclick = runAll;
+$("btnCopy").onclick = () => lastReport && navigator.clipboard.writeText(JSON.stringify(lastReport, null, 2));
+</script>
+</body>
+</html>

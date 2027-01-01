@@ -25,6 +25,7 @@ pub mod core {
     pub const RADIX_SORT_U32: &str = include_str!("../shaders/core/radix_sort_u32.wgsl");
     pub const THRUST_OPS: &str = include_str!("../shaders/core/thrust_ops.wgsl");
     pub const ARRAY_OPS: &str = include_str!("../shaders/core/array_ops.wgsl");
+    pub const DATAFRAME_OPS: &str = include_str!("../shaders/core/dataframe_ops.wgsl");
 
     /// Compose `df64.wgsl` library with any downstream `df64` shader body.
     pub fn compose_df64(body: &str) -> String {
@@ -109,6 +110,7 @@ pub mod solver {
     pub const SYEVJ_32: &str = include_str!("../shaders/solver/syevj_32.wgsl");
     pub const GESVDJ_32: &str = include_str!("../shaders/solver/gesvdj_32.wgsl");
     pub const SOLVER_EXTENDED: &str = include_str!("../shaders/solver/solver_extended.wgsl");
+    pub const SOLVER_F64_BODY: &str = include_str!("../shaders/solver/solver_f64.wgsl");
 }
 
 /// `wgSPARSE` (`cuSPARSE` + iterative solvers + deadlock-free level-sets) WGSL sources.
@@ -165,6 +167,7 @@ pub mod dnn {
     pub const FLASH_ATTENTION_F16: &str = include_str!("../shaders/dnn/flash_attention_f16.wgsl");
     pub const DNN_TRAINING: &str = include_str!("../shaders/dnn/dnn_training.wgsl");
     pub const ROPE_KV: &str = include_str!("../shaders/dnn/rope_kv.wgsl");
+    pub const W8A8_LINEAR: &str = include_str!("../shaders/dnn/w8a8_linear.wgsl");
 }
 
 /// `wgGRAPH` (`cuGraph` pillar: Frontier BFS, Weighted SSSP, PageRank, Shiloach-Vishkin CC, Triangles, LPA, k-Core, Katz, CSR Transpose).
@@ -741,6 +744,7 @@ mod tests {
         let tf72_lib = core::compose_df64(core::TF72_LIB);
         let tf72_ops = core::compose_tf72(core::TF72_OPS_BODY);
         let soft_f64_ops = core::compose_soft_f64(core::SOFT_F64_OPS_BODY);
+        let solver_f64 = core::compose_soft_f64(solver::SOLVER_F64_BODY);
         let orbital_fit = core::compose_df64(demos::ORBITAL_FIT_BODY);
         let fft_1d_df64 = core::compose_df64(fft::FFT_1D_DF64_BODY);
         let tensor_reduce = core::compose_df64(tensor::TENSOR_REDUCE_BODY);
@@ -777,6 +781,7 @@ mod tests {
             ("core/radix_sort_u32", core::RADIX_SORT_U32),
             ("core/thrust_ops", core::THRUST_OPS),
             ("core/array_ops", core::ARRAY_OPS),
+            ("core/dataframe_ops", core::DATAFRAME_OPS),
             ("blas/level1_vec", blas::LEVEL1_VEC),
             ("blas/level2_gemv_ger", blas::LEVEL2_GEMV_GER),
             ("blas/blas_extended", blas::BLAS_EXTENDED),
@@ -806,6 +811,7 @@ mod tests {
             ("solver/syevj_32", solver::SYEVJ_32),
             ("solver/gesvdj_32", solver::GESVDJ_32),
             ("solver/solver_extended", solver::SOLVER_EXTENDED),
+            ("solver/solver_f64", &solver_f64),
             ("sparse/spmv_csr", sparse::SPMV_CSR),
             ("sparse/spmv_sell", sparse::SPMV_SELL),
             ("sparse/spmm_csr", sparse::SPMM_CSR),
@@ -842,6 +848,7 @@ mod tests {
             ("dnn/flash_attention_f16", dnn::FLASH_ATTENTION_F16),
             ("dnn/dnn_training", dnn::DNN_TRAINING),
             ("dnn/rope_kv", dnn::ROPE_KV),
+            ("dnn/w8a8_linear", dnn::W8A8_LINEAR),
             ("graph/graph_traverse", graph::GRAPH_TRAVERSE),
             ("graph/graph_extended", graph::GRAPH_EXTENDED),
             ("spatial/lbvh_knn", spatial::LBVH_KNN),
@@ -860,7 +867,7 @@ mod tests {
             ("demos/fft_spectral_lab", demos::FFT_SPECTRAL_LAB),
             ("demos/fft_spectral_render", demos::FFT_SPECTRAL_RENDER),
         ];
-        assert_eq!(all.len(), 91); // 91 Naga-validated modules + 2 Chrome-only experimental subgroup_matrix (f16 + i8) + 6 shared libraries = 99 .wgsl files
+        assert_eq!(all.len(), 94); // 94 Naga-validated modules + 2 Chrome-only experimental subgroup_matrix (f16 + i8) + 6 shared libraries = 102 .wgsl files
 
         for (name, src) in all {
             validate_wgsl(name, src);

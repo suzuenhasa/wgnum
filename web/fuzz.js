@@ -24,6 +24,7 @@ import {
 import { createRng, gen, checkProperty } from "/sdk/propcheck.js";
 import { createNp } from "/sdk/np.js";
 import { createScipy } from "/sdk/scipy.js";
+import { createPd } from "/sdk/pd.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -1850,6 +1851,310 @@ function buildProperties(device, wg, { injectFault = false } = {}) {
         }
       },
     },
+
+    // 17. Hardware W8A8 Quantized INT8 Linear & 3-Tier encodeIgemm Parity
+    {
+      id: "blas_w8a8_linear",
+      pillar: "wgBLAS/DNN",
+      name: "W8A8 INT8 Linear (Row/Col Quant + encodeIgemm TC/DP4A/Portable + Bias/Act)",
+      gen: gen.record({
+        M: gen.int(7, 45),
+        N: gen.int(7, 45),
+        K: gen.int(8, 64),
+        act: gen.oneOf(["none", "relu", "gelu", "silu"]),
+        seed: gen.int(1, 1000000),
+      }),
+      async prop({ M, N, K, act, seed }) {
+        const r = createRng(seed);
+        const K4 = Math.ceil(K / 4);
+        const X = new Float32Array(M * K);
+        const W = new Float32Array(K * N);
+        const bias = new Float32Array(N);
+        for (let i = 0; i < X.length; i++) X[i] = r.f64() * 2 - 1;
+        for (let i = 0; i < W.length; i++) W[i] = r.f64() * 2 - 1;
+        for (let i = 0; i < N; i++) bias[i] = (r.f64() * 2 - 1) * 0.25;
+
+        const dX = mkBuf(device, X), dW = mkBuf(device, W), dBias = mkBuf(device, bias);
+        const dXq = mkEmpty(device, M * K4 * 4), dRowSc = mkEmpty(device, M * 4);
+        const dWq = mkEmpty(device, K4 * N * 4), dColSc = mkEmpty(device, N * 4);
+        const dCport = mkEmpty(device, M * N * 4), dCfast = mkEmpty(device, M * N * 4);
+        const dY = mkEmpty(device, M * N * 4);
+
+        const enc = device.createCommandEncoder();
+        const hs = [
+          await wg.dnn.encodeQuantizeRowwiseI8(enc, { M, K, input: dX, outPacked: dXq, outScales: dRowSc }),
+          await wg.dnn.encodeQuantizeColwiseI8(enc, { K, N, input: dW, outPacked: dWq, outScales: dColSc }),
+          await wg.blas.encodeIgemm(enc, { M, N, K4, A: dXq, B: dWq, C: dCport, backend: "portable" }),
+          await wg.blas.encodeIgemm(enc, { M, N, K4, A: dXq, B: dWq, C: dCfast }),
+          await wg.dnn.encodeW8A8Linear(enc, { M, N, K, X: dX, Wq: dWq, colScales: dColSc, Y: dY, bias: dBias, act }),
+        ];
+        device.queue.submit([enc.finish()]);
+        const [cPort, cFast, yOut, rSc, cSc] = await Promise.all([
+          readBuf(device, dCport, Int32Array, M * N),
+          readBuf(device, dCfast, Int32Array, M * N),
+          readBuf(device, dY, Float32Array, M * N),
+          readBuf(device, dRowSc, Float32Array, M),
+          readBuf(device, dColSc, Float32Array, N),
+        ]);
+        [...hs, dX, dW, dBias, dXq, dRowSc, dWq, dColSc, dCport, dCfast, dY].forEach((b) => b.destroy());
+
+        // 1. Exact bit-for-bit equality between portable & hardware TC/DP4A encodeIgemm!
+        for (let i = 0; i < M * N; i++) {
+          if (cPort[i] !== cFast[i]) {
+            return { pass: false, reason: `encodeIgemm mismatch at [${i}] (${M}x${N}x${K}): port=${cPort[i]} fast=${cFast[i]}` };
+          }
+        }
+        // 2. Exact match of W8A8 dequant + bias + activation against CPU reference
+        const actFn = (v) => {
+          if (act === "relu") return Math.max(0, v);
+          if (act === "gelu") return 0.5 * v * (1 + Math.tanh(0.7978845608 * (v + 0.044715 * v * v * v)));
+          if (act === "silu") return v / (1 + Math.exp(-v));
+          return v;
+        };
+        let err2 = 0, ref2 = 0;
+        for (let m = 0; m < M; m++) {
+          for (let n = 0; n < N; n++) {
+            const ref = actFn(cFast[m * N + n] * rSc[m] * cSc[n] + bias[n]);
+            const got = yOut[m * N + n];
+            err2 += (got - ref) ** 2; ref2 += ref * ref;
+          }
+        }
+        const relY = Math.sqrt(err2 / Math.max(ref2, 1e-12));
+        if (!Number.isFinite(relY) || relY > 2e-5) {
+          return { pass: false, reason: `encodeW8A8Linear(${M}x${N}x${K}, ${act}) relErr=${relY.toExponential(2)}` };
+        }
+        return { pass: true, metric: `igemm=0-diff · w8a8(${act})=${relY.toExponential(1)}` };
+      },
+    },
+
+    // 18. Blocked IEEE-754 f64 Dense Solvers (Cholesky, LU Solve, QR) & f64 Einsum
+    {
+      id: "solver_f64_blocked",
+      pillar: "wgSOLVER/f64",
+      name: "Blocked IEEE-754 f64 Cholesky, LU Solve, QR & 3D f64 Einsum (Ozaki-Accelerated)",
+      gen: gen.record({
+        N: gen.int(8, 52),
+        nrhs: gen.int(1, 4),
+        seed: gen.int(1, 1000000),
+      }),
+      async prop({ N, nrhs, seed }) {
+        const r = createRng(seed);
+        const np = await createNp(wg, { shaderBaseUrl: "/shaders", maxPoolBytes: 64 * 1024 * 1024 });
+        try {
+          // Build well-conditioned SPD + general nonsymmetric Float64 matrices
+          const Mhost = new Float64Array(N * N);
+          const Ghost = new Float64Array(N * N);
+          const Bhost = new Float64Array(N * nrhs);
+          for (let i = 0; i < N * N; i++) {
+            Mhost[i] = r.f64() * 2 - 1;
+            Ghost[i] = r.f64() * 2 - 1;
+          }
+          const SPD = new Float64Array(N * N);
+          for (let i = 0; i < N; i++) {
+            Ghost[i * N + i] += N * 0.6 + 2.0;
+            for (let j = 0; j < N; j++) {
+              let s = 0;
+              for (let k = 0; k < N; k++) s += Mhost[i * N + k] * Mhost[j * N + k];
+              SPD[i * N + j] = s + (i === j ? N * 0.5 + 1.0 : 0);
+            }
+          }
+          for (let i = 0; i < Bhost.length; i++) Bhost[i] = r.f64() * 2 - 1;
+
+          const baseArrays = np.memory().numArrays;
+          const res = await np.tidy(async () => {
+            const A_spd = np.array(SPD, [N, N], { dtype: "f64" });
+            const A_gen = np.array(Ghost, [N, N], { dtype: "f64" });
+            const B = np.array(Bhost, [N, nrhs], { dtype: "f64" });
+
+            const L = await np.linalg.cholesky(A_spd);
+            const X = await np.linalg.solve(A_gen, B);
+            const { Q, R } = await np.linalg.qr(A_gen);
+
+            // 3D f64 einsum: "bij,bkj->bik"
+            const eA = new Float64Array(2 * 6 * 5), eB = new Float64Array(2 * 4 * 5);
+            for (let i = 0; i < eA.length; i++) eA[i] = r.f64() * 2 - 1;
+            for (let i = 0; i < eB.length; i++) eB[i] = r.f64() * 2 - 1;
+            const gEA = np.array(eA, [2, 6, 5], { dtype: "f64" });
+            const gEB = np.array(eB, [2, 4, 5], { dtype: "f64" });
+            const gEC = np.einsum("bij,bkj->bik", gEA, gEB);
+
+            return {
+              L: await L.toArray(),
+              X: await X.toArray(),
+              Q: await Q.toArray(),
+              R: await R.toArray(),
+              eC: await gEC.toArray(),
+              eA, eB,
+            };
+          });
+          if (np.memory().numArrays !== baseArrays) {
+            return { pass: false, reason: `f64 solver tidy() leaked ${np.memory().numArrays - baseArrays} arrays` };
+          }
+
+          // Verify Cholesky ||L L^T - SPD|| / ||SPD||
+          let cErr2 = 0, cRef2 = 0;
+          for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+            let s = 0;
+            for (let k = 0; k <= Math.min(i, j); k++) s += res.L[i * N + k] * res.L[j * N + k];
+            cErr2 += (s - SPD[i * N + j]) ** 2; cRef2 += SPD[i * N + j] ** 2;
+          }
+          const cholRel = Math.sqrt(cErr2 / cRef2);
+
+          // Verify LU Solve ||G X - B|| / ||B||
+          let sErr2 = 0, sRef2 = 0;
+          for (let i = 0; i < N; i++) for (let c = 0; c < nrhs; c++) {
+            let s = 0;
+            for (let k = 0; k < N; k++) s += Ghost[i * N + k] * res.X[k * nrhs + c];
+            sErr2 += (s - Bhost[i * nrhs + c]) ** 2; sRef2 += Bhost[i * nrhs + c] ** 2;
+          }
+          const luRel = Math.sqrt(sErr2 / sRef2);
+
+          // Verify QR ||Q R - G|| / ||G|| and ||Q^T Q - I||
+          let qErr2 = 0, qRef2 = 0, orthMax = 0;
+          for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
+            let s = 0, qtq = 0;
+            for (let k = 0; k < N; k++) {
+              s += res.Q[i * N + k] * res.R[k * N + j];
+              qtq += res.Q[k * N + i] * res.Q[k * N + j];
+            }
+            qErr2 += (s - Ghost[i * N + j]) ** 2; qRef2 += Ghost[i * N + j] ** 2;
+            orthMax = Math.max(orthMax, Math.abs(qtq - (i === j ? 1 : 0)));
+          }
+          const qrRel = Math.sqrt(qErr2 / qRef2);
+
+          // Verify 3D f64 einsum
+          let eErr2 = 0, eRef2 = 0;
+          for (let b = 0; b < 2; b++) for (let i = 0; i < 6; i++) for (let k = 0; k < 4; k++) {
+            let s = 0;
+            for (let j = 0; j < 5; j++) s += res.eA[(b * 6 + i) * 5 + j] * res.eB[(b * 4 + k) * 5 + j];
+            const got = res.eC[(b * 6 + i) * 4 + k];
+            eErr2 += (got - s) ** 2; eRef2 += s * s;
+          }
+          const einRel = Math.sqrt(eErr2 / Math.max(eRef2, 1e-30));
+
+          if (!Number.isFinite(cholRel) || cholRel > 1e-12) return { pass: false, reason: `f64 cholesky(N=${N}) rel=${cholRel.toExponential(2)}` };
+          if (!Number.isFinite(luRel) || luRel > 1e-11) return { pass: false, reason: `f64 solve(N=${N}) rel=${luRel.toExponential(2)}` };
+          if (!Number.isFinite(qrRel) || qrRel > 1e-12 || orthMax > 1e-12) return { pass: false, reason: `f64 qr(N=${N}) rel=${qrRel.toExponential(2)} orth=${orthMax.toExponential(2)}` };
+          if (!Number.isFinite(einRel) || einRel > 1e-13) return { pass: false, reason: `f64 einsum rel=${einRel.toExponential(2)}` };
+          return { pass: true, metric: `N=${N} chol=${cholRel.toExponential(1)} lu=${luRel.toExponential(1)} qr=${qrRel.toExponential(1)} ein=${einRel.toExponential(1)}` };
+        } finally {
+          np.dispose();
+        }
+      },
+    },
+
+    // 19. GPU-Accelerated @suzuenhasa/wgnum/pd DataFrame Engine (Filter, Sort, GroupBy, Join, Rolling, Corr)
+    {
+      id: "pd_dataframe_gpu",
+      pillar: "PD/Tabular",
+      name: "wgnum/pd GPU DataFrame: Filter, Sort, GroupBy Agg, Sort-Merge Join, Rolling & Corr",
+      gen: gen.record({
+        nRows: gen.int(16, 128),
+        nGroups: gen.int(2, 8),
+        win: gen.int(2, 7),
+        seed: gen.int(1, 1000000),
+      }),
+      async prop({ nRows, nGroups, win, seed }) {
+        const r = createRng(seed);
+        const pd = await createPd(wg, { shaderBaseUrl: "/shaders", maxPoolBytes: 64 * 1024 * 1024 });
+        try {
+          const cats = Array.from({ length: nGroups }, (_, i) => `G${String.fromCharCode(65 + i)}`);
+          const gCol = [], vCol = new Float32Array(nRows), wCol = new Float32Array(nRows);
+          for (let i = 0; i < nRows; i++) {
+            gCol.push(cats[r.int(0, nGroups - 1)]);
+            vCol[i] = Math.fround((r.f64() * 200) - 50);
+            wCol[i] = Math.fround(r.f64() * 10 + 1);
+          }
+          const rightCats = cats.slice(0, Math.max(1, nGroups - 1));
+          const rightMult = Float32Array.from(rightCats, (_, i) => i + 1.5);
+
+          const out = await pd.tidy(async () => {
+            const df = pd.DataFrame({ grp: gCol, val: vCol, wt: wCol });
+            const right = pd.DataFrame({ grp: rightCats, mult: rightMult });
+
+            // 1. Filter (val > 25 && grp !== "GA")
+            const fdf = await df.filter((d) => d.col("val").gt(25).and(d.col("grp").ne("GA")));
+            const fRecs = await fdf.toRecords();
+
+            // 2. Sort descending by val
+            const sdf = await df.sortValues("val", { ascending: false });
+            const sVals = await sdf.col("val").toArray();
+
+            // 3. GPU GroupBy sum + mean + max + count
+            const gb = await df.groupby("grp").agg({ val: ["sum", "mean", "max", "count"] });
+            const gbRecs = await gb.toRecords();
+
+            // 4. GPU Sort-Merge Join (inner & left)
+            const jInner = await df.merge(right, { on: "grp", how: "inner" });
+            const jLeft = await df.merge(right, { on: "grp", how: "left" });
+            const jiRecs = await jInner.toRecords();
+            const jlRecs = await jLeft.toRecords();
+
+            // 5. Rolling mean
+            const roll = await df.col("val").rolling(win).mean().toArray();
+            return { fRecs, sVals, gbRecs, jiRecs, jlRecs, roll };
+          });
+
+          if (pd.memory().numDataFrames !== 0 || pd.memory().numArrays !== 0) {
+            return { pass: false, reason: `pd.tidy() leaked ${JSON.stringify(pd.memory())}` };
+          }
+
+          // Verify filter count & predicate against CPU
+          let expFilt = 0;
+          for (let i = 0; i < nRows; i++) if (vCol[i] > 25 && gCol[i] !== "GA") expFilt++;
+          if (out.fRecs.length !== expFilt) return { pass: false, reason: `filter rows got=${out.fRecs.length} ref=${expFilt}` };
+
+          // Verify descending sort order
+          for (let i = 1; i < out.sVals.length; i++) {
+            if (out.sVals[i] > out.sVals[i - 1]) return { pass: false, reason: `sortValues desc violation at ${i}` };
+          }
+
+          // Verify GroupBy sum/mean/max/count against CPU
+          const refGrp = new Map();
+          for (let i = 0; i < nRows; i++) {
+            let e = refGrp.get(gCol[i]);
+            if (!e) { e = { sum: 0, max: -Infinity, cnt: 0 }; refGrp.set(gCol[i], e); }
+            e.sum += vCol[i]; e.max = Math.max(e.max, vCol[i]); e.cnt++;
+          }
+          if (out.gbRecs.length !== refGrp.size) return { pass: false, reason: `groupby groups got=${out.gbRecs.length} ref=${refGrp.size}` };
+          let gbMaxErr = 0;
+          for (const rec of out.gbRecs) {
+            const ref = refGrp.get(rec.grp);
+            if (!ref || Math.round(rec.val_count) !== ref.cnt) return { pass: false, reason: `groupby count mismatch for ${rec.grp}` };
+            gbMaxErr = Math.max(gbMaxErr, Math.abs(rec.val_sum - ref.sum) / Math.max(1, Math.abs(ref.sum)));
+            gbMaxErr = Math.max(gbMaxErr, Math.abs(rec.val_mean - ref.sum / ref.cnt) / Math.max(1, Math.abs(ref.sum / ref.cnt)));
+          }
+          if (gbMaxErr > 1e-4) return { pass: false, reason: `groupby relErr=${gbMaxErr.toExponential(2)}` };
+
+          // Verify inner & left sort-merge joins
+          const rSet = new Map(rightCats.map((c, i) => [c, rightMult[i]]));
+          let expInner = 0;
+          for (let i = 0; i < nRows; i++) if (rSet.has(gCol[i])) expInner++;
+          if (out.jiRecs.length !== expInner) return { pass: false, reason: `inner join rows got=${out.jiRecs.length} ref=${expInner}` };
+          if (out.jlRecs.length !== nRows) return { pass: false, reason: `left join rows got=${out.jlRecs.length} ref=${nRows}` };
+          for (const rec of out.jlRecs) {
+            const expM = rSet.get(rec.grp);
+            if (expM === undefined) { if (!Number.isNaN(rec.mult)) return { pass: false, reason: `left join unmatched row expected NaN, got ${rec.mult}` }; }
+            else if (Math.abs(rec.mult - expM) > 1e-5) return { pass: false, reason: `left join mult mismatch got=${rec.mult} ref=${expM}` };
+          }
+
+          // Verify rolling mean
+          let rollErr = 0;
+          for (let i = 0; i < nRows; i++) {
+            if (i < win - 1) { if (!Number.isNaN(out.roll[i])) return { pass: false, reason: `rolling[${i}] expected NaN` }; }
+            else {
+              let s = 0;
+              for (let j = i - win + 1; j <= i; j++) s += vCol[j];
+              rollErr = Math.max(rollErr, Math.abs(out.roll[i] - s / win));
+            }
+          }
+          if (rollErr > 1e-3) return { pass: false, reason: `rolling mean err=${rollErr.toExponential(2)}` };
+          return { pass: true, metric: `0 leaks · rows=${nRows} gb=${gbMaxErr.toExponential(1)} inner=${expInner} roll=${rollErr.toExponential(1)}` };
+        } finally {
+          pd.dispose();
+        }
+      },
+    },
   ];
 }
 
@@ -1865,7 +2170,7 @@ async function ensureGpu() {
   adapter = res.adapter;
   device = res.device;
   const info = adapter.info ?? (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : {});
-  wg = createWgNum(device, { shaderBaseUrl: "/shaders", adapterInfo: info });
+  wg = createWgNum(device, { shaderBaseUrl: "/shaders", adapter, adapterInfo: info });
   caps = await wg.detectDf64Capabilities();
   adapterMeta = {
     vendor: info.vendor || "unknown",

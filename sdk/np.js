@@ -192,7 +192,7 @@ export class WgArray {
   }
 
   get buffer() {
-    if (this.disposed && !this._ctx._inFlush) throw new Error("WgArray has already been disposed");
+    if (this.disposed && this._ctx._inFlushDepth === 0) throw new Error("WgArray has already been disposed");
     if (this._bufRef.destroyed) throw new Error("Underlying GPUBuffer has been destroyed");
     return this._bufRef.buffer;
   }
@@ -331,6 +331,7 @@ function collectArrays(val, out) {
  * @param {{ shaderBaseUrl?: string, loadShaderText?: Function, seed?: bigint | number }} [opts]
  */
 export async function createNp(deviceOrWg = null, opts = {}) {
+  const maxPoolBytes = opts.maxPoolBytes ?? (512 * 1024 * 1024);
   let wg, device;
   if (!deviceOrWg) {
     const res = await requestOptimalDevice({ powerPreference: "high-performance" });
@@ -340,10 +341,14 @@ export async function createNp(deviceOrWg = null, opts = {}) {
       loadShaderText: opts.loadShaderText,
       adapter: res.adapter,
       adapterInfo: res.adapter?.info,
+      maxPoolBytes,
     });
   } else if (typeof deviceOrWg.getPipeline === "function" && deviceOrWg.device) {
     wg = deviceOrWg;
     device = wg.device;
+    if (opts.maxPoolBytes !== undefined || wg.pool.stats().maxPoolBytes === 0) {
+      wg.pool.setMaxBytes(maxPoolBytes);
+    }
   } else {
     device = deviceOrWg;
     wg = createWgNum(device, {
@@ -351,6 +356,7 @@ export async function createNp(deviceOrWg = null, opts = {}) {
       loadShaderText: opts.loadShaderText,
       adapter: opts.adapter,
       adapterInfo: opts.adapterInfo,
+      maxPoolBytes,
     });
   }
 
@@ -361,53 +367,18 @@ export async function createNp(deviceOrWg = null, opts = {}) {
   const inFlightPromises = new Set();
   let inFlightSubmits = 0;
   const df64TwiddleCache = new Map();
-  const bufferPool = new Map(); // bucketBytes -> Array<{ buffer: GPUBuffer, bucket: number }>
-  const poolLru = new Set();    // insertion-ordered LRU of pooled entries
-  const maxPoolBytes = opts.maxPoolBytes ?? (512 * 1024 * 1024);
-  let pooledBytes = 0;
-  let pooledCount = 0;
+  const pool = wg.pool;
   let rngSeed = BigInt(opts.seed ?? 20270101);
   let rngOffset = 0;
 
-  // TLSF 4-bit bucket sizing: exact powers of 2 up to 1 KiB, then <= 12.5% padding
-  // (prevents rfft [H, W/2+1] 64.03 MiB buffers from doubling to 128 MiB!).
-  function poolBucket(bytes) {
-    const minB = Math.max(256, (bytes + 3) & ~3);
-    if (minB <= 1024) {
-      let b = 256;
-      while (b < minB) b *= 2;
-      return b;
-    }
-    if (minB > 0x70000000) return minB;
-    const lz = Math.clz32(minB - 1);
-    const shift = Math.max(0, 28 - lz);
-    const mask = (1 << shift) - 1;
-    return ((minB + mask) & ~mask) >>> 0;
-  }
-
   function makeBufRef(bytes, label = undefined) {
-    const minSize = Math.max(16, (bytes + 3) & ~3);
-    const bucket = maxPoolBytes > 0 ? poolBucket(minSize) : minSize;
-    if (maxPoolBytes > 0) {
-      const list = bufferPool.get(bucket);
-      if (list && list.length > 0) {
-        const entry = list.pop();
-        poolLru.delete(entry);
-        pooledBytes -= bucket;
-        pooledCount--;
-        return { buffer: entry.buffer, bytes: bucket, refCount: 0, destroyed: false, poolable: true };
-      }
-    }
-    const buffer = device.createBuffer({ size: bucket, usage: storageUsage(), ...(label ? { label } : {}) });
-    return { buffer, bytes: bucket, refCount: 0, destroyed: false, poolable: maxPoolBytes > 0 };
+    const buffer = pool.acquire(bytes, storageUsage(), label);
+    const actualBytes = pool.bufferBytes(buffer);
+    return { buffer, bytes: actualBytes, refCount: 0, destroyed: false, poolable: pool.stats().maxPoolBytes > 0 };
   }
 
   function clearPool() {
-    for (const entry of poolLru) entry.buffer.destroy();
-    poolLru.clear();
-    bufferPool.clear();
-    pooledBytes = 0;
-    pooledCount = 0;
+    pool.clear();
   }
 
   function writeAligned(buffer, typedArr) {
@@ -438,31 +409,9 @@ export async function createNp(deviceOrWg = null, opts = {}) {
   function destroyBufRefNow(ref, forceDestroy = false) {
     if (ref.destroyed) return;
     ref.destroyed = true;
-    if (!forceDestroy && ref.poolable && ref.bytes <= maxPoolBytes) {
-      // Evict oldest LRU pooled buffers so workload switches never starve new bucket sizes!
-      while (pooledBytes + ref.bytes > maxPoolBytes && poolLru.size > 0) {
-        const oldest = poolLru.values().next().value;
-        poolLru.delete(oldest);
-        const oldList = bufferPool.get(oldest.bucket);
-        if (oldList) {
-          const idx = oldList.indexOf(oldest);
-          if (idx >= 0) oldList.splice(idx, 1);
-          if (oldList.length === 0) bufferPool.delete(oldest.bucket);
-        }
-        oldest.buffer.destroy();
-        pooledBytes -= oldest.bucket;
-        pooledCount--;
-      }
-      if (pooledBytes + ref.bytes <= maxPoolBytes) {
-        const entry = { buffer: ref.buffer, bucket: ref.bytes };
-        let list = bufferPool.get(ref.bytes);
-        if (!list) { list = []; bufferPool.set(ref.bytes, list); }
-        list.push(entry);
-        poolLru.add(entry);
-        pooledBytes += ref.bytes;
-        pooledCount++;
-        return;
-      }
+    if (ref.poolable) {
+      pool.release(ref.buffer, forceDestroy);
+      return;
     }
     ref.buffer.destroy();
   }
@@ -470,7 +419,7 @@ export async function createNp(deviceOrWg = null, opts = {}) {
   const ctx = {
     wg,
     device,
-    _inFlush: false,
+    _inFlushDepth: 0,
     _track(arr) {
       liveArrays.add(arr);
       if (scopeStack.length > 0) scopeStack[scopeStack.length - 1].add(arr);
@@ -532,37 +481,57 @@ export async function createNp(deviceOrWg = null, opts = {}) {
     }
   }
 
+  let encodeLock = Promise.resolve();
+  function withEncodeLock(fn) {
+    const next = encodeLock.then(fn, fn);
+    encodeLock = next.catch(() => {});
+    return next;
+  }
+
   /**
    * Non-blocking GPU submit: encodes & dispatches all queued operations in ONE command encoder
    * WITHOUT stalling JS on `onSubmittedWorkDone()`! Pooled temporaries recycle asynchronously
    * as soon as the GPU finishes — ideal for zero-stall real-time animation & simulation loops.
    */
   async function submit() {
-    if (pendingOps.length === 0) {
-      if (inFlightSubmits === 0) {
-        for (const ref of deferredDestroyBufs) destroyBufRefNow(ref);
-        deferredDestroyBufs.clear();
-      }
-      return;
-    }
-    const batch = pendingOps.splice(0, pendingOps.length);
-    const handles = [];
-    const enc = device.createCommandEncoder();
-    ctx._inFlush = true;
+    inFlightSubmits++;
+    let batch = null, handles = null;
     try {
-      for (const op of batch) {
-        const h = await op.fn(enc);
-        if (h) handles.push(h);
+      const res = await withEncodeLock(async () => {
+        if (pendingOps.length === 0) return null;
+        const b = pendingOps.splice(0, pendingOps.length);
+        const hList = [];
+        const enc = device.createCommandEncoder();
+        ctx._inFlushDepth++;
+        try {
+          for (const op of b) {
+            const h = await op.fn(enc);
+            if (h) hList.push(h);
+          }
+          device.queue.submit([enc.finish()]);
+          return { b, hList };
+        } catch (err) {
+          releaseBatch(b, hList);
+          throw err;
+        } finally {
+          ctx._inFlushDepth--;
+        }
+      });
+      if (!res) {
+        inFlightSubmits--;
+        if (pendingOps.length === 0 && inFlightSubmits === 0) {
+          for (const ref of deferredDestroyBufs) destroyBufRefNow(ref);
+          deferredDestroyBufs.clear();
+        }
+        return;
       }
-      ctx._inFlush = false;
-      device.queue.submit([enc.finish()]);
+      batch = res.b;
+      handles = res.hList;
     } catch (err) {
-      ctx._inFlush = false;
-      releaseBatch(batch, handles);
+      inFlightSubmits--;
       throw err;
     }
     if (typeof device.queue.onSubmittedWorkDone === "function") {
-      inFlightSubmits++;
       let done;
       done = Promise.resolve(device.queue.onSubmittedWorkDone()).finally(() => {
         inFlightSubmits--;
@@ -571,6 +540,7 @@ export async function createNp(deviceOrWg = null, opts = {}) {
       });
       inFlightPromises.add(done);
     } else {
+      inFlightSubmits--;
       releaseBatch(batch, handles);
     }
   }
@@ -590,26 +560,31 @@ export async function createNp(deviceOrWg = null, opts = {}) {
   /** Single-fence flush + readback: appends staging copy onto the SAME CommandEncoder! */
   async function flushAndRead(buffer, bytes) {
     const copyBytes = Math.max(4, (bytes + 3) & ~3);
-    const batch = pendingOps.splice(0, pendingOps.length);
-    const handles = [];
     const staging = device.createBuffer({ size: Math.max(16, copyBytes), usage: mapReadUsage() });
-    const enc = device.createCommandEncoder();
     inFlightSubmits++;
-    ctx._inFlush = true;
+    let batch = [];
+    let handles = [];
     try {
-      for (const op of batch) {
-        const h = await op.fn(enc);
-        if (h) handles.push(h);
-      }
-      ctx._inFlush = false;
-      enc.copyBufferToBuffer(buffer, 0, staging, 0, copyBytes);
-      device.queue.submit([enc.finish()]);
+      await withEncodeLock(async () => {
+        batch = pendingOps.splice(0, pendingOps.length);
+        const enc = device.createCommandEncoder();
+        ctx._inFlushDepth++;
+        try {
+          for (const op of batch) {
+            const h = await op.fn(enc);
+            if (h) handles.push(h);
+          }
+          enc.copyBufferToBuffer(buffer, 0, staging, 0, copyBytes);
+          device.queue.submit([enc.finish()]);
+        } finally {
+          ctx._inFlushDepth--;
+        }
+      });
       await staging.mapAsync(typeof GPUMapMode !== "undefined" ? GPUMapMode.READ : 1);
       const slice = staging.getMappedRange().slice(0, bytes);
       staging.unmap();
       return slice;
     } finally {
-      ctx._inFlush = false;
       staging.destroy();
       inFlightSubmits--;
       releaseBatch(batch, handles);
@@ -679,12 +654,13 @@ export async function createNp(deviceOrWg = null, opts = {}) {
         numBytes += a._bufRef.bytes;
       }
     }
+    const pStats = pool.stats();
     return {
       numArrays: liveArrays.size,
       numBuffers: seen.size,
       numBytes,
-      pooledBuffers: pooledCount,
-      pooledBytes,
+      pooledBuffers: pStats.pooledBuffers,
+      pooledBytes: pStats.pooledBytes,
       pendingOps: pendingOps.length,
     };
   }
@@ -802,7 +778,10 @@ export async function createNp(deviceOrWg = null, opts = {}) {
     return array(vals, [num], { dtype });
   }
 
-  function eye(N, M = N, k = 0, { dtype = "f32" } = {}) {
+  function eye(N, M = N, k = 0, opts = {}) {
+    if (typeof M === "object" && M !== null) { opts = M; M = N; k = 0; }
+    else if (typeof k === "object" && k !== null) { opts = k; k = 0; }
+    const dtype = opts.dtype ?? "f32";
     if (dtype === "f32") {
       const out = ctx._alloc([N, M], "f32");
       ctx._enqueue((enc) => wg.core.encodeEyeF32(enc, { rows: N, cols: M, k, output: out.buffer }), [out]);
@@ -841,16 +820,32 @@ export async function createNp(deviceOrWg = null, opts = {}) {
   }
 
   function tril(a, k = 0) {
-    if (a.ndim !== 2 || a.dtype !== "f32") throw new RangeError("tril expects a 2D f32 array");
+    if (a.ndim !== 2) throw new RangeError("tril expects a 2D array");
     const [rows, cols] = a.shape;
+    if (a.dtype === "f64" && k === 0) {
+      const out = ctx._alloc([rows, cols], "f64");
+      ctx._enqueue((enc) => wg.solver.encodeDsubmatrixCopy(enc, {
+        rows, cols, src: a.buffer, dst: out.buffer, lowerOnly: true, zeroOutside: true,
+      }), [a, out]);
+      return out;
+    }
+    if (a.dtype !== "f32") throw new RangeError("tril expects a 2D f32 (or f64 with k=0) array");
     const out = ctx._alloc([rows, cols], "f32");
     ctx._enqueue((enc) => wg.core.encodeDiagTriF32(enc, { op: 3, rows, cols, k, input: a.buffer, output: out.buffer }), [a, out]);
     return out;
   }
 
   function triu(a, k = 0) {
-    if (a.ndim !== 2 || a.dtype !== "f32") throw new RangeError("triu expects a 2D f32 array");
+    if (a.ndim !== 2) throw new RangeError("triu expects a 2D array");
     const [rows, cols] = a.shape;
+    if (a.dtype === "f64" && k === 0) {
+      const out = ctx._alloc([rows, cols], "f64");
+      ctx._enqueue((enc) => wg.solver.encodeDsubmatrixCopy(enc, {
+        rows, cols, src: a.buffer, dst: out.buffer, upperOnly: true, zeroOutside: true,
+      }), [a, out]);
+      return out;
+    }
+    if (a.dtype !== "f32") throw new RangeError("triu expects a 2D f32 (or f64 with k=0) array");
     const out = ctx._alloc([rows, cols], "f32");
     ctx._enqueue((enc) => wg.core.encodeDiagTriF32(enc, { op: 4, rows, cols, k, input: a.buffer, output: out.buffer }), [a, out]);
     return out;
@@ -1616,8 +1611,16 @@ export async function createNp(deviceOrWg = null, opts = {}) {
     return out;
   }
 
-  function einsum(expr, A, B, { alpha = 1.0, beta = 0.0 } = {}) {
-    if (A.dtype !== "f32" || B.dtype !== "f32") throw new TypeError("einsum requires f32 arrays");
+  function einsum(expr, A, B, { alpha = 1.0, beta = 0.0, mode = "ozaki", backend } = {}) {
+    if (A.dtype === "f64" && B.dtype === "f64") {
+      const plan = parseEinsumPlan(expr, A.shape, B.shape);
+      const out = ctx._alloc(plan.outShape, "f64");
+      ctx._enqueue((enc) => wg.tensor.encodeEinsumF64(enc, {
+        expr, shapeA: A.shape, shapeB: B.shape, A: A.buffer, B: B.buffer, C: out.buffer, alpha, beta, mode, backend,
+      }), [A, B, out]);
+      return out;
+    }
+    if (A.dtype !== "f32" || B.dtype !== "f32") throw new TypeError("einsum requires matching f32 or f64 arrays");
     const plan = parseEinsumPlan(expr, A.shape, B.shape);
     const out = ctx._alloc(plan.outShape, "f32");
     ctx._enqueue((enc) => wg.tensor.encodeEinsum(enc, {
@@ -1629,9 +1632,23 @@ export async function createNp(deviceOrWg = null, opts = {}) {
   // ---------------- np.linalg ----------------
 
   const linalg = {
-    /** Lower-triangular Cholesky factor `L` such that `A = L @ L^T` (supports `"f32"`, batched `[B, 16, 16]`, & `"tf72"`!). */
-    async cholesky(A) {
+    /** Lower-triangular Cholesky factor `L` such that `A = L @ L^T` (supports `"f32"`, `"f64"` Ozaki-TC, batched `[B, 16, 16]`, & `"tf72"`!). */
+    async cholesky(A, { backend } = {}) {
       await flush();
+      if (A.dtype === "f64") {
+        if (A.ndim !== 2 || A.shape[0] !== A.shape[1]) throw new RangeError("cholesky (f64) requires a square 2D matrix");
+        const N = A.shape[0];
+        const work = copy(A);
+        const info = ctx._alloc([1], "u32");
+        ctx._enqueue((enc) => wg.solver.encodeBlockedDpotrf(enc, { N, A: work.buffer, info: info.buffer, backend }), [work, info]);
+        await flush();
+        const code = await info.item();
+        info.dispose();
+        if (code !== 0) { work.dispose(); throw new Error(`linalg.cholesky (f64): matrix is not positive definite (info=${code})`); }
+        const L = tril(work, 0);
+        work.dispose();
+        return L;
+      }
       if (A.dtype === "tf72") {
         if (A.ndim !== 2 || A.shape[0] !== A.shape[1] || A.shape[0] > 32) {
           throw new RangeError("tf72 cholesky requires square matrix with N <= 32");
@@ -1673,14 +1690,23 @@ export async function createNp(deviceOrWg = null, opts = {}) {
       return L;
     },
 
-    /** General linear solve `A @ X = B` (`A`: `[N, N]`, `B`: `[N]` or `[N, nrhs]`; supports `f32` + `df64` refinement, and `tf72` SPD for `N <= 32`!). */
-    async solve(A, b, { refineIters = 0 } = {}) {
+    /** General linear solve `A @ X = B` (`A`: `[N, N]`, `B`: `[N]` or `[N, nrhs]`; supports `f32`, full IEEE-754 `f64` Ozaki-TC, & `tf72` SPD!). */
+    async solve(A, b, { refineIters = 0, spd = false, backend } = {}) {
       await flush();
       if (A.ndim !== 2 || A.shape[0] !== A.shape[1]) throw new RangeError("linalg.solve: A must be square 2D");
       const N = A.shape[0];
       const is1D = b.ndim === 1;
       const nrhs = is1D ? 1 : b.shape[1];
       if (b.shape[0] !== N) throw new RangeError(`linalg.solve: shape mismatch A[${N},${N}] vs b[${b.shape}]`);
+
+      if (A.dtype === "f64" && b.dtype === "f64") {
+        const X = ctx._alloc(is1D ? [N] : [N, nrhs], "f64");
+        const { info } = spd
+          ? await wg.solver.solveCholeskyF64({ N, A: A.buffer, B: b.buffer, X: X.buffer, nrhs, backend })
+          : await wg.solver.solveLuF64({ N, A: A.buffer, B: b.buffer, X: X.buffer, nrhs, backend });
+        if (info !== 0) { X.dispose(); throw new Error(`linalg.solve (f64): singular/non-SPD matrix (info=${info})`); }
+        return X;
+      }
 
       if (A.dtype === "tf72" && b.dtype === "tf72") {
         if (!is1D || N > 32) throw new RangeError("tf72 solve currently supports 1D RHS with N <= 32");
@@ -1701,10 +1727,10 @@ export async function createNp(deviceOrWg = null, opts = {}) {
       return X;
     },
 
-    /** Matrix inverse `A^{-1}` via blocked LU + partial pivoting. */
+    /** Matrix inverse `A^{-1}` via blocked LU + partial pivoting (supports `"f32"` & `"f64"`!). */
     async inv(A, opts = {}) {
       if (A.ndim !== 2 || A.shape[0] !== A.shape[1]) throw new RangeError("linalg.inv: A must be square 2D");
-      const I = eye(A.shape[0]);
+      const I = eye(A.shape[0], A.shape[0], 0, { dtype: A.dtype === "f64" ? "f64" : "f32" });
       try {
         return await linalg.solve(A, I, opts);
       } finally {
@@ -1712,14 +1738,30 @@ export async function createNp(deviceOrWg = null, opts = {}) {
       }
     },
 
-    /** Sign and natural log of `|det(A)|` via blocked LU + partial pivoting. */
-    async slogdet(A) {
+    /** Sign and natural log of `|det(A)|` via blocked LU + partial pivoting (supports `"f32"` & `"f64"`!). */
+    async slogdet(A, { backend } = {}) {
       await flush();
       if (A.ndim !== 2 || A.shape[0] !== A.shape[1]) throw new RangeError("linalg.slogdet: A must be square 2D");
       const N = A.shape[0];
       const work = copy(A);
       const ipiv = ctx._alloc([N], "u32");
       const info = ctx._alloc([1], "u32");
+      if (A.dtype === "f64") {
+        ctx._enqueue((enc) => wg.solver.encodeBlockedDgetrf(enc, { N, A: work.buffer, ipiv: ipiv.buffer, info: info.buffer, backend }), [work, ipiv, info]);
+        await flush();
+        const [pivArr, luArr, code] = await Promise.all([ipiv.toArray(), work.toArray(), info.item()]);
+        work.dispose(); ipiv.dispose(); info.dispose();
+        if (code !== 0) return { sign: 0, logabsdet: -Infinity };
+        let sign = 1, logabs = 0;
+        for (let i = 0; i < N; i++) {
+          if (pivArr[i] !== i) sign = -sign;
+          const v = luArr[i * N + i];
+          if (v === 0) return { sign: 0, logabsdet: -Infinity };
+          if (v < 0) sign = -sign;
+          logabs += Math.log(Math.abs(v));
+        }
+        return { sign, logabsdet: logabs };
+      }
       ctx._enqueue((enc) => wg.solver.encodeBlockedGetrf(enc, { N, A: work.buffer, ipiv: ipiv.buffer, info: info.buffer }), [work, ipiv, info]);
       const d = diag(work, 0);
       await flush();
@@ -1739,16 +1781,30 @@ export async function createNp(deviceOrWg = null, opts = {}) {
     },
 
     /** Matrix determinant `det(A)`. */
-    async det(A) {
-      const { sign, logabsdet } = await linalg.slogdet(A);
+    async det(A, opts) {
+      const { sign, logabsdet } = await linalg.slogdet(A, opts);
       return sign === 0 ? 0 : sign * Math.exp(logabsdet);
     },
 
-    /** Thin QR factorization `A = Q @ R` (`M >= N`). Exact explicit `Q, R` for `N <= 32` via DGKS GPU QR; blocked Householder `R` + reconstructed `Q` for larger matrices. */
-    async qr(A) {
+    /** Thin QR factorization `A = Q @ R` (`M >= N`, supports `"f32"` AND full IEEE-754 `"f64"` GPU Householder QR!). */
+    async qr(A, { backend } = {}) {
       await flush();
       if (A.ndim !== 2 || A.shape[0] < A.shape[1]) throw new RangeError(`linalg.qr requires 2D M >= N (got [${A.shape}])`);
       const [M, N] = A.shape;
+      if (A.dtype === "f64") {
+        const work = copy(A);
+        const tau = ctx._alloc([N], "f64");
+        const Q = ctx._alloc([M, N], "f64");
+        const R = ctx._alloc([N, N], "f64");
+        ctx._enqueue((enc) => wg.solver.encodeBlockedDgeqrf(enc, { M, N, A: work.buffer, tauOut: tau.buffer, backend }), [work, tau]);
+        ctx._enqueue((enc) => wg.solver.encodeDqrFormQ(enc, { M, N, A: work.buffer, tau: tau.buffer, Q: Q.buffer }), [work, tau, Q]);
+        ctx._enqueue((enc) => wg.solver.encodeDsubmatrixCopy(enc, {
+          rows: N, cols: N, src: work.buffer, dst: R.buffer, ldSrc: N, ldDst: N, upperOnly: true, zeroOutside: true,
+        }), [work, R]);
+        await flush();
+        work.dispose(); tau.dispose();
+        return { Q, R };
+      }
       if (N <= 32) {
         const Q32 = zeros([M, 32], { dtype: "f32" });
         const R32 = zeros([32, 32], { dtype: "f32" });

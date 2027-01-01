@@ -495,7 +495,7 @@ describe("@suzuenhasa/wgnum/np & /scipy high-level API", () => {
     expect(mockDp4a.getLiveBufferCount()).toBe(0);
 
     // 2. Real Tensor Core subgroup_matrix auto-selection (HGEMM + Ozaki!)
-    const mockTc = createMockGpuDevice({ features: ["shader-f16", "subgroups", "chromium-experimental-subgroup-matrix"] });
+    const mockTc = createMockGpuDevice({ features: ["shader-f16", "subgroups", "chromium-experimental-subgroup-matrix"], maxWgStorage: 49152 });
     const wgTc = createWgNum(mockTc.device, {
       loadShaderText,
       adapterInfo: { subgroupMatrixConfigs: [{ componentType: "f16", resultComponentType: "f32", M: 16, N: 16, K: 16 }] },

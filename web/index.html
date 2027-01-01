@@ -166,28 +166,28 @@
 
       <div class="card">
         <div>
-          <div class="tag">14 Interactive Showcases</div>
+          <div class="tag">15 Interactive Showcases</div>
           <h2>🎨 Demos &amp; Precision Labs</h2>
           <p>
-            NumPy/SciPy WebGPU playground, real-time 3D raytracing, 131K MPM wet sandcastle &amp; surf, 24K SPH liquid
-            tank, 32K starling murmuration, 65K galaxy collision, Emulated FP64 Ozaki / 72-bit <code>tf72</code> / FP16
-            precision lab, plus 4 tutorials.
+            GPU DataFrames (<code>wgnum/pd</code>), NumPy/SciPy WebGPU playground, blocked IEEE-754 <code>f64</code> solvers,
+            W8A8 INT8 linear, real-time 3D raytracing, 131K MPM wet sandcastle &amp; surf, 24K SPH liquid tank, 32K starling
+            murmuration, 65K galaxy collision, Emulated FP64 Ozaki / 72-bit <code>tf72</code> / FP16 lab, plus 4 tutorials.
           </p>
         </div>
         <div class="btn-row">
-          <a class="btn primary" href="/examples/">Open All 14 Demos &rarr;</a>
+          <a class="btn primary" href="/examples/">Open All 15 Demos &rarr;</a>
         </div>
       </div>
 
       <div class="card">
         <div>
-          <div class="tag">16 Randomized GPU Properties</div>
+          <div class="tag">19 Randomized GPU Properties</div>
           <h2>🧪 Live Property Fuzzer</h2>
           <p>
-            Adversarially fuzzes live GPU kernels across irregular shapes, <code>wgnum/np</code> + <code>/scipy</code>,
-            <code>k&middot;&pi;/2</code> trig ULP straddles, 0-ULP <code>soft_f64</code> &amp; <code>1e&plusmn;289</code>
-            Ozaki <code>DGEMM</code>, and Hilbert <code>H&sub1;&sub4;</code> — automatically shrinking failures to minimal
-            counterexamples.
+            Adversarially fuzzes live GPU kernels across irregular shapes, <code>wgnum/pd</code> GPU DataFrames, blocked
+            IEEE-754 <code>f64</code> Cholesky/LU/QR, W8A8 INT8 linear, <code>wgnum/np</code> + <code>/scipy</code>,
+            <code>k&middot;&pi;/2</code> trig ULP straddles, 0-ULP <code>soft_f64</code>, and Hilbert <code>H&sub1;&sub4;</code>
+            — automatically shrinking failures to minimal counterexamples.
           </p>
         </div>
         <div class="btn-row">
@@ -213,9 +213,13 @@
 
     <div class="section-title">Featured Live Demos &amp; Labs</div>
     <section class="quick-demos">
+      <a class="mini" href="/examples/15_dataframes_f64_w8a8_lab.html">
+        <div class="t">15 · GPU DataFrames, f64 Solvers &amp; W8A8</div>
+        <div class="d">wgnum/pd 500K GroupBy/Sort/Join, Blocked f64 LU/QR/Chol &amp; INT8 Linear</div>
+      </a>
       <a class="mini" href="/examples/14_numpy_scipy_playground.html">
         <div class="t">14 · NumPy &amp; SciPy Playground</div>
-        <div class="d">WgArray, tidy() scopes, linalg, signal, CubicSpline, KDTree &amp; stats</div>
+        <div class="d">WgArray, tidy() scopes, Heavy CPU shootout, linalg, signal &amp; stats</div>
       </a>
       <a class="mini" href="/examples/13_fp16_tf72_lab.html">
         <div class="t">13 · FP16 / Emulated FP64 / tf72 Lab</div>

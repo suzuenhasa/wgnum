@@ -19,6 +19,7 @@ export const SHADER_MANIFEST = {
     radix_sort_kv:    { path: "core/radix_sort_u32.wgsl",   entryPoints: ["radix_hist", "radix_scatter"] },
     thrust_ops:       { path: "core/thrust_ops.wgsl",       entryPoints: ["reduce_f32_pass1", "scan_inclusive_fix", "radix_f32_encode", "radix_f32_decode", "radix_i32_flip", "compact_scatter_f32", "compact_scatter_u32", "gather_f32", "scatter_f32", "unique_mark_u32", "reduce_by_key_seg"] },
     array_ops:        { path: "core/array_ops.wgsl",        entryPoints: ["fill_f32", "fill_u32", "eye_f32", "diag_tri_f32", "unary_f32", "binary_broadcast_f32", "slice_copy_nd_f32", "cast_to_u32", "cast_to_f32", "argmax_argmin_rows", "cumsum_rows_f32", "cubic_spline_eval"] },
+    dataframe_ops:    { path: "core/dataframe_ops.wgsl",    entryPoints: ["gather_u32", "gather_f32_nullable", "gather_f64", "compact_scatter_f64", "compare_mask_f32", "compare_mask_u32", "mask_logic_u32", "fillna_f32", "groupby_agg_seg_f32", "groupby_agg_wg_f32", "extract_groupby_stat_f32", "rolling_window_f32", "binary_search_join_bounds", "expand_join_pairs", "pack_matrix_col_f32", "reverse_u32"] },
   },
   blas: {
     level1_vec:       { path: "blas/level1_vec.wgsl",       entryPoints: ["axpy_main", "dot_df64_pass1"] },
@@ -54,6 +55,7 @@ export const SHADER_MANIFEST = {
     syevj_32:         { path: "solver/syevj_32.wgsl",         entryPoints: ["main"] },
     gesvdj_32:        { path: "solver/gesvdj_32.wgsl",        entryPoints: ["main"] },
     solver_extended:  { path: "solver/solver_extended.wgsl",  entryPoints: ["sytrf_ldlt_32", "ldlt_solve_32", "refine_residual_df64", "gesvdj_batched_16_16k", "potrf_diag_32", "strsm_rlt_diag_32", "strsm_lln_unit_32"] },
+    solver_f64:       { path: "solver/solver_f64.wgsl",       entryPoints: ["dpotrf_diag_32", "dtrsm_rlt_panel", "dgetrf_panel_32", "dlaswp_rows", "dtrsm_lln_unit_panel", "dgeqrf_panel_32", "dqr_apply_tw", "dqr_form_q", "dlaswp_rhs", "dtrsm_solve_rhs", "dsubmatrix_copy", "dpermute_nd"], prepend: ["core/soft_f64.wgsl"] },
   },
   sparse: {
     spmv_csr:         { path: "sparse/spmv_csr.wgsl",       entryPoints: ["spmv_csr_scalar", "spmv_csr_vec8"] },
@@ -100,6 +102,7 @@ export const SHADER_MANIFEST = {
     flash_attention_f16: { path: "dnn/flash_attention_f16.wgsl", entryPoints: ["fa2_f16_d32", "fa2_f16_d64", "fa2_f16_d128"], optionalFeature: "shader-f16" },
     dnn_training:     { path: "dnn/dnn_training.wgsl",      entryPoints: ["layernorm_backward_dx", "layernorm_backward_dgb", "swiglu_backward", "pool2d_backward", "batchnorm2d_backward_dgb", "batchnorm2d_backward_dx", "dropout_fwd_bwd", "fa2_bwd_dq", "fa2_bwd_dkv"] },
     rope_kv:          { path: "dnn/rope_kv.wgsl",           entryPoints: ["rope_kv_scatter", "head_merge", "apply_rep_penalty", "apply_rep_penalty_distinct", "logit_argmax_reduce", "qk_norm_rope_kv"] },
+    w8a8_linear:      { path: "dnn/w8a8_linear.wgsl",       entryPoints: ["quantize_rowwise_f32_to_i8", "quantize_colwise_f32_to_i8", "dequant_i32_to_f32_bias_act", "igemm_portable_nn"] },
   },
   graph: {
     graph_traverse:   { path: "graph/graph_traverse.wgsl",  entryPoints: ["bfs_level_step", "sssp_relax_step", "pagerank_pull_step", "pagerank_sell32_step", "cc_hook", "cc_compress", "triangle_jaccard_csr"] },

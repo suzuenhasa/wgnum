@@ -655,20 +655,293 @@ function makeCompositeHandle(buffers) {
   return first;
 }
 
-// ---------------- WebGPU Device Runtime & Pipeline Cache ----------------
+/**
+ * TLSF 4-bit bucket sizing: exact powers of 2 up to 1 KiB, then <= 12.5% padding.
+ * Prevents slightly-above-power-of-2 shapes (e.g. `rfft [H, W/2+1]`) from doubling VRAM!
+ */
+export function tlsfPoolBucket(bytes) {
+  const minB = Math.max(256, (bytes + 3) & ~3);
+  if (minB <= 1024) {
+    let b = 256;
+    while (b < minB) b *= 2;
+    return b;
+  }
+  if (minB > 0x70000000) return minB;
+  const lz = Math.clz32(minB - 1);
+  const shift = Math.max(0, 28 - lz);
+  const mask = (1 << shift) - 1;
+  return ((minB + mask) & ~mask) >>> 0;
+}
+
+/**
+ * True-LRU TLSF WebGPU storage buffer pool.
+ * Reuses scratch `GPUBuffer`s across dispatches & pillars with zero VRAM leaks
+ * and O(1) LRU eviction when workload shapes change.
+ */
+export function createBufferPool(device, { maxPoolBytes: initMax = 0 } = {}) {
+  let maxPoolBytes = Math.max(0, initMax);
+  const buckets = new Map();     // `${usage}:${bucket}` -> Array<entry>
+  const lru = new Set();         // insertion-ordered LRU of pooled entries
+  const meta = new WeakMap();    // GPUBuffer -> { bucket, usage, poolable, destroyed }
+  let pooledBytes = 0;
+  let pooledBuffers = 0;
+  let hits = 0;
+  let misses = 0;
+
+  function evictTo(targetMax) {
+    while (pooledBytes > targetMax && lru.size > 0) {
+      const oldest = lru.values().next().value;
+      lru.delete(oldest);
+      const list = buckets.get(oldest.key);
+      if (list) {
+        const idx = list.indexOf(oldest);
+        if (idx >= 0) list.splice(idx, 1);
+        if (list.length === 0) buckets.delete(oldest.key);
+      }
+      const m = meta.get(oldest.buffer);
+      if (m) m.destroyed = true;
+      oldest.buffer.destroy();
+      pooledBytes -= oldest.bucket;
+      pooledBuffers--;
+    }
+  }
+
+  function acquire(bytes, usage = (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST), label = undefined) {
+    const minSize = Math.max(16, (bytes + 3) & ~3);
+    const bucket = maxPoolBytes > 0 ? tlsfPoolBucket(minSize) : minSize;
+    if (maxPoolBytes > 0) {
+      const key = `${usage}:${bucket}`;
+      const list = buckets.get(key);
+      if (list && list.length > 0) {
+        const entry = list.pop();
+        if (list.length === 0) buckets.delete(key);
+        lru.delete(entry);
+        pooledBytes -= bucket;
+        pooledBuffers--;
+        hits++;
+        const m = meta.get(entry.buffer);
+        if (m) m.inPool = false;
+        return entry.buffer;
+      }
+    }
+    misses++;
+    const buffer = device.createBuffer({ size: bucket, usage, ...(label ? { label } : {}) });
+    meta.set(buffer, { bucket, usage, poolable: maxPoolBytes > 0, inPool: false, destroyed: false });
+    return buffer;
+  }
+
+  function release(buffer, forceDestroy = false) {
+    if (!buffer) return;
+    const m = meta.get(buffer);
+    if (!m) { buffer.destroy?.(); return; }
+    if (m.destroyed || m.inPool) return;
+    if (!forceDestroy && m.poolable && maxPoolBytes > 0 && m.bucket <= maxPoolBytes) {
+      evictTo(maxPoolBytes - m.bucket);
+      if (pooledBytes + m.bucket <= maxPoolBytes) {
+        const key = `${m.usage}:${m.bucket}`;
+        const entry = { buffer, bucket: m.bucket, key };
+        let list = buckets.get(key);
+        if (!list) { list = []; buckets.set(key, list); }
+        list.push(entry);
+        lru.add(entry);
+        pooledBytes += m.bucket;
+        pooledBuffers++;
+        m.inPool = true;
+        return;
+      }
+    }
+    m.destroyed = true;
+    buffer.destroy();
+  }
+
+  function wrapHandle(buffer) {
+    return { buffer, destroy() { release(buffer); } };
+  }
+
+  function clear() {
+    evictTo(0);
+  }
+
+  function setMaxBytes(nextMax) {
+    maxPoolBytes = Math.max(0, nextMax);
+    evictTo(maxPoolBytes);
+  }
+
+  function stats() {
+    return { pooledBuffers, pooledBytes, maxPoolBytes, hits, misses };
+  }
+
+  function bufferBytes(buffer) {
+    return meta.get(buffer)?.bucket ?? buffer?.size ?? 0;
+  }
+
+  return { acquire, release, wrapHandle, clear, setMaxBytes, stats, bufferBytes };
+}
+
+// ---------------- WebGPU Device Runtime, Dual-GPU Probing & Pipeline Cache ----------------
 
 const deviceAdapterInfoMap = new WeakMap();
 
-/** Request a WebGPU device with highest adapter limits & optional math features unlocked. */
+/**
+ * Score a `GPUAdapter` for compute capability.
+ * Strongly prefers real hardware over software fallbacks (`llvmpipe`/`SwiftShader`),
+ * rewards Tensor Cores (`subgroup-matrix` i8/f16), `shader-f16`, `subgroups`, discrete
+ * GPUs, and larger VRAM/workgroup storage limits.
+ */
+export function scoreGpuAdapter(adapter) {
+  if (!adapter) return -Infinity;
+  const info = adapter.info ?? {};
+  const isFallback = Boolean(adapter.isFallbackAdapter || info.isFallbackAdapter);
+  const vendor = String(info.vendor ?? "").toLowerCase();
+  const arch = String(info.architecture ?? "").toLowerCase();
+  const desc = String(info.description ?? info.device ?? "").toLowerCase();
+  const combined = `${vendor} ${arch} ${desc}`;
+  const isSoft = isFallback || /swiftshader|llvmpipe|lavapipe|microsoft basic render|software/.test(combined);
+  let score = isSoft ? -100000 : 10000;
+  const feats = adapter.features;
+  const hasF16 = Boolean(feats?.has?.("shader-f16"));
+  const hasSubgroups = Boolean(feats?.has?.("subgroups"));
+  const hasSm = Boolean(feats?.has?.("chromium-experimental-subgroup-matrix"));
+  const rawSm = info.subgroupMatrixConfigs ?? adapter.subgroupMatrixConfigs ?? null;
+  const smConfigs = rawSm && typeof rawSm[Symbol.iterator] === "function" ? [...rawSm] : [];
+  const hasTcI8 = hasSm && smConfigs.some((c) => c.componentType === "i8" && c.resultComponentType === "i32" && c.M === 16 && c.N === 16 && c.K === 32);
+  const hasTcF16 = hasSm && hasF16 && smConfigs.some((c) => c.componentType === "f16" && c.resultComponentType === "f32" && (c.M === 16 || c.M === 8));
+  if (hasTcI8) score += 4000;
+  if (hasTcF16) score += 3000;
+  if (hasF16) score += 800;
+  if (hasSubgroups) score += 400;
+  const isIntegratedHint = /intel|uhd|iris|integrated|radeon\(tm\) graphics|vega \d|raphael|phoenix/.test(combined);
+  if (/nvidia|amd|ati/.test(vendor) && !isIntegratedHint) score += 600;
+  if (/apple/.test(vendor)) score += 500;
+  const maxBuf = Number(adapter.limits?.maxBufferSize ?? 0);
+  const maxSmem = Number(adapter.limits?.maxComputeWorkgroupStorageSize ?? 0);
+  score += Math.min(500, Math.floor(maxBuf / (64 * 1024 * 1024)));
+  score += Math.min(200, Math.floor(maxSmem / 1024));
+  return score;
+}
+
+function describeAdapterDiagnostic(entry, totalExposed) {
+  const ua = typeof navigator !== "undefined" ? String(navigator.userAgent ?? "") : "";
+  const isLinux = /linux/i.test(ua) && !/android/i.test(ua);
+  const isFirefox = /firefox/i.test(ua);
+  if (entry.isSoftware) {
+    if (isLinux) {
+      return isFirefox
+        ? "Software WebGPU adapter detected on Linux Firefox — check about:support Graphics and launch with DRI_PRIME=1 or NVIDIA PRIME offload."
+        : `Software WebGPU adapter (${entry.label}) detected on Linux — in chrome://flags (or vivaldi://flags) enable #enable-vulkan; on Wayland also set #ozone-platform-hint to X11 (--ozone-platform=x11, since Chromium blocks native Wayland + Vulkan). On NVIDIA Optimus, launch with __NV_PRIME_RENDER_OFFLOAD=1.`;
+    }
+    return `Software fallback adapter (${entry.label}) active — ensure hardware GPU acceleration is enabled in browser settings.`;
+  }
+  if (totalExposed === 1 && entry.isLikelyIntegrated && isLinux) {
+    return `Only integrated GPU (${entry.label}) exposed to browser. On Linux Optimus (Intel/AMD + NVIDIA), enable #enable-vulkan (plus #ozone-platform-hint=X11 on Wayland) and launch via "Launch using Dedicated Graphics Card" or __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia.`;
+  }
+  if (totalExposed > 1) {
+    return `${totalExposed} GPUs exposed live — you can switch between them dynamically with zero browser restart!`;
+  }
+  return null;
+}
+
+/**
+ * Probe all WebGPU adapters exposed by the browser (`"high-performance"` + `"low-power"`),
+ * deduplicate them, score their compute capabilities, and return them sorted best-first!
+ * Enables live dual-GPU switching (e.g., iGPU vs NVIDIA dGPU) without restarting the browser
+ * whenever the browser's Vulkan/DXGI/Metal GPU process sees both adapters.
+ */
+export async function probeAvailableAdapters() {
+  if (!globalThis.navigator?.gpu) return [];
+  const prefs = ["high-performance", "low-power"];
+  const seen = new Map();
+  for (const pref of prefs) {
+    let adapter = null;
+    try {
+      adapter = await navigator.gpu.requestAdapter({ powerPreference: pref });
+    } catch {
+      adapter = null;
+    }
+    if (!adapter) continue;
+    const info = adapter.info ?? (typeof adapter.requestAdapterInfo === "function" ? await adapter.requestAdapterInfo().catch(() => ({})) : {});
+    const isFallback = Boolean(adapter.isFallbackAdapter || info.isFallbackAdapter);
+    const key = [
+      info.vendor ?? "", info.architecture ?? "", info.device ?? "", info.description ?? "",
+      adapter.limits?.maxBufferSize ?? 0, adapter.limits?.maxComputeWorkgroupStorageSize ?? 0,
+      isFallback ? "fb" : "hw",
+    ].join("|");
+    if (seen.has(key)) {
+      seen.get(key).powerPreferences.push(pref);
+      continue;
+    }
+    const vendor = String(info.vendor ?? "").toLowerCase();
+    const arch = String(info.architecture ?? "").toLowerCase();
+    const desc = String(info.description ?? info.device ?? "").toLowerCase();
+    const combined = `${vendor} ${arch} ${desc}`;
+    const isSoftware = isFallback || /swiftshader|llvmpipe|lavapipe|microsoft basic render|software/.test(combined);
+    const isLikelyIntegrated = !isSoftware && (/intel|uhd|iris|integrated|radeon\(tm\) graphics|vega \d|raphael|phoenix/.test(combined));
+    const rawSm = info.subgroupMatrixConfigs ?? adapter.subgroupMatrixConfigs ?? null;
+    const smConfigs = rawSm && typeof rawSm[Symbol.iterator] === "function" ? [...rawSm] : [];
+    const hasF16 = Boolean(adapter.features?.has?.("shader-f16"));
+    const hasSubgroups = Boolean(adapter.features?.has?.("subgroups"));
+    const hasSubgroupMatrix = Boolean(adapter.features?.has?.("chromium-experimental-subgroup-matrix"));
+    const hasSubgroupMatrixI8 = hasSubgroupMatrix && smConfigs.some((c) => c.componentType === "i8" && c.resultComponentType === "i32" && c.M === 16 && c.N === 16 && c.K === 32);
+    const labelParts = [info.vendor, info.architecture, info.description || info.device].filter(Boolean);
+    const label = labelParts.length > 0 ? labelParts.join(" / ") : `WebGPU Adapter (${pref})`;
+    seen.set(key, {
+      adapter,
+      powerPreference: pref,
+      powerPreferences: [pref],
+      label,
+      info,
+      isSoftware,
+      isLikelyIntegrated,
+      hasF16,
+      hasSubgroups,
+      hasSubgroupMatrix,
+      hasSubgroupMatrixI8,
+      subgroupMatrixConfigs: smConfigs,
+      score: scoreGpuAdapter(adapter),
+      diagnosticHint: null,
+    });
+  }
+  const list = [...seen.values()].sort((a, b) => b.score - a.score);
+  for (const entry of list) entry.diagnosticHint = describeAdapterDiagnostic(entry, list.length);
+  return list;
+}
+
+/**
+ * Request a WebGPU device with highest adapter limits & optional math features unlocked.
+ * On dual-GPU systems, when `options.adapter` and `options.powerPreference` are omitted (or
+ * `autoSelectBest: true`), probes BOTH `"high-performance"` and `"low-power"` and selects
+ * the highest-scoring real hardware adapter automatically!
+ */
 export async function requestOptimalDevice(options = {}) {
   if (!globalThis.navigator?.gpu) {
     throw new Error("WebGPU (navigator.gpu) is not available in this runtime.");
   }
-  let adapter = await navigator.gpu.requestAdapter({
-    powerPreference: options.powerPreference ?? "high-performance",
-  });
+  let adapter = options.adapter ?? null;
+  let availableAdapters = null;
+  let diagnosticHint = null;
+
+  if (!adapter && !options.powerPreference && options.autoSelectBest !== false) {
+    availableAdapters = await probeAvailableAdapters();
+    if (availableAdapters.length > 0) {
+      adapter = availableAdapters[0].adapter;
+      diagnosticHint = availableAdapters[0].diagnosticHint;
+    }
+  }
+  if (!adapter) {
+    adapter = await navigator.gpu.requestAdapter({
+      powerPreference: options.powerPreference ?? "high-performance",
+    });
+  }
   if (!adapter) adapter = await navigator.gpu.requestAdapter();
-  if (!adapter) throw new Error("Failed to acquire WebGPU adapter.");
+  if (!adapter) {
+    const ua = typeof navigator !== "undefined" ? String(navigator.userAgent ?? "") : "";
+    const isLinux = /linux/i.test(ua) && !/android/i.test(ua);
+    throw new Error(
+      isLinux
+        ? "Failed to acquire WebGPU adapter on Linux. In chrome://flags (or vivaldi://flags), enable #enable-vulkan and #enable-unsafe-webgpu; on Wayland also set #ozone-platform-hint to X11 (--ozone-platform=x11)."
+        : "Failed to acquire WebGPU adapter."
+    );
+  }
 
   const optional = ["timestamp-query", "shader-f16", "subgroups", "float32-filterable", "chromium-experimental-subgroup-matrix"];
   const requiredFeatures = optional.filter((f) => adapter.features.has(f));
@@ -678,7 +951,6 @@ export async function requestOptimalDevice(options = {}) {
     "maxStorageBufferBindingSize",
     "maxStorageBuffersPerShaderStage",
     "maxBindingsPerBindGroup",
-    "maxDynamicUniformBuffersPerPipelineLayout",
     "maxComputeWorkgroupStorageSize",
     "maxComputeInvocationsPerWorkgroup",
     "maxComputeWorkgroupsPerDimension",
@@ -696,7 +968,7 @@ export async function requestOptimalDevice(options = {}) {
     device = await adapter.requestDevice({ requiredFeatures });
   }
   if (adapter?.info) deviceAdapterInfoMap.set(device, adapter.info);
-  return { adapter, device, features: requiredFeatures };
+  return { adapter, device, features: requiredFeatures, availableAdapters: availableAdapters ?? [], diagnosticHint };
 }
 
 /**
@@ -731,8 +1003,8 @@ export function createWgNum(device, options = {}) {
   if (hasSubgroupMatrix && subgroupMatrix32Safe) {
     for (const cfg of subgroupMatrixConfigs) {
       if (hasF16 && subgroupMatrixF16Tile === 0 && cfg.componentType === "f16" && cfg.resultComponentType === "f32") {
-        if (cfg.M === 16 && cfg.N === 16 && cfg.K === 16) subgroupMatrixF16Tile = 16;
-        else if (cfg.M === 8 && cfg.N === 8 && cfg.K === 8 && subgroupMatrixF16Tile === 0) subgroupMatrixF16Tile = 8;
+        if (maxWgStorage >= 46080 && cfg.M === 16 && cfg.N === 16 && cfg.K === 16) subgroupMatrixF16Tile = 16;
+        else if (maxWgStorage >= 24576 && cfg.M === 8 && cfg.N === 8 && cfg.K === 8 && subgroupMatrixF16Tile === 0) subgroupMatrixF16Tile = 8;
       }
       if (maxWgStorage >= 40960 && cfg.componentType === "i8" && cfg.resultComponentType === "i32" && cfg.M === 16 && cfg.N === 16 && cfg.K === 32) {
         hasSubgroupMatrixI8 = true;
@@ -770,6 +1042,15 @@ export function createWgNum(device, options = {}) {
   const pipeCache = new Map();
   let df64CapsPromise = null;
   let dummyU32Buf = null;
+  const pool = options.pool ?? createBufferPool(device, {
+    maxPoolBytes: options.maxPoolBytes ?? (options.scratchPool ? 256 * 1024 * 1024 : 0),
+  });
+
+  function allocScratch(cleanup, bytes, usage = (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST)) {
+    const buf = pool.acquire(bytes, usage);
+    cleanup.push(pool.wrapHandle(buf));
+    return buf;
+  }
 
   function getDummyU32() {
     if (!dummyU32Buf) {
@@ -1011,21 +1292,21 @@ export function createWgNum(device, options = {}) {
       if ((n & 3) !== 0) {
         const nPad = Math.ceil(n / 4) * 4;
         const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
-        const inPad = device.createBuffer({ size: nPad * 4, usage: S });
-        const outPad = device.createBuffer({ size: nPad * 4, usage: S });
+        const cleanup = [];
+        const inPad = allocScratch(cleanup, nPad * 4, S);
+        const outPad = allocScratch(cleanup, nPad * 4, S);
         encoder.copyBufferToBuffer(input, 0, inPad, 0, n * 4);
         const h = await this.encodeExclusiveScan(encoder, { n: nPad, input: inPad, output: outPad });
         encoder.copyBufferToBuffer(outPad, 0, output, 0, n * 4);
-        return makeCompositeHandle([h, inPad, outPad]);
+        cleanup.unshift(h);
+        return makeCompositeHandle(cleanup);
       }
       const nVec4 = n >>> 2;
       const numWgs = Math.ceil(nVec4 / 256);
       const cleanup = [];
       const makeBlk = (elems) => {
         const padded = Math.max(4, Math.ceil(elems / 4) * 4);
-        const b = device.createBuffer({ size: padded * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-        cleanup.push(b);
-        return b;
+        return allocScratch(cleanup, padded * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
       };
       if (numWgs === 1) {
         const dummy = makeBlk(4);
@@ -1138,9 +1419,9 @@ export function createWgNum(device, options = {}) {
       if ((numPasses & 1) === 1) numPasses = Math.min(8, numPasses + 1); // even passes -> output lands back in (keysIn, valsIn)!
       const numWgs = Math.ceil(n / 256);
       const histLen = 16 * numWgs;
-      const histBuf = device.createBuffer({ size: histLen * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const histOff = device.createBuffer({ size: histLen * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const cleanup = [histBuf, histOff];
+      const cleanup = [];
+      const histBuf = allocScratch(cleanup, histLen * 4);
+      const histOff = allocScratch(cleanup, histLen * 4);
 
       for (let p = 0; p < numPasses; p++) {
         const even = (p & 1) === 0;
@@ -1157,10 +1438,10 @@ export function createWgNum(device, options = {}) {
 
     /** Complete IEEE-754 order-preserving FP32 Key-Value GPU Radix Sort (handles negative & positive floats!). */
     async encodeRadixSortF32KV(encoder, { n, keysIn, valsIn, keysTmp, valsTmp }) {
-      const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-      const uKeys = device.createBuffer({ size: Math.max(16, n * 4), usage: S });
-      const uKeysTmp = keysTmp ?? device.createBuffer({ size: Math.max(16, n * 4), usage: S });
-      const uValsTmp = valsTmp ?? device.createBuffer({ size: Math.max(16, n * 4), usage: S });
+      const cleanup = [];
+      const uKeys = allocScratch(cleanup, Math.max(16, n * 4));
+      const uKeysTmp = keysTmp ?? allocScratch(cleanup, Math.max(16, n * 4));
+      const uValsTmp = valsTmp ?? allocScratch(cleanup, Math.max(16, n * 4));
       const pEnc = await getPipeline("core", "thrust_ops", "radix_f32_encode");
       const pDec = await getPipeline("core", "thrust_ops", "radix_f32_decode");
       const u = makeUniform(new Uint32Array([n, 0, 0, 0]));
@@ -1190,18 +1471,16 @@ export function createWgNum(device, options = {}) {
       pass = encoder.beginComputePass();
       pass.setPipeline(pDec); pass.setBindGroup(0, bgDec); pass.dispatchWorkgroups(wgs); pass.end();
 
-      const cleanup = [u, hSort, uKeys];
-      if (!keysTmp) cleanup.push(uKeysTmp);
-      if (!valsTmp) cleanup.push(uValsTmp);
+      cleanup.unshift(u, hSort);
       return makeCompositeHandle(cleanup);
     },
 
     /** Complete signed INT32 Key-Value GPU Radix Sort (XOR sign-bit flip before & after 32-bit sort). */
     async encodeRadixSortI32KV(encoder, { n, keysIn, valsIn, keysTmp, valsTmp }) {
-      const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-      const uKeys = device.createBuffer({ size: Math.max(16, n * 4), usage: S });
-      const uKeysTmp = keysTmp ?? device.createBuffer({ size: Math.max(16, n * 4), usage: S });
-      const uValsTmp = valsTmp ?? device.createBuffer({ size: Math.max(16, n * 4), usage: S });
+      const cleanup = [];
+      const uKeys = allocScratch(cleanup, Math.max(16, n * 4));
+      const uKeysTmp = keysTmp ?? allocScratch(cleanup, Math.max(16, n * 4));
+      const uValsTmp = valsTmp ?? allocScratch(cleanup, Math.max(16, n * 4));
       const pFlip = await getPipeline("core", "thrust_ops", "radix_i32_flip");
       const u = makeUniform(new Uint32Array([n, 0, 0, 0]));
       const wgs = Math.ceil(n / 256);
@@ -1230,9 +1509,7 @@ export function createWgNum(device, options = {}) {
       pass = encoder.beginComputePass();
       pass.setPipeline(pFlip); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(wgs); pass.end();
 
-      const cleanup = [u, hSort, uKeys];
-      if (!keysTmp) cleanup.push(uKeysTmp);
-      if (!valsTmp) cleanup.push(uValsTmp);
+      cleanup.unshift(u, hSort);
       return makeCompositeHandle(cleanup);
     },
 
@@ -2013,6 +2290,315 @@ export function createWgNum(device, options = {}) {
       pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(total / 256)); pass.end();
       return u;
     },
+
+    // ---------------- GPU DataFrame Primitives (`core/dataframe_ops.wgsl`) ----------------
+
+    _packDf({ n = 0, p1 = 0, p2 = 0, p3 = 0, valF32 = 0, valF32_2 = 0, valU32 = 0, flags = 0 }) {
+      const ab = new ArrayBuffer(32), dv = new DataView(ab);
+      dv.setUint32(0, n >>> 0, true); dv.setUint32(4, p1 >>> 0, true);
+      dv.setUint32(8, p2 >>> 0, true); dv.setUint32(12, p3 >>> 0, true);
+      dv.setFloat32(16, valF32, true); dv.setFloat32(20, valF32_2, true);
+      dv.setUint32(24, valU32 >>> 0, true); dv.setUint32(28, flags >>> 0, true);
+      return makeUniform(new Uint8Array(ab));
+    },
+
+    async encodeGatherU32(encoder, { n, src, indices, dst, nullFill = 0xFFFFFFFF }) {
+      if (n <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "dataframe_ops", "gather_u32");
+      const u = this._packDf({ n, valU32: nullFill });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 2, resource: { buffer: src } },
+          { binding: 3, resource: { buffer: indices } },
+          { binding: 6, resource: { buffer: dst } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeGatherF32Nullable(encoder, { n, src, indices, dst }) {
+      if (n <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "dataframe_ops", "gather_f32_nullable");
+      const u = this._packDf({ n });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: src } },
+          { binding: 3, resource: { buffer: indices } },
+          { binding: 5, resource: { buffer: dst } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeGatherF64(encoder, { n, src, indices, dst }) {
+      if (n <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "dataframe_ops", "gather_f64");
+      const u = this._packDf({ n });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 3, resource: { buffer: indices } },
+          { binding: 4, resource: { buffer: src } },
+          { binding: 8, resource: { buffer: dst } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeCompactF64(encoder, { n, input, flags, scanned, output }) {
+      if (n <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "dataframe_ops", "compact_scatter_f64");
+      const u = this._packDf({ n });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 2, resource: { buffer: flags } },
+          { binding: 3, resource: { buffer: scanned } },
+          { binding: 4, resource: { buffer: input } },
+          { binding: 8, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeCompareMaskF32(encoder, { n, op, a, rhsBuf = null, val = 0, outMask }) {
+      if (n <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "dataframe_ops", "compare_mask_f32");
+      const u = this._packDf({ n, p1: op, valF32: val, flags: rhsBuf ? 1 : 0 });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: a } },
+          { binding: 6, resource: { buffer: outMask } },
+          { binding: 9, resource: { buffer: rhsBuf ?? a } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeCompareMaskU32(encoder, { n, op, a, rhsBuf = null, val = 0, signed = false, outMask }) {
+      if (n <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "dataframe_ops", "compare_mask_u32");
+      const u = this._packDf({ n, p1: op, valU32: val >>> 0, flags: (rhsBuf ? 1 : 0) | (signed ? 2 : 0) });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 2, resource: { buffer: a } },
+          { binding: 3, resource: { buffer: rhsBuf ?? a } },
+          { binding: 6, resource: { buffer: outMask } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeMaskLogicU32(encoder, { n, op, a, b = null, output }) {
+      if (n <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "dataframe_ops", "mask_logic_u32");
+      const u = this._packDf({ n, p1: op });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 2, resource: { buffer: a } },
+          { binding: 3, resource: { buffer: b ?? a } },
+          { binding: 6, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeFillNaF32(encoder, { n, input, value, output }) {
+      if (n <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "dataframe_ops", "fillna_f32");
+      const u = this._packDf({ n, valF32: value });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: input } },
+          { binding: 5, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeGroupByAggF32(encoder, { nGroups, totalRows, op, segStarts, sortedRowIdx, values, output }) {
+      if (nGroups <= 0) return { destroy() {} };
+      const opMap = { sum: 0, mean: 1, min: 2, max: 3, count: 4, var: 5, std: 6 };
+      const opCode = typeof op === "number" ? op : (opMap[op] ?? 0);
+      const pipe = await getPipeline("core", "dataframe_ops", "groupby_agg_seg_f32");
+      const u = this._packDf({ n: nGroups, p1: totalRows, p2: opCode });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: values } },
+          { binding: 2, resource: { buffer: segStarts } },
+          { binding: 3, resource: { buffer: sortedRowIdx } },
+          { binding: 5, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(nGroups / 256)); pass.end();
+      return u;
+    },
+
+    /** High-throughput 1-WG-per-group parallel Chan-Welford GroupBy (writes all 7 stats `[sum,mean,min,max,count,var,std]` per group in 1 pass!). */
+    async encodeGroupByAggAllF32(encoder, { nGroups, totalRows, segStarts, sortedRowIdx, values, outStats7 }) {
+      if (nGroups <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "dataframe_ops", "groupby_agg_wg_f32");
+      const u = this._packDf({ n: nGroups, p1: totalRows });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: values } },
+          { binding: 2, resource: { buffer: segStarts } },
+          { binding: 3, resource: { buffer: sortedRowIdx } },
+          { binding: 5, resource: { buffer: outStats7 } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, nGroups); pass.end();
+      return u;
+    },
+
+    /** Extract 1 metric column (`op` in `0..6`) from fused `[nGroups, 7]` GroupBy stats table. */
+    async encodeExtractGroupByStatF32(encoder, { nGroups, op, stats7, output }) {
+      if (nGroups <= 0) return { destroy() {} };
+      const opMap = { sum: 0, mean: 1, min: 2, max: 3, count: 4, var: 5, std: 6 };
+      const opCode = typeof op === "number" ? op : (opMap[op] ?? 0);
+      const pipe = await getPipeline("core", "dataframe_ops", "extract_groupby_stat_f32");
+      const u = this._packDf({ n: nGroups, p1: opCode });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: stats7 } },
+          { binding: 5, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(nGroups / 256)); pass.end();
+      return u;
+    },
+
+    async encodeRollingWindowF32(encoder, { n, window, op, minPeriods = window, input, output }) {
+      if (n <= 0) return { destroy() {} };
+      const opMap = { sum: 0, mean: 1, min: 2, max: 3, std: 4 };
+      const opCode = typeof op === "number" ? op : (opMap[op] ?? 1);
+      const pipe = await getPipeline("core", "dataframe_ops", "rolling_window_f32");
+      const u = this._packDf({ n, p1: window, p2: opCode, p3: minPeriods });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: input } },
+          { binding: 5, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
+
+    async encodeJoinBoundsU32(encoder, { nLeft, nRight, how = "inner", leftKeys, sortedRightKeys, outTaggedFirst, outCounts }) {
+      if (nLeft <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "dataframe_ops", "binary_search_join_bounds");
+      const u = this._packDf({ n: nLeft, p1: nRight, p2: how === "left" ? 1 : 0 });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 2, resource: { buffer: leftKeys } },
+          { binding: 3, resource: { buffer: sortedRightKeys } },
+          { binding: 6, resource: { buffer: outTaggedFirst } },
+          { binding: 7, resource: { buffer: outCounts } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(nLeft / 256)); pass.end();
+      return u;
+    },
+
+    async encodeExpandJoinPairs(encoder, { nLeft, taggedFirst, scanOffsets, counts, sortedRightRowIdx, outLeftIdx, outRightIdx }) {
+      if (nLeft <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "dataframe_ops", "expand_join_pairs");
+      const u = this._packDf({ n: nLeft });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: counts } },
+          { binding: 2, resource: { buffer: taggedFirst } },
+          { binding: 3, resource: { buffer: scanOffsets } },
+          { binding: 6, resource: { buffer: outLeftIdx } },
+          { binding: 7, resource: { buffer: outRightIdx } },
+          { binding: 9, resource: { buffer: sortedRightRowIdx } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(nLeft / 256)); pass.end();
+      return u;
+    },
+
+    async encodePackMatrixColF32(encoder, { nRows, col, nCols, colBuf, matrixBuf }) {
+      if (nRows <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "dataframe_ops", "pack_matrix_col_f32");
+      const u = this._packDf({ n: nRows, p1: col, p2: nCols });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 1, resource: { buffer: colBuf } },
+          { binding: 5, resource: { buffer: matrixBuf } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(nRows / 256)); pass.end();
+      return u;
+    },
+
+    async encodeReverseU32(encoder, { n, input, output }) {
+      if (n <= 0) return { destroy() {} };
+      const pipe = await getPipeline("core", "dataframe_ops", "reverse_u32");
+      const u = this._packDf({ n });
+      const bg = device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: u } },
+          { binding: 2, resource: { buffer: input } },
+          { binding: 6, resource: { buffer: output } },
+        ],
+      });
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipe); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(n / 256)); pass.end();
+      return u;
+    },
   };
 
   function assertWorkgroupStorage(fnName, requiredBytes) {
@@ -2029,6 +2615,13 @@ export function createWgNum(device, options = {}) {
 
   const wg = {
     device,
+    pool,
+    clearPool: () => pool.clear(),
+    poolStats: () => pool.stats(),
+    dispose: () => {
+      if (dummyU32Buf) { dummyU32Buf.destroy(); dummyU32Buf = null; }
+      pool.clear();
+    },
     hasF16,
     hasSubgroups,
     hasWarp32Subgroups,
@@ -2169,6 +2762,59 @@ export function createWgNum(device, options = {}) {
       },
 
       /**
+       * Unified Packed-4xI8 INT8 GEMM (`C_i32 = A_4xi8 * B_4xi8`):
+       * Auto-dispatches across:
+       *   1. `"tensor-core-i8"` (`tc_gemm_i8_16x16x32`, 24.8+ TOPS physical IMMA Tensor Cores)
+       *   2. `"dp4a-int8"`      (`igemm_dp4a_nn`, 14.4+ TOPS zero-flag hardware IDP4A)
+       *   3. `"portable"`       (`igemm_portable_nn`, zero-extension fallback for every GPU)
+       */
+      async encodeIgemm(encoder, args) {
+        const wantBackend = args.backend ?? (hasSubgroupMatrixI8 ? "tensor-core-i8" : ((hasDp4a && !isAppleVendor) ? "dp4a-int8" : "portable"));
+        // Dawn validates subgroupMatrixStore(&C[...]) with minBindingSize=1024 bytes (16x16 i32 tile);
+        // transparently route tiny shapes or small C buffers to DP4A / portable!
+        const tcSizeOk = args.M >= 16 && args.N >= 16 && ((args.C?.size ?? 1024) >= 1024);
+        const backend = (wantBackend === "tensor-core-i8" && (!hasSubgroupMatrixI8 || !tcSizeOk))
+          ? ((hasDp4a && !isAppleVendor) ? "dp4a-int8" : "portable")
+          : wantBackend;
+        if (backend === "tensor-core-i8" && hasSubgroupMatrixI8) {
+          return this.encodeTcGemmI8(encoder, args);
+        }
+        if (backend === "dp4a-int8" && hasDp4a) {
+          return this.encodeIgemmDp4a(encoder, args);
+        }
+        const {
+          M, N, K4, A, B, C,
+          ldA = K4, ldB = N, ldC = N,
+          offA = 0, offB = 0, offC = 0,
+          accum = false,
+        } = args;
+        if (!Number.isInteger(M) || !Number.isInteger(N) || !Number.isInteger(K4) || M <= 0 || N <= 0 || K4 <= 0) {
+          throw new RangeError(`encodeIgemm: invalid dimensions (${M}x${N}, K4=${K4})`);
+        }
+        const pipe = await getPipeline("dnn", "w8a8_linear", "igemm_portable_nn");
+        const ab = new ArrayBuffer(48), dv = new DataView(ab);
+        dv.setUint32(0, M, true); dv.setUint32(4, N, true); dv.setUint32(8, K4 * 4, true); dv.setUint32(12, K4, true);
+        dv.setUint32(16, ldA, true); dv.setUint32(20, ldB, true); dv.setUint32(24, ldC, true);
+        dv.setUint32(28, accum ? 1 : 0, true);
+        dv.setUint32(32, offA, true); dv.setUint32(36, offB, true); dv.setUint32(40, offC, true); dv.setUint32(44, 0, true);
+        const u = makeUniform(new Uint8Array(ab));
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 2, resource: { buffer: C } },
+            { binding: 9, resource: { buffer: A } },
+            { binding: 10, resource: { buffer: B } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(Math.ceil(N / 16), Math.ceil(M / 16));
+        pass.end();
+        return u;
+      },
+
+      /**
        * Hardware Tensor Core GEMM (`C_f32 = alpha * A_f16 * B_f16 + beta * C_f32`) via
        * WebGPU `chromium_experimental_subgroup_matrix` (`tc_gemm_f16_16x16` / `tc_gemm_f16_8x8`).
        */
@@ -2204,7 +2850,8 @@ export function createWgNum(device, options = {}) {
         });
         const pass = encoder.beginComputePass();
         pass.setPipeline(pipe); pass.setBindGroup(0, bg);
-        pass.dispatchWorkgroups(Math.ceil(N / 64), Math.ceil(M / 64));
+        const tileDim = tileSize === 8 ? 64 : 128;
+        pass.dispatchWorkgroups(Math.ceil(N / tileDim), Math.ceil(M / tileDim));
         pass.end();
         return u;
       },
@@ -2231,11 +2878,12 @@ export function createWgNum(device, options = {}) {
           offC === 0 && ldC === N &&
           hasSubgroupMatrix && subgroupMatrixF16Tile > 0 && (M * N * K >= 262144)
         ) {
-          const SU = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
-          const tmpC = device.createBuffer({ size: Math.max(16, M * N * 4), usage: SU });
+          const cleanup = [];
+          const tmpC = allocScratch(cleanup, Math.max(1024, M * N * 4));
           const h1 = await this.encodeTcGemmF16(encoder, { M, N, K, A, B, C: tmpC, alpha, beta: 0.0, ldA, ldB, ldC: N, offA, offB, offC: 0 });
           const h2 = await this.encodeCastF32ToF16(encoder, { n: M * N, input: tmpC, output: C });
-          return makeCompositeHandle([h1, h2, tmpC]);
+          cleanup.unshift(h1, h2);
+          return makeCompositeHandle(cleanup);
         }
         const ab = new ArrayBuffer(48), dv = new DataView(ab);
         dv.setUint32(0, M, true); dv.setUint32(4, N, true); dv.setUint32(8, K, true);
@@ -2337,21 +2985,20 @@ export function createWgNum(device, options = {}) {
         const maxSlots = Math.min(S, Math.max(1, Math.floor(maxStorageBind / planeBytes)));
         const cleanup = [];
         const needFinal = (alpha !== 1.0) || (beta !== 0.0);
-        const dAcc = needFinal ? device.createBuffer({ size: Math.max(16, M * N * 8), usage: SU }) : C;
-        if (needFinal) cleanup.push(dAcc);
+        const dAcc = needFinal ? allocScratch(cleanup, Math.max(16, M * N * 8), SU) : C;
 
         const pRowExp = await getPipeline("core", "soft_f64_ops", "ozaki_row_max_exp");
         const pColExp = await getPipeline("core", "soft_f64_ops", "ozaki_col_max_exp");
-        const dExpA = scratch?.dExpA ?? (() => { const b = device.createBuffer({ size: Math.max(16, M * 4), usage: SU }); cleanup.push(b); return b; })();
-        const dExpB = scratch?.dExpB ?? (() => { const b = device.createBuffer({ size: Math.max(16, N * 4), usage: SU }); cleanup.push(b); return b; })();
-        const dP    = scratch?.dP    ?? (() => { const b = device.createBuffer({ size: Math.max(16, maxSlots * planeBytes), usage: SU }); cleanup.push(b); return b; })();
+        const dExpA = scratch?.dExpA ?? allocScratch(cleanup, Math.max(16, M * 4), SU);
+        const dExpB = scratch?.dExpB ?? allocScratch(cleanup, Math.max(16, N * 4), SU);
+        const dP    = scratch?.dP    ?? allocScratch(cleanup, Math.max(1024, maxSlots * planeBytes), SU);
 
         if (useInt8Pipe) {
           // ---- TIER 1 (INT8 Tensor Cores 16x16x32 IMMA) OR TIER 2 (INT8 DP4A): 0 K-blocking up to K = 16,384! ----
           const kBlkMax = Math.min(K, Math.max(4, Math.min(16384, kBlock ?? 16384)));
           const k4Max = Math.ceil(kBlkMax / 4);
-          const dAs = scratch?.dAs ?? (() => { const b = device.createBuffer({ size: Math.max(16, S * M * k4Max * 4), usage: SU }); cleanup.push(b); return b; })();
-          const dBs = scratch?.dBs ?? (() => { const b = device.createBuffer({ size: Math.max(16, S * k4Max * nPad * 4), usage: SU }); cleanup.push(b); return b; })();
+          const dAs = scratch?.dAs ?? allocScratch(cleanup, Math.max(16, S * M * k4Max * 4), SU);
+          const dBs = scratch?.dBs ?? allocScratch(cleanup, Math.max(16, S * k4Max * nPad * 4), SU);
 
           const pSlA   = await getPipeline("core", "soft_f64_ops", "ozaki_slice_a_i8");
           const pSlB   = await getPipeline("core", "soft_f64_ops", "ozaki_slice_b_i8");
@@ -2485,11 +3132,10 @@ export function createWgNum(device, options = {}) {
           // ---- TIER 1 (Tensor Cores f16->f32) or TIER 3 (Portable f32 SGEMM) ----
           const kBlkMax = Math.min(K, Math.max(4, Math.min(512, kBlock ?? 512)));
           const kPadMax = Math.ceil(kBlkMax / 4) * 4;
-          const dAs   = scratch?.dAs   ?? (() => { const b = device.createBuffer({ size: Math.max(16, S * M * kPadMax * 4), usage: SU }); cleanup.push(b); return b; })();
-          const dBs   = scratch?.dBs   ?? (() => { const b = device.createBuffer({ size: Math.max(16, S * kPadMax * nPad * 4), usage: SU }); cleanup.push(b); return b; })();
-          const dAsH  = useTcF16 ? device.createBuffer({ size: Math.max(16, S * M * kPadMax * 2), usage: SU }) : null;
-          const dBsH  = useTcF16 ? device.createBuffer({ size: Math.max(16, S * kPadMax * nPad * 2), usage: SU }) : null;
-          if (dAsH) cleanup.push(dAsH, dBsH);
+          const dAs   = scratch?.dAs   ?? allocScratch(cleanup, Math.max(16, S * M * kPadMax * 4), SU);
+          const dBs   = scratch?.dBs   ?? allocScratch(cleanup, Math.max(16, S * kPadMax * nPad * 4), SU);
+          const dAsH  = useTcF16 ? allocScratch(cleanup, Math.max(16, S * M * kPadMax * 2), SU) : null;
+          const dBsH  = useTcF16 ? allocScratch(cleanup, Math.max(16, S * kPadMax * nPad * 2), SU) : null;
 
           const pSlA   = await getPipeline("core", "soft_f64_ops", "ozaki_slice_a");
           const pSlB   = await getPipeline("core", "soft_f64_ops", "ozaki_slice_b");
@@ -2497,7 +3143,7 @@ export function createWgNum(device, options = {}) {
             ? await getPipeline("blas", "tc_gemm_subgroup_matrix", subgroupMatrixF16Tile === 8 ? "tc_gemm_f16_8x8" : "tc_gemm_f16_16x16")
             : await getPipeline("blas", "sgemm_nn");
           const pAccum = await getPipeline("core", "soft_f64_ops", "ozaki_accum_plane");
-          const tileDim = useTcF16 ? 64 : 128;
+          const tileDim = useTcF16 ? (subgroupMatrixF16Tile === 8 ? 64 : 128) : 128;
           const wgX = Math.ceil(nPad / tileDim);
           const wgY = Math.ceil(M / tileDim);
 
@@ -3781,9 +4427,9 @@ export function createWgNum(device, options = {}) {
         if (!Number.isInteger(N) || N < 1) throw new RangeError(`encodeBlockedPotrf: N must be positive (got ${N})`);
         const blockSz = (maxSmem >= 24704 && (N & 3) === 0 && (ldA & 3) === 0) ? 64 : 32;
         const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
-        const LDiag = device.createBuffer({ size: Math.max(16, blockSz * blockSz * 4), usage: S });
-        const XPanel = device.createBuffer({ size: Math.max(16, N * blockSz * 4), usage: S });
-        const cleanup = [LDiag, XPanel];
+        const cleanup = [];
+        const LDiag = allocScratch(cleanup, Math.max(16, blockSz * blockSz * 4), S);
+        const XPanel = allocScratch(cleanup, Math.max(16, N * blockSz * 4), S);
         if (typeof encoder.clearBuffer === "function") encoder.clearBuffer(info, 0, 4);
 
         for (let j = 0; j < N; j += blockSz) {
@@ -3821,10 +4467,10 @@ export function createWgNum(device, options = {}) {
         if (!Number.isInteger(N) || N < 1) throw new RangeError(`encodeBlockedGetrf: N must be positive (got ${N})`);
         const blockSz = (maxSmem >= 24832 && (N & 3) === 0 && (ldA & 3) === 0) ? 64 : 32;
         const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
-        const LDiag = device.createBuffer({ size: Math.max(16, blockSz * blockSz * 4), usage: S });
-        const LPanel = device.createBuffer({ size: Math.max(16, N * blockSz * 4), usage: S });
-        const UPanel = device.createBuffer({ size: Math.max(16, blockSz * N * 4), usage: S });
-        const cleanup = [LDiag, LPanel, UPanel];
+        const cleanup = [];
+        const LDiag = allocScratch(cleanup, Math.max(16, blockSz * blockSz * 4), S);
+        const LPanel = allocScratch(cleanup, Math.max(16, N * blockSz * 4), S);
+        const UPanel = allocScratch(cleanup, Math.max(16, blockSz * N * 4), S);
         if (typeof encoder.clearBuffer === "function") encoder.clearBuffer(info, 0, 4);
 
         for (let j = 0; j < N; j += blockSz) {
@@ -3863,10 +4509,10 @@ export function createWgNum(device, options = {}) {
           throw new RangeError(`encodeBlockedGeqrf: requires M >= N >= 1 (got ${M}x${N})`);
         }
         const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
-        const VPanel = device.createBuffer({ size: Math.max(16, M * 32 * 4), usage: S });
-        const TMat = device.createBuffer({ size: 32 * 32 * 4, usage: S });
-        const WPanel = device.createBuffer({ size: Math.max(16, 32 * N * 4), usage: S });
-        const cleanup = [VPanel, TMat, WPanel];
+        const cleanup = [];
+        const VPanel = allocScratch(cleanup, Math.max(16, M * 32 * 4), S);
+        const TMat = allocScratch(cleanup, 32 * 32 * 4, S);
+        const WPanel = allocScratch(cleanup, Math.max(16, 32 * N * 4), S);
 
         for (let j = 0; j < N; j += 32) {
           const nb = Math.min(32, N - j);
@@ -4128,6 +4774,403 @@ export function createWgNum(device, options = {}) {
           for (const h of handles) h?.destroy?.();
           [Omega, Q, Z, R, B, Ub, Vb, S32].forEach((b) => b.destroy());
           if (rank !== 32) { U32.destroy(); V32.destroy(); }
+        }
+      },
+
+      // ---------------- Blocked IEEE-754 binary64 (f64) Dense Solvers (Ozaki-TC/DP4A Accelerated!) ----------------
+
+      _packF64Solver({ p0 = 0, p1 = 0, p2 = 0, p3 = 0, p4 = 0, p5 = 0, p6 = 0, p7 = 0, shape = [], strides = [], beta = 0.0 }) {
+        const ab = new ArrayBuffer(112), dv = new DataView(ab);
+        dv.setUint32(0, p0 >>> 0, true); dv.setUint32(4, p1 >>> 0, true);
+        dv.setUint32(8, p2 >>> 0, true); dv.setUint32(12, p3 >>> 0, true);
+        dv.setUint32(16, p4 >>> 0, true); dv.setUint32(20, p5 >>> 0, true);
+        dv.setUint32(24, p6 >>> 0, true); dv.setUint32(28, p7 >>> 0, true);
+        for (let i = 0; i < 8; i++) {
+          dv.setUint32(32 + i * 4, (shape[i] ?? 1) >>> 0, true);
+          dv.setUint32(64 + i * 4, (strides[i] ?? 0) >>> 0, true);
+        }
+        dv.setFloat64(96, beta, true);
+        dv.setUint32(104, 0, true); dv.setUint32(108, 0, true);
+        return makeUniform(new Uint8Array(ab));
+      },
+
+      /** Strided IEEE-754 `f64` submatrix copy / triangle extract (`lowerOnly` / `upperOnly` / `zeroOutside`). */
+      async encodeDsubmatrixCopy(encoder, {
+        rows, cols, src, dst, ldSrc = cols, offSrc = 0, ldDst = cols, offDst = 0,
+        lowerOnly = false, upperOnly = false, zeroOutside = false,
+      }) {
+        if (rows <= 0 || cols <= 0) return { destroy() {} };
+        const pipe = await getPipeline("solver", "solver_f64", "dsubmatrix_copy");
+        const flags = (lowerOnly ? 1 : 0) | (upperOnly ? 2 : 0) | (zeroOutside ? 4 : 0);
+        const u = this._packF64Solver({ p0: rows, p1: cols, p2: ldSrc, p3: offSrc, p4: ldDst, p5: offDst, p6: flags });
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: src } },
+            { binding: 2, resource: { buffer: dst } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        dispatchLinear(pass, Math.ceil((rows * cols) / 256));
+        pass.end();
+        return u;
+      },
+
+      /** Apply full `N`-row LU pivot vector `ipiv` in-place to `f64` RHS `B[N, nrhs]`. */
+      async encodeDlaswpRhs(encoder, { N, nrhs = 1, ipiv, B, ldB = nrhs }) {
+        const pipe = await getPipeline("solver", "solver_f64", "dlaswp_rhs");
+        const u = this._packF64Solver({ p0: N, p1: nrhs, p2: ldB });
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: B } },
+            { binding: 5, resource: { buffer: ipiv } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        dispatchLinear(pass, Math.ceil(nrhs / 64));
+        pass.end();
+        return u;
+      },
+
+      /** Multi-RHS IEEE-754 `f64` triangular solve `op(T) * X = X` in-place (`0-ULP soft_f64`). */
+      async encodeDtrsmSolveRhs(encoder, { N, nrhs = 1, T, X, ldT = N, ldX = nrhs, upper = false, trans = false, unitDiag = false }) {
+        const pipe = await getPipeline("solver", "solver_f64", "dtrsm_solve_rhs");
+        const flags = (upper ? 1 : 0) | (trans ? 2 : 0) | (unitDiag ? 4 : 0);
+        const u = this._packF64Solver({ p0: N, p1: nrhs, p2: ldT, p3: ldX, p4: flags });
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: T } },
+            { binding: 2, resource: { buffer: X } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        dispatchLinear(pass, Math.ceil(nrhs / 64));
+        pass.end();
+        return u;
+      },
+
+      /** Form explicit thin `f64` `Q[M, N]` from Householder QR factors `(A, tau)` in 0-ULP `soft_f64`. */
+      async encodeDqrFormQ(encoder, { M, N, A, tau, Q, ldA = N }) {
+        const pipe = await getPipeline("solver", "solver_f64", "dqr_form_q");
+        const u = this._packF64Solver({ p0: M, p1: N, p2: ldA });
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: A } },
+            { binding: 2, resource: { buffer: tau } },
+            { binding: 3, resource: { buffer: Q } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        dispatchLinear(pass, Math.ceil(N / 64));
+        pass.end();
+        return u;
+      },
+
+      /**
+       * Turnkey Blocked IEEE-754 `f64` Cholesky Factorization `A = L * L^T` (in-place lower triangle of `A`).
+       * Diagonal blocks & panel TRSMs run in 0-ULP `soft_f64`; O(N^3) trailing Schur updates dispatch
+       * through Tensor-Core / DP4A Ozaki `encodeDgemmOzaki` (up to 588 GFLOPS on RTX 2070)!
+       */
+      async encodeBlockedDpotrf(encoder, { N, A, info, ldA = N, backend }) {
+        if (!Number.isInteger(N) || N < 1) throw new RangeError(`encodeBlockedDpotrf: N must be positive (got ${N})`);
+        assertMinBufSize("encodeBlockedDpotrf", "A", A, N * ldA * 8);
+        assertMinBufSize("encodeBlockedDpotrf", "info", info, 4);
+        const blockSz = 32;
+        const cleanup = [];
+        const LDiag = allocScratch(cleanup, Math.max(16, blockSz * blockSz * 8));
+        const XPanel = allocScratch(cleanup, Math.max(16, N * blockSz * 8));
+        const XPanelT = allocScratch(cleanup, Math.max(16, blockSz * N * 8));
+        const trail = N > blockSz ? allocScratch(cleanup, Math.max(16, (N - blockSz) * (N - blockSz) * 8)) : null;
+        if (typeof encoder.clearBuffer === "function") encoder.clearBuffer(info, 0, 4);
+
+        const pDiag = await getPipeline("solver", "solver_f64", "dpotrf_diag_32");
+        const pTrsm = await getPipeline("solver", "solver_f64", "dtrsm_rlt_panel");
+
+        for (let j = 0; j < N; j += blockSz) {
+          const nb = Math.min(blockSz, N - j);
+          const uD = this._packF64Solver({ p0: nb, p1: ldA, p2: j * ldA + j, p3: j });
+          cleanup.push(uD);
+          {
+            const bg = device.createBindGroup({
+              layout: pDiag.getBindGroupLayout(0),
+              entries: [
+                { binding: 0, resource: { buffer: uD } },
+                { binding: 1, resource: { buffer: A } },
+                { binding: 2, resource: { buffer: LDiag } },
+                { binding: 6, resource: { buffer: info } },
+              ],
+            });
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(pDiag); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(1); pass.end();
+          }
+          const rem = N - j - nb;
+          if (rem > 0) {
+            const uT = this._packF64Solver({ p0: rem, p1: nb, p2: ldA, p3: (j + nb) * ldA + j });
+            cleanup.push(uT);
+            {
+              const bg = device.createBindGroup({
+                layout: pTrsm.getBindGroupLayout(0),
+                entries: [
+                  { binding: 0, resource: { buffer: uT } },
+                  { binding: 1, resource: { buffer: A } },
+                  { binding: 2, resource: { buffer: LDiag } },
+                  { binding: 3, resource: { buffer: XPanel } },
+                  { binding: 4, resource: { buffer: XPanelT } },
+                ],
+              });
+              const pass = encoder.beginComputePass();
+              pass.setPipeline(pTrsm); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(rem / 64)); pass.end();
+            }
+            const trailOff = (j + nb) * ldA + (j + nb);
+            cleanup.push(await this.encodeDsubmatrixCopy(encoder, {
+              rows: rem, cols: rem, src: A, dst: trail, ldSrc: ldA, offSrc: trailOff, ldDst: rem, offDst: 0,
+            }));
+            if (rem * rem * nb <= 16384) {
+              cleanup.push(await wg.blas.encodeDgemmExact(encoder, {
+                M: rem, N: rem, K: nb, A: XPanel, B: XPanelT, C: trail, alpha: -1.0, beta: 1.0,
+              }));
+            } else {
+              cleanup.push(await wg.blas.encodeDgemmOzaki(encoder, {
+                M: rem, N: rem, K: nb, A: XPanel, B: XPanelT, C: trail, alpha: -1.0, beta: 1.0, backend,
+              }));
+            }
+            cleanup.push(await this.encodeDsubmatrixCopy(encoder, {
+              rows: rem, cols: rem, src: trail, dst: A, ldSrc: rem, offSrc: 0, ldDst: ldA, offDst: trailOff, lowerOnly: true,
+            }));
+          }
+        }
+        return makeCompositeHandle(cleanup);
+      },
+
+      /**
+       * Turnkey Blocked IEEE-754 `f64` LU Factorization with Partial Pivoting `P * A = L * U` (in-place `A`).
+       * Panels & TRSM run in 0-ULP `soft_f64`; O(N^3) Schur updates dispatch through Ozaki Tensor Cores / DP4A!
+       */
+      async encodeBlockedDgetrf(encoder, { N, A, ipiv, info, ldA = N, backend }) {
+        if (!Number.isInteger(N) || N < 1) throw new RangeError(`encodeBlockedDgetrf: N must be positive (got ${N})`);
+        assertMinBufSize("encodeBlockedDgetrf", "A", A, N * ldA * 8);
+        assertMinBufSize("encodeBlockedDgetrf", "ipiv", ipiv, N * 4);
+        assertMinBufSize("encodeBlockedDgetrf", "info", info, 4);
+        const blockSz = 32;
+        const cleanup = [];
+        const LDiag = allocScratch(cleanup, Math.max(16, blockSz * blockSz * 8));
+        const LPanel = allocScratch(cleanup, Math.max(16, N * blockSz * 8));
+        const UPanel = allocScratch(cleanup, Math.max(16, blockSz * N * 8));
+        const trail = N > blockSz ? allocScratch(cleanup, Math.max(16, (N - blockSz) * (N - blockSz) * 8)) : null;
+        if (typeof encoder.clearBuffer === "function") encoder.clearBuffer(info, 0, 4);
+
+        const pPanel = await getPipeline("solver", "solver_f64", "dgetrf_panel_32");
+        const pSwap = await getPipeline("solver", "solver_f64", "dlaswp_rows");
+        const pTrsm = await getPipeline("solver", "solver_f64", "dtrsm_lln_unit_panel");
+
+        for (let j = 0; j < N; j += blockSz) {
+          const nb = Math.min(blockSz, N - j);
+          const uP = this._packF64Solver({ p0: N, p1: j, p2: nb, p3: ldA });
+          const uS = this._packF64Solver({ p0: N, p1: ldA, p2: j, p3: nb });
+          cleanup.push(uP, uS);
+          {
+            const bg = device.createBindGroup({
+              layout: pPanel.getBindGroupLayout(0),
+              entries: [
+                { binding: 0, resource: { buffer: uP } },
+                { binding: 1, resource: { buffer: A } },
+                { binding: 2, resource: { buffer: LDiag } },
+                { binding: 3, resource: { buffer: LPanel } },
+                { binding: 5, resource: { buffer: ipiv } },
+                { binding: 6, resource: { buffer: info } },
+              ],
+            });
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(pPanel); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(1); pass.end();
+          }
+          {
+            const bg = device.createBindGroup({
+              layout: pSwap.getBindGroupLayout(0),
+              entries: [
+                { binding: 0, resource: { buffer: uS } },
+                { binding: 1, resource: { buffer: A } },
+                { binding: 5, resource: { buffer: ipiv } },
+              ],
+            });
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(pSwap); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(N / 256)); pass.end();
+          }
+          const rem = N - j - nb;
+          if (rem > 0) {
+            const uT = this._packF64Solver({ p0: nb, p1: rem, p2: ldA, p3: j * ldA + (j + nb) });
+            cleanup.push(uT);
+            {
+              const bg = device.createBindGroup({
+                layout: pTrsm.getBindGroupLayout(0),
+                entries: [
+                  { binding: 0, resource: { buffer: uT } },
+                  { binding: 1, resource: { buffer: A } },
+                  { binding: 2, resource: { buffer: LDiag } },
+                  { binding: 3, resource: { buffer: UPanel } },
+                ],
+              });
+              const pass = encoder.beginComputePass();
+              pass.setPipeline(pTrsm); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(rem / 64)); pass.end();
+            }
+            const trailOff = (j + nb) * ldA + (j + nb);
+            cleanup.push(await this.encodeDsubmatrixCopy(encoder, {
+              rows: rem, cols: rem, src: A, dst: trail, ldSrc: ldA, offSrc: trailOff, ldDst: rem, offDst: 0,
+            }));
+            if (rem * rem * nb <= 16384) {
+              cleanup.push(await wg.blas.encodeDgemmExact(encoder, {
+                M: rem, N: rem, K: nb, A: LPanel, B: UPanel, C: trail, alpha: -1.0, beta: 1.0,
+              }));
+            } else {
+              cleanup.push(await wg.blas.encodeDgemmOzaki(encoder, {
+                M: rem, N: rem, K: nb, A: LPanel, B: UPanel, C: trail, alpha: -1.0, beta: 1.0, backend,
+              }));
+            }
+            cleanup.push(await this.encodeDsubmatrixCopy(encoder, {
+              rows: rem, cols: rem, src: trail, dst: A, ldSrc: rem, offSrc: 0, ldDst: ldA, offDst: trailOff,
+            }));
+          }
+        }
+        return makeCompositeHandle(cleanup);
+      },
+
+      /**
+       * Turnkey Blocked IEEE-754 `f64` Householder QR Factorization `A = Q * R` (`M >= N`).
+       * Compact-WY panels run in 0-ULP `soft_f64`; trailing updates dispatch through Ozaki Tensor Cores / DP4A!
+       */
+      async encodeBlockedDgeqrf(encoder, { M, N, A, tauOut, ldA = N, backend }) {
+        if (!Number.isInteger(M) || !Number.isInteger(N) || M < N || N < 1) {
+          throw new RangeError(`encodeBlockedDgeqrf: requires M >= N >= 1 (got ${M}x${N})`);
+        }
+        assertMinBufSize("encodeBlockedDgeqrf", "A", A, M * ldA * 8);
+        assertMinBufSize("encodeBlockedDgeqrf", "tauOut", tauOut, N * 8);
+        const blockSz = 32;
+        const cleanup = [];
+        const VPanel = allocScratch(cleanup, Math.max(16, M * blockSz * 8));
+        const TMat = allocScratch(cleanup, Math.max(16, blockSz * blockSz * 8));
+        const WPanel = allocScratch(cleanup, Math.max(16, blockSz * N * 8));
+        const trail = N > blockSz ? allocScratch(cleanup, Math.max(16, M * (N - blockSz) * 8)) : null;
+
+        const pPanel = await getPipeline("solver", "solver_f64", "dgeqrf_panel_32");
+        const pTw = await getPipeline("solver", "solver_f64", "dqr_apply_tw");
+
+        for (let j = 0; j < N; j += blockSz) {
+          const nb = Math.min(blockSz, N - j);
+          const rows = M - j;
+          const uP = this._packF64Solver({ p0: M, p1: j, p2: nb, p3: ldA });
+          cleanup.push(uP);
+          {
+            const bg = device.createBindGroup({
+              layout: pPanel.getBindGroupLayout(0),
+              entries: [
+                { binding: 0, resource: { buffer: uP } },
+                { binding: 1, resource: { buffer: A } },
+                { binding: 2, resource: { buffer: VPanel } },
+                { binding: 3, resource: { buffer: TMat } },
+                { binding: 4, resource: { buffer: tauOut } },
+              ],
+            });
+            const pass = encoder.beginComputePass();
+            pass.setPipeline(pPanel); pass.setBindGroup(0, bg); pass.dispatchWorkgroups(1); pass.end();
+          }
+          const rem = N - j - nb;
+          if (rem > 0) {
+            const trailOff = j * ldA + (j + nb);
+            const uTw = this._packF64Solver({ p0: rows, p1: nb, p2: rem, p3: ldA, p4: trailOff });
+            cleanup.push(uTw);
+            {
+              const bg = device.createBindGroup({
+                layout: pTw.getBindGroupLayout(0),
+                entries: [
+                  { binding: 0, resource: { buffer: uTw } },
+                  { binding: 1, resource: { buffer: A } },
+                  { binding: 2, resource: { buffer: VPanel } },
+                  { binding: 3, resource: { buffer: TMat } },
+                  { binding: 4, resource: { buffer: WPanel } },
+                ],
+              });
+              const pass = encoder.beginComputePass();
+              pass.setPipeline(pTw); pass.setBindGroup(0, bg); dispatchLinear(pass, Math.ceil(rem / 64)); pass.end();
+            }
+            cleanup.push(await this.encodeDsubmatrixCopy(encoder, {
+              rows, cols: rem, src: A, dst: trail, ldSrc: ldA, offSrc: trailOff, ldDst: rem, offDst: 0,
+            }));
+            if (rows * rem * nb <= 16384) {
+              cleanup.push(await wg.blas.encodeDgemmExact(encoder, {
+                M: rows, N: rem, K: nb, A: VPanel, B: WPanel, C: trail, alpha: -1.0, beta: 1.0,
+              }));
+            } else {
+              cleanup.push(await wg.blas.encodeDgemmOzaki(encoder, {
+                M: rows, N: rem, K: nb, A: VPanel, B: WPanel, C: trail, alpha: -1.0, beta: 1.0, backend,
+              }));
+            }
+            cleanup.push(await this.encodeDsubmatrixCopy(encoder, {
+              rows, cols: rem, src: trail, dst: A, ldSrc: rem, offSrc: 0, ldDst: ldA, offDst: trailOff,
+            }));
+          }
+        }
+        return makeCompositeHandle(cleanup);
+      },
+
+      /** Turnkey IEEE-754 `f64` SPD linear solver `A * X = B` via Blocked `f64` Cholesky + triangular solves! */
+      async solveCholeskyF64({ N, A, B, X, nrhs = 1, backend }) {
+        const cleanup = [];
+        const AWork = allocScratch(cleanup, Math.max(16, N * N * 8));
+        const infoBuf = allocScratch(cleanup, 16);
+        const rdInfo = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        try {
+          const enc = device.createCommandEncoder({ label: "wgnum:solveCholeskyF64" });
+          enc.copyBufferToBuffer(A, 0, AWork, 0, N * N * 8);
+          enc.copyBufferToBuffer(B, 0, X, 0, N * nrhs * 8);
+          cleanup.push(await this.encodeBlockedDpotrf(enc, { N, A: AWork, info: infoBuf, backend }));
+          cleanup.push(await this.encodeDtrsmSolveRhs(enc, { N, nrhs, T: AWork, X, upper: false, trans: false, unitDiag: false }));
+          cleanup.push(await this.encodeDtrsmSolveRhs(enc, { N, nrhs, T: AWork, X, upper: false, trans: true, unitDiag: false }));
+          enc.copyBufferToBuffer(infoBuf, 0, rdInfo, 0, 16);
+          device.queue.submit([enc.finish()]);
+          await rdInfo.mapAsync(GPUMapMode.READ);
+          const info = new Uint32Array(rdInfo.getMappedRange().slice(0))[0];
+          rdInfo.unmap();
+          return { info };
+        } finally {
+          for (const h of cleanup) h?.destroy?.();
+          rdInfo.destroy();
+        }
+      },
+
+      /** Turnkey IEEE-754 `f64` general linear solver `A * X = B` via Blocked `f64` LU + partial pivoting (1 GPU submit!). */
+      async solveLuF64({ N, A, B, X, nrhs = 1, backend }) {
+        const cleanup = [];
+        const AWork = allocScratch(cleanup, Math.max(16, N * N * 8));
+        const ipivBuf = allocScratch(cleanup, Math.max(16, N * 4));
+        const infoBuf = allocScratch(cleanup, 16);
+        const rdInfo = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+        try {
+          const enc = device.createCommandEncoder({ label: "wgnum:solveLuF64" });
+          enc.copyBufferToBuffer(A, 0, AWork, 0, N * N * 8);
+          enc.copyBufferToBuffer(B, 0, X, 0, N * nrhs * 8);
+          cleanup.push(await this.encodeBlockedDgetrf(enc, { N, A: AWork, ipiv: ipivBuf, info: infoBuf, backend }));
+          cleanup.push(await this.encodeDlaswpRhs(enc, { N, nrhs, ipiv: ipivBuf, B: X, ldB: nrhs }));
+          cleanup.push(await this.encodeDtrsmSolveRhs(enc, { N, nrhs, T: AWork, X, upper: false, trans: false, unitDiag: true }));
+          cleanup.push(await this.encodeDtrsmSolveRhs(enc, { N, nrhs, T: AWork, X, upper: true, trans: false, unitDiag: false }));
+          enc.copyBufferToBuffer(infoBuf, 0, rdInfo, 0, 16);
+          device.queue.submit([enc.finish()]);
+          await rdInfo.mapAsync(GPUMapMode.READ);
+          const info = new Uint32Array(rdInfo.getMappedRange().slice(0))[0];
+          rdInfo.unmap();
+          return { info };
+        } finally {
+          for (const h of cleanup) h?.destroy?.();
+          rdInfo.destroy();
         }
       },
     },
@@ -5969,8 +7012,7 @@ export function createWgNum(device, options = {}) {
         const useTransA = plan.canTransA;
         if (plan.needsPermA && !useTransA) {
           const nA = shapeA.reduce((a, b) => a * b, 1);
-          bufA = device.createBuffer({ size: Math.max(16, nA * 4), usage: S });
-          cleanup.push(bufA);
+          bufA = allocScratch(cleanup, Math.max(16, nA * 4), S);
           cleanup.push(await this.encodePermute(encoder, { srcShape: shapeA, perm: plan.permA, src: A, dst: bufA }));
         }
 
@@ -5978,8 +7020,7 @@ export function createWgNum(device, options = {}) {
         const useTransB = plan.canTransB;
         if (plan.needsPermB && !useTransB) {
           const nB = shapeB.reduce((a, b) => a * b, 1);
-          bufB = device.createBuffer({ size: Math.max(16, nB * 4), usage: S });
-          cleanup.push(bufB);
+          bufB = allocScratch(cleanup, Math.max(16, nB * 4), S);
           cleanup.push(await this.encodePermute(encoder, { srcShape: shapeB, perm: plan.permB, src: B, dst: bufB }));
         }
 
@@ -5989,8 +7030,7 @@ export function createWgNum(device, options = {}) {
             batch: plan.batch, M: plan.M, N: plan.N, K: plan.K, A: bufA, B: bufB, C, transA: useTransA, transB: useTransB, alpha, beta,
           }));
         } else {
-          const tmpC = device.createBuffer({ size: Math.max(16, nC * 4), usage: S });
-          cleanup.push(tmpC);
+          const tmpC = allocScratch(cleanup, Math.max(16, nC * 4), S);
           cleanup.push(await encodeBatchedSgemmInternal(encoder, {
             batch: plan.batch, M: plan.M, N: plan.N, K: plan.K, A: bufA, B: bufB, C: tmpC, transA: useTransA, transB: useTransB, alpha, beta: 0.0,
           }));
@@ -5998,6 +7038,94 @@ export function createWgNum(device, options = {}) {
           // there without copying C or allocating two more output tensors.
           cleanup.push(await this.encodePermute(encoder, {
             srcShape: plan.targetCShape, perm: plan.permC, src: tmpC, dst: C, beta,
+          }));
+        }
+        const handle = makeCompositeHandle(cleanup);
+        handle.plan = plan;
+        return handle;
+      },
+
+      /** Arbitrary rank <= 8 IEEE-754 `f64` (`vec2<u32>`) tensor permutation with optional `beta` accumulation. */
+      async encodePermuteF64(encoder, { srcShape, perm, src, dst, beta = 0.0 }) {
+        const rank = srcShape.length;
+        if (rank < 1 || rank > 8 || perm.length !== rank) {
+          throw new RangeError(`encodePermuteF64: rank must be 1..8 (got ${rank})`);
+        }
+        const srcStr = new Array(rank);
+        let s = 1;
+        for (let i = rank - 1; i >= 0; i--) { srcStr[i] = s; s *= srcShape[i]; }
+        const dstShape = perm.map((p) => srcShape[p]);
+        const srcPermStrides = perm.map((p) => srcStr[p]);
+        const total = dstShape.reduce((a, b) => a * b, 1);
+        if (total === 0) return { destroy() {} };
+
+        const pipe = await getPipeline("solver", "solver_f64", "dpermute_nd");
+        const u = wg.solver._packF64Solver({
+          p0: total, p1: rank, p2: beta !== 0.0 ? 1 : 0,
+          shape: dstShape, strides: srcPermStrides, beta,
+        });
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: src } },
+            { binding: 2, resource: { buffer: dst } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        dispatchLinear(pass, Math.ceil(total / 256));
+        pass.end();
+        return u;
+      },
+
+      /**
+       * Turnkey IEEE-754 `f64` Binary Einstein Summation (`TTGT` powered by Tensor-Core / DP4A Ozaki DGEMM!).
+       * Supports ANY valid binary `einsum` expression (e.g. `"bhqd,bhkd->bhqk"`, `"ijkl,klmn->ijmn"`, `"ij,kj->ik"`).
+       */
+      async encodeEinsumF64(encoder, { expr, shapeA, shapeB, A, B, C, alpha = 1.0, beta = 0.0, mode = "ozaki", backend }) {
+        const plan = parseEinsumPlan(expr, shapeA, shapeB);
+        const cleanup = [];
+        let bufA = A;
+        if (plan.needsPermA) {
+          const nA = shapeA.reduce((a, b) => a * b, 1);
+          bufA = allocScratch(cleanup, Math.max(16, nA * 8));
+          cleanup.push(await this.encodePermuteF64(encoder, { srcShape: shapeA, perm: plan.permA, src: A, dst: bufA }));
+        }
+        let bufB = B;
+        if (plan.needsPermB) {
+          const nB = shapeB.reduce((a, b) => a * b, 1);
+          bufB = allocScratch(cleanup, Math.max(16, nB * 8));
+          cleanup.push(await this.encodePermuteF64(encoder, { srcShape: shapeB, perm: plan.permB, src: B, dst: bufB }));
+        }
+
+        const nC = plan.batch * plan.M * plan.N;
+        const targetC = plan.needsPermC ? allocScratch(cleanup, Math.max(16, nC * 8)) : C;
+        const gemmBeta = plan.needsPermC ? 0.0 : beta;
+        const runDgemm = (dA, dB, dC) => (mode === "exact" || (plan.M * plan.N * plan.K <= 4096))
+          ? wg.blas.encodeDgemmExact(encoder, { M: plan.M, N: plan.N, K: plan.K, A: dA, B: dB, C: dC, alpha, beta: gemmBeta })
+          : wg.blas.encodeDgemmOzaki(encoder, { M: plan.M, N: plan.N, K: plan.K, A: dA, B: dB, C: dC, alpha, beta: gemmBeta, backend });
+
+        if (plan.batch === 1) {
+          cleanup.push(await runDgemm(bufA, bufB, targetC));
+        } else {
+          const bytesA = plan.M * plan.K * 8;
+          const bytesB = plan.K * plan.N * 8;
+          const bytesC = plan.M * plan.N * 8;
+          const sA = allocScratch(cleanup, Math.max(16, bytesA));
+          const sB = allocScratch(cleanup, Math.max(16, bytesB));
+          const sC = allocScratch(cleanup, Math.max(16, bytesC));
+          for (let b = 0; b < plan.batch; b++) {
+            encoder.copyBufferToBuffer(bufA, b * bytesA, sA, 0, bytesA);
+            encoder.copyBufferToBuffer(bufB, b * bytesB, sB, 0, bytesB);
+            if (gemmBeta !== 0.0) encoder.copyBufferToBuffer(targetC, b * bytesC, sC, 0, bytesC);
+            cleanup.push(await runDgemm(sA, sB, sC));
+            encoder.copyBufferToBuffer(sC, 0, targetC, b * bytesC, bytesC);
+          }
+        }
+        if (plan.needsPermC) {
+          cleanup.push(await this.encodePermuteF64(encoder, {
+            srcShape: plan.targetCShape, perm: plan.permC, src: targetC, dst: C, beta,
           }));
         }
         const handle = makeCompositeHandle(cleanup);
@@ -6820,6 +7948,110 @@ export function createWgNum(device, options = {}) {
         pass.dispatchWorkgroups(numQHeads + numKvHeads, seqLen, 1);
         pass.end();
         return u;
+      },
+
+      _packW8A8({ M = 0, N = 0, K = 0, K4 = 0, ldA = K4, ldB = N, ldC = N, flags = 0, offA = 0, offB = 0, offC = 0 }) {
+        const ab = new ArrayBuffer(48), dv = new DataView(ab);
+        dv.setUint32(0, M, true); dv.setUint32(4, N, true); dv.setUint32(8, K, true); dv.setUint32(12, K4, true);
+        dv.setUint32(16, ldA, true); dv.setUint32(20, ldB, true); dv.setUint32(24, ldC, true); dv.setUint32(28, flags, true);
+        dv.setUint32(32, offA, true); dv.setUint32(36, offB, true); dv.setUint32(40, offC, true); dv.setUint32(44, 0, true);
+        return makeUniform(new Uint8Array(ab));
+      },
+
+      /** Dynamic per-row symmetric quantization `X[M, K] (f32) -> Xq[M, ceil(K/4)] (packed 4xI8) + rowScales[M] (f32)`. */
+      async encodeQuantizeRowwiseI8(encoder, { M, K, input, outPacked, outScales }) {
+        if (!Number.isInteger(M) || !Number.isInteger(K) || M <= 0 || K <= 0) {
+          throw new RangeError(`encodeQuantizeRowwiseI8: invalid dims (${M}x${K})`);
+        }
+        const K4 = Math.ceil(K / 4);
+        const pipe = await getPipeline("dnn", "w8a8_linear", "quantize_rowwise_f32_to_i8");
+        const u = this._packW8A8({ M, N: 0, K, K4 });
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: input } },
+            { binding: 2, resource: { buffer: outPacked } },
+            { binding: 3, resource: { buffer: outScales } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(M);
+        pass.end();
+        return u;
+      },
+
+      /** Per-column symmetric weight quantization `W[K, N] (f32) -> Wq[ceil(K/4), N] (packed 4xI8) + colScales[N] (f32)`. */
+      async encodeQuantizeColwiseI8(encoder, { K, N, input, outPacked, outScales }) {
+        if (!Number.isInteger(K) || !Number.isInteger(N) || K <= 0 || N <= 0) {
+          throw new RangeError(`encodeQuantizeColwiseI8: invalid dims (${K}x${N})`);
+        }
+        const K4 = Math.ceil(K / 4);
+        const pipe = await getPipeline("dnn", "w8a8_linear", "quantize_colwise_f32_to_i8");
+        const u = this._packW8A8({ M: 0, N, K, K4 });
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 1, resource: { buffer: input } },
+            { binding: 2, resource: { buffer: outPacked } },
+            { binding: 3, resource: { buffer: outScales } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(N);
+        pass.end();
+        return u;
+      },
+
+      /** Fused dequantization + optional bias + activation (`0=none, 1=relu, 2=gelu, 3=silu`) + optional residual add. */
+      async encodeDequantI32BiasAct(encoder, { M, N, inputI32, rowScales, colScales, output, bias = null, act = 0, addResidual = false }) {
+        const actMap = { none: 0, relu: 1, gelu: 2, silu: 3 };
+        const actCode = typeof act === "string" ? (actMap[act.toLowerCase()] ?? 0) : (act | 0);
+        const flags = (bias ? 1 : 0) | (addResidual ? 2 : 0) | ((actCode & 0xF) << 4);
+        const pipe = await getPipeline("dnn", "w8a8_linear", "dequant_i32_to_f32_bias_act");
+        const u = this._packW8A8({ M, N, flags });
+        const bg = device.createBindGroup({
+          layout: pipe.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: u } },
+            { binding: 4, resource: { buffer: inputI32 } },
+            { binding: 5, resource: { buffer: rowScales } },
+            { binding: 6, resource: { buffer: colScales } },
+            { binding: 7, resource: { buffer: bias ?? colScales } },
+            { binding: 8, resource: { buffer: output } },
+          ],
+        });
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg);
+        dispatchLinear(pass, Math.ceil((M * N) / 256));
+        pass.end();
+        return u;
+      },
+
+      /**
+       * Turnkey Hardware-Accelerated W8A8 Quantized INT8 Linear Layer (`Y = act(X @ W + bias) + res`):
+       * Dynamically quantizes `X[M, K] (f32)` per-row -> runs 25+ TOPS INT8 Tensor Core (`tc_gemm_i8`)
+       * or 14+ TOPS DP4A (`igemm_dp4a`) -> fused dequant + bias + ReLU/GELU/SiLU!
+       * All temporary scratch buffers automatically reuse `wg.pool`.
+       */
+      async encodeW8A8Linear(encoder, { M, N, K, X, Wq, colScales, Y, bias = null, act = "none", addResidual = false, backend }) {
+        if (!Number.isInteger(M) || !Number.isInteger(N) || !Number.isInteger(K) || M <= 0 || N <= 0 || K <= 0) {
+          throw new RangeError(`encodeW8A8Linear: invalid dimensions (${M}x${N}x${K})`);
+        }
+        const K4 = Math.ceil(K / 4);
+        const cleanup = [];
+        const dXq = allocScratch(cleanup, Math.max(16, M * K4 * 4));
+        const dRowSc = allocScratch(cleanup, Math.max(16, M * 4));
+        const dCi32 = allocScratch(cleanup, Math.max(1024, M * N * 4));
+        cleanup.push(await this.encodeQuantizeRowwiseI8(encoder, { M, K, input: X, outPacked: dXq, outScales: dRowSc }));
+        cleanup.push(await wg.blas.encodeIgemm(encoder, { M, N, K4, A: dXq, B: Wq, C: dCi32, backend }));
+        cleanup.push(await this.encodeDequantI32BiasAct(encoder, {
+          M, N, inputI32: dCi32, rowScales: dRowSc, colScales, output: Y, bias, act, addResidual,
+        }));
+        return makeCompositeHandle(cleanup);
       },
     },
 
@@ -7684,17 +8916,14 @@ export function createWgNum(device, options = {}) {
         assertMinBufSize("buildTriangleBvh", "tris", tris, sz.triBytes);
 
         const S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
-        const kBuf = keysOut ?? device.createBuffer({ size: Math.max(16, nTris * 4), usage: S });
-        const vBuf = valsOut ?? device.createBuffer({ size: Math.max(16, nTris * 4), usage: S });
         const cleanup = [];
-        if (!keysOut) cleanup.push(kBuf);
-        if (!valsOut) cleanup.push(vBuf);
+        const kBuf = keysOut ?? allocScratch(cleanup, Math.max(16, nTris * 4), S);
+        const vBuf = valsOut ?? allocScratch(cleanup, Math.max(16, nTris * 4), S);
 
         cleanup.push(await this.encodeTriMorton(encoder, { nTris, vertices, indices, vertexStride, bboxMin, bboxMax, keysOut: kBuf, valsOut: vBuf }));
         if (nTris >= 2) {
-          const kTmp = device.createBuffer({ size: Math.max(16, nTris * 4), usage: S });
-          const vTmp = device.createBuffer({ size: Math.max(16, nTris * 4), usage: S });
-          cleanup.push(kTmp, vTmp);
+          const kTmp = allocScratch(cleanup, Math.max(16, nTris * 4), S);
+          const vTmp = allocScratch(cleanup, Math.max(16, nTris * 4), S);
           cleanup.push(await wg.core.encodeRadixSortKV(encoder, { n: nTris, keysIn: kBuf, valsIn: vBuf, keysTmp: kTmp, valsTmp: vTmp, bits: 30 }));
         }
         cleanup.push(await this.encodeTriReorderInitLeaves(encoder, { nTris, vertices, indices, vertexStride, sortedIdx: vBuf, nodes, tris }));

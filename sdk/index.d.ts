@@ -116,9 +116,37 @@ export declare function analyzeLevelSets(
   lowerColIdx: Uint32Array,
 ): LevelSetAnalysis;
 
+export interface ProbedGpuAdapter {
+  adapter: GPUAdapter;
+  powerPreference: GPUPowerPreference;
+  powerPreferences: GPUPowerPreference[];
+  label: string;
+  info: GPUAdapterInfo;
+  isSoftware: boolean;
+  isLikelyIntegrated: boolean;
+  hasF16: boolean;
+  hasSubgroups: boolean;
+  hasSubgroupMatrix: boolean;
+  hasSubgroupMatrixI8: boolean;
+  subgroupMatrixConfigs: Array<{ componentType: string; resultComponentType: string; M: number; N: number; K: number }>;
+  score: number;
+  diagnosticHint: string | null;
+}
+
+export declare function scoreGpuAdapter(adapter: GPUAdapter | null): number;
+export declare function probeAvailableAdapters(): Promise<ProbedGpuAdapter[]>;
+
 export declare function requestOptimalDevice(options?: {
+  adapter?: GPUAdapter;
   powerPreference?: GPUPowerPreference;
-}): Promise<{ adapter: GPUAdapter; device: GPUDevice; features: string[] }>;
+  autoSelectBest?: boolean;
+}): Promise<{
+  adapter: GPUAdapter;
+  device: GPUDevice;
+  features: string[];
+  availableAdapters: ProbedGpuAdapter[];
+  diagnosticHint: string | null;
+}>;
 
 export interface WgNumOptions {
   shaderBaseUrl?: string;
@@ -137,6 +165,27 @@ export interface Df64Capabilities {
   dekkerProdLo?: number;
   source: "gpu-canary" | "option-override" | "safe-fallback";
 }
+
+export interface WgNumBufferPoolStats {
+  pooledBuffers: number;
+  pooledBytes: number;
+  maxPoolBytes: number;
+  hits: number;
+  misses: number;
+}
+
+export interface WgNumBufferPool {
+  acquire(bytes: number, usage?: number, label?: string): GPUBuffer;
+  release(buffer: GPUBuffer, forceDestroy?: boolean): void;
+  wrapHandle(buffer: GPUBuffer): { buffer: GPUBuffer; destroy(): void };
+  clear(): void;
+  setMaxBytes(bytes: number): void;
+  stats(): WgNumBufferPoolStats;
+  bufferBytes(buffer: GPUBuffer): number;
+}
+
+export declare function tlsfPoolBucket(bytes: number): number;
+export declare function createBufferPool(device: GPUDevice, options?: { maxPoolBytes?: number }): WgNumBufferPool;
 
 export interface DestroyableHandle {
   destroy(): void;
@@ -170,6 +219,10 @@ export type BatchNorm2dArgs =
 
 export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): {
   device: GPUDevice;
+  pool: WgNumBufferPool;
+  clearPool(): void;
+  poolStats(): WgNumBufferPoolStats;
+  dispose(): void;
   hasF16: boolean;
   hasSubgroups: boolean;
   hasDp4a: boolean;
@@ -294,6 +347,22 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
     encodeArgmaxRows(encoder: GPUCommandEncoder, args: { mOut: number; kRed: number; isMin?: boolean; input: GPUBuffer; output: GPUBuffer }): Promise<DestroyableHandle>;
     encodeCumsumRowsF32(encoder: GPUCommandEncoder, args: { mOut: number; kLen: number; isProd?: boolean; input: GPUBuffer; output: GPUBuffer }): Promise<DestroyableHandle>;
     encodeCubicSplineEval(encoder: GPUCommandEncoder, args: { nKnots: number; nQueries: number; batch?: number; xKnots: GPUBuffer; yKnots: GPUBuffer; mCoeffs: GPUBuffer; xQueries: GPUBuffer; yOut: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeGatherU32(encoder: GPUCommandEncoder, args: { n: number; src: GPUBuffer; indices: GPUBuffer; dst: GPUBuffer; nullFill?: number }): Promise<DestroyableHandle>;
+    encodeGatherF32Nullable(encoder: GPUCommandEncoder, args: { n: number; src: GPUBuffer; indices: GPUBuffer; dst: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeGatherF64(encoder: GPUCommandEncoder, args: { n: number; src: GPUBuffer; indices: GPUBuffer; dst: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeCompactF64(encoder: GPUCommandEncoder, args: { n: number; input: GPUBuffer; flags: GPUBuffer; scanned: GPUBuffer; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeCompareMaskF32(encoder: GPUCommandEncoder, args: { n: number; op: number; a: GPUBuffer; rhsBuf?: GPUBuffer | null; val?: number; outMask: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeCompareMaskU32(encoder: GPUCommandEncoder, args: { n: number; op: number; a: GPUBuffer; rhsBuf?: GPUBuffer | null; val?: number; signed?: boolean; outMask: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeMaskLogicU32(encoder: GPUCommandEncoder, args: { n: number; op: number; a: GPUBuffer; b?: GPUBuffer | null; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeFillNaF32(encoder: GPUCommandEncoder, args: { n: number; input: GPUBuffer; value: number; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeGroupByAggF32(encoder: GPUCommandEncoder, args: { nGroups: number; totalRows: number; op: "sum" | "mean" | "min" | "max" | "count" | "var" | "std" | number; segStarts: GPUBuffer; sortedRowIdx: GPUBuffer; values: GPUBuffer; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeGroupByAggAllF32(encoder: GPUCommandEncoder, args: { nGroups: number; totalRows: number; segStarts: GPUBuffer; sortedRowIdx: GPUBuffer; values: GPUBuffer; outStats7: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeExtractGroupByStatF32(encoder: GPUCommandEncoder, args: { nGroups: number; op: "sum" | "mean" | "min" | "max" | "count" | "var" | "std" | number; stats7: GPUBuffer; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeRollingWindowF32(encoder: GPUCommandEncoder, args: { n: number; window: number; op: "sum" | "mean" | "min" | "max" | "std" | number; minPeriods?: number; input: GPUBuffer; output: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeJoinBoundsU32(encoder: GPUCommandEncoder, args: { nLeft: number; nRight: number; how?: "inner" | "left"; leftKeys: GPUBuffer; sortedRightKeys: GPUBuffer; outTaggedFirst: GPUBuffer; outCounts: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeExpandJoinPairs(encoder: GPUCommandEncoder, args: { nLeft: number; taggedFirst: GPUBuffer; scanOffsets: GPUBuffer; counts: GPUBuffer; sortedRightRowIdx: GPUBuffer; outLeftIdx: GPUBuffer; outRightIdx: GPUBuffer }): Promise<DestroyableHandle>;
+    encodePackMatrixColF32(encoder: GPUCommandEncoder, args: { nRows: number; col: number; nCols: number; colBuf: GPUBuffer; matrixBuf: GPUBuffer }): Promise<DestroyableHandle>;
+    encodeReverseU32(encoder: GPUCommandEncoder, args: { n: number; input: GPUBuffer; output: GPUBuffer }): Promise<DestroyableHandle>;
   };
   blas: {
     encodeCastF32ToF16(encoder: GPUCommandEncoder, args: {
@@ -314,6 +383,11 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
     encodeTcGemmI8(encoder: GPUCommandEncoder, args: {
       M: number; N: number; K4: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;
       ldA?: number; ldB?: number; ldC?: number; offA?: number; offB?: number; offC?: number; accum?: boolean;
+    }): Promise<GPUBuffer>;
+    encodeIgemm(encoder: GPUCommandEncoder, args: {
+      M: number; N: number; K4: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;
+      ldA?: number; ldB?: number; ldC?: number; offA?: number; offB?: number; offC?: number; accum?: boolean;
+      backend?: "tensor-core-i8" | "dp4a-int8" | "portable";
     }): Promise<GPUBuffer>;
     encodeTcGemmF16(encoder: GPUCommandEncoder, args: {
       M: number; N: number; K: number; A: GPUBuffer; B: GPUBuffer; C: GPUBuffer;
@@ -528,6 +602,36 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
       M: number; N: number; A: GPUBuffer; U: GPUBuffer; S: GPUBuffer; V: GPUBuffer;
       rank?: number; powerIters?: number; sweeps?: number; seed?: number | bigint;
     }): Promise<void>;
+    encodeDsubmatrixCopy(encoder: GPUCommandEncoder, args: {
+      rows: number; cols: number; src: GPUBuffer; dst: GPUBuffer;
+      ldSrc?: number; offSrc?: number; ldDst?: number; offDst?: number;
+      lowerOnly?: boolean; upperOnly?: boolean; zeroOutside?: boolean;
+    }): Promise<DestroyableHandle>;
+    encodeDlaswpRhs(encoder: GPUCommandEncoder, args: {
+      N: number; nrhs?: number; ipiv: GPUBuffer; B: GPUBuffer; ldB?: number;
+    }): Promise<GPUBuffer>;
+    encodeDtrsmSolveRhs(encoder: GPUCommandEncoder, args: {
+      N: number; nrhs?: number; T: GPUBuffer; X: GPUBuffer; ldT?: number; ldX?: number;
+      upper?: boolean; trans?: boolean; unitDiag?: boolean;
+    }): Promise<GPUBuffer>;
+    encodeDqrFormQ(encoder: GPUCommandEncoder, args: {
+      M: number; N: number; A: GPUBuffer; tau: GPUBuffer; Q: GPUBuffer; ldA?: number;
+    }): Promise<GPUBuffer>;
+    encodeBlockedDpotrf(encoder: GPUCommandEncoder, args: {
+      N: number; A: GPUBuffer; info: GPUBuffer; ldA?: number; backend?: "tensor-core-i8" | "tensor-core" | "dp4a-int8" | "f32";
+    }): Promise<DestroyableHandle>;
+    encodeBlockedDgetrf(encoder: GPUCommandEncoder, args: {
+      N: number; A: GPUBuffer; ipiv: GPUBuffer; info: GPUBuffer; ldA?: number; backend?: "tensor-core-i8" | "tensor-core" | "dp4a-int8" | "f32";
+    }): Promise<DestroyableHandle>;
+    encodeBlockedDgeqrf(encoder: GPUCommandEncoder, args: {
+      M: number; N: number; A: GPUBuffer; tauOut: GPUBuffer; ldA?: number; backend?: "tensor-core-i8" | "tensor-core" | "dp4a-int8" | "f32";
+    }): Promise<DestroyableHandle>;
+    solveCholeskyF64(args: {
+      N: number; A: GPUBuffer; B: GPUBuffer; X: GPUBuffer; nrhs?: number; backend?: "tensor-core-i8" | "tensor-core" | "dp4a-int8" | "f32";
+    }): Promise<{ info: number }>;
+    solveLuF64(args: {
+      N: number; A: GPUBuffer; B: GPUBuffer; X: GPUBuffer; nrhs?: number; backend?: "tensor-core-i8" | "tensor-core" | "dp4a-int8" | "f32";
+    }): Promise<{ info: number }>;
   };
   sparse: {
     csrToSell32: typeof csrToSell32;
@@ -730,6 +834,14 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
       expr: string; shapeA: number[]; shapeB: number[];
       A: GPUBuffer; B: GPUBuffer; C: GPUBuffer; alpha?: number; beta?: number;
     }): Promise<DestroyableHandle & { plan: EinsumPlan }>;
+    encodePermuteF64(encoder: GPUCommandEncoder, args: {
+      srcShape: number[]; perm: number[]; src: GPUBuffer; dst: GPUBuffer; beta?: number;
+    }): Promise<DestroyableHandle>;
+    encodeEinsumF64(encoder: GPUCommandEncoder, args: {
+      expr: string; shapeA: number[]; shapeB: number[];
+      A: GPUBuffer; B: GPUBuffer; C: GPUBuffer; alpha?: number; beta?: number;
+      mode?: "ozaki" | "exact"; backend?: "tensor-core-i8" | "tensor-core" | "dp4a-int8" | "f32";
+    }): Promise<DestroyableHandle & { plan: EinsumPlan }>;
   };
   dnn: {
     encodeIm2Col(encoder: GPUCommandEncoder, args: {
@@ -854,6 +966,21 @@ export declare function createWgNum(device: GPUDevice, options?: WgNumOptions): 
       qIn: GPUBuffer; kIn: GPUBuffer; vIn: GPUBuffer; qGamma: GPUBuffer; kGamma: GPUBuffer;
       qOut: GPUBuffer; kCache: GPUBuffer; vCache: GPUBuffer;
     }): Promise<GPUBuffer>;
+    encodeQuantizeRowwiseI8(encoder: GPUCommandEncoder, args: {
+      M: number; K: number; input: GPUBuffer; outPacked: GPUBuffer; outScales: GPUBuffer;
+    }): Promise<GPUBuffer>;
+    encodeQuantizeColwiseI8(encoder: GPUCommandEncoder, args: {
+      K: number; N: number; input: GPUBuffer; outPacked: GPUBuffer; outScales: GPUBuffer;
+    }): Promise<GPUBuffer>;
+    encodeDequantI32BiasAct(encoder: GPUCommandEncoder, args: {
+      M: number; N: number; inputI32: GPUBuffer; rowScales: GPUBuffer; colScales: GPUBuffer; output: GPUBuffer;
+      bias?: GPUBuffer | null; act?: "none" | "relu" | "gelu" | "silu" | number; addResidual?: boolean;
+    }): Promise<GPUBuffer>;
+    encodeW8A8Linear(encoder: GPUCommandEncoder, args: {
+      M: number; N: number; K: number; X: GPUBuffer; Wq: GPUBuffer; colScales: GPUBuffer; Y: GPUBuffer;
+      bias?: GPUBuffer | null; act?: "none" | "relu" | "gelu" | "silu" | number; addResidual?: boolean;
+      backend?: "tensor-core-i8" | "dp4a-int8" | "portable";
+    }): Promise<DestroyableHandle>;
   };
   graph: {
     encodeBfsStep(encoder: GPUCommandEncoder, args: {

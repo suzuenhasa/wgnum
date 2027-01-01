@@ -23,6 +23,10 @@
       "types": "./scipy.d.ts",
       "import": "./scipy.js"
     },
+    "./pd": {
+      "types": "./pd.d.ts",
+      "import": "./pd.js"
+    },
     "./shaders/*": "./shaders/*"
   },
   "files": [
@@ -35,10 +39,12 @@
     "np.d.ts",
     "scipy.js",
     "scipy.d.ts",
+    "pd.js",
+    "pd.d.ts",
     "shaders/**/*.wgsl"
   ],
   "scripts": {
-    "test": "bun test ./sdk.test.js ./propcheck.test.js ./np_scipy.test.js",
+    "test": "bun test ./sdk.test.js ./propcheck.test.js ./np_scipy.test.js ./pd.test.js",
     "prepack": "node ./scripts/sync_shaders.mjs copy",
     "postpack": "node ./scripts/sync_shaders.mjs clean"
   },
