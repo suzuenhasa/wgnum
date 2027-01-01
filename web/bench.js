@@ -79,6 +79,7 @@ let adapterSummary = null;
 let probedAdapters = [];
 let oracleMap = new Map();
 let uncapturedErrors = [];
+let uncapturedErrorCount = 0;
 let lastCompleteReport = null;
 let summaryRows = [];
 
@@ -100,10 +101,11 @@ async function acquireGpuRuntime(explicitAdapter = null) {
   wg = createWgNum(device, { shaderBaseUrl: "/shaders", adapter, adapterInfo: info, maxPoolBytes: 512 * 1024 * 1024 });
   device.addEventListener("uncapturederror", (e) => {
     const msg = e.error?.message || String(e.error);
-    uncapturedErrors.push(msg);
-    $("card-errors").textContent = `${uncapturedErrors.length} uncaptured WebGPU error(s)!`;
+    uncapturedErrorCount++;
+    if (uncapturedErrors.length < 25) uncapturedErrors.push(msg);
+    $("card-errors").textContent = `${uncapturedErrorCount} uncaptured WebGPU error(s)!`;
     $("card-errors").className = "s err";
-    log(`[GPU ERROR] ${msg}`);
+    if (uncapturedErrorCount <= 25) log(`[GPU ERROR] ${msg}`);
   });
   device.lost.then((lostInfo) => {
     deviceLostFlag = true;
@@ -1531,6 +1533,7 @@ async function runCompleteSuite() {
   logEl.textContent = "";
   summaryRows = [];
   uncapturedErrors = [];
+  uncapturedErrorCount = 0;
   $("card-errors").textContent = "0 uncaptured WebGPU errors";
   $("card-errors").className = "s";
   document.querySelectorAll(".ms-item").forEach((el) => el.classList.remove("running", "done", "fail"));
@@ -1697,6 +1700,7 @@ async function runCompleteSuite() {
       url: window.location.href,
     },
     adapter: adapterSummary,
+    uncapturedErrorCount,
     uncapturedErrors,
     totals: {
       totalBenchmarks: summaryRows.length,
@@ -1711,12 +1715,12 @@ async function runCompleteSuite() {
   const jsonPretty = JSON.stringify(lastCompleteReport, null, 2);
   jsonOutEl.textContent = jsonPretty;
 
-  const allGreen = failed === 0 && errCount === 0 && uncapturedErrors.length === 0;
+  const allGreen = failed === 0 && errCount === 0 && uncapturedErrorCount === 0;
   $("card-result").textContent = `${passed}/${summaryRows.length} PASS (${durationSec}s)`;
   $("card-result").className = "v " + (allGreen ? "good" : "warn");
   statusLine.textContent = allGreen
     ? `Complete! ${passed}/${summaryRows.length} benchmarks passed in ${durationSec}s with 0 GPU errors. Ready to download or copy JSON!`
-    : `Finished in ${durationSec}s: ${passed}/${summaryRows.length} passed, ${failed} failed, ${errCount} milestone errors, ${uncapturedErrors.length} GPU errors.`;
+    : `Finished in ${durationSec}s: ${passed}/${summaryRows.length} passed, ${failed} failed, ${errCount} milestone errors, ${uncapturedErrorCount} GPU errors.`;
 
   $("btn-run-complete").disabled = false;
   $("btn-download").disabled = false;

@@ -89,6 +89,7 @@ pub mod blas {
     pub const HGEMM_F16: &str = include_str!("../shaders/blas/hgemm_f16.wgsl");
     pub const IGEMM_DP4A: &str = include_str!("../shaders/blas/igemm_dp4a.wgsl");
     pub const TC_GEMM_SUBGROUP_MATRIX: &str = include_str!("../shaders/blas/tc_gemm_subgroup_matrix.wgsl");
+    pub const TC_GEMM_SUBGROUP_MATRIX_8X8: &str = include_str!("../shaders/blas/tc_gemm_subgroup_matrix_8x8.wgsl");
     pub const TC_GEMM_I8_SUBGROUP_MATRIX: &str = include_str!("../shaders/blas/tc_gemm_i8_subgroup_matrix.wgsl");
     pub const TC_GEMM_COOP_WGPU: &str = include_str!("../shaders/blas/tc_gemm_coop_wgpu.wgsl");
 }
@@ -760,6 +761,7 @@ mod tests {
         assert!(blas::IGEMM_DP4A.contains("requires packed_4x8_integer_dot_product;"));
         assert!(blas::TC_GEMM_SUBGROUP_MATRIX.contains("enable chromium_experimental_subgroup_matrix;"));
         assert!(blas::TC_GEMM_SUBGROUP_MATRIX.contains("subgroupMatrixMultiplyAccumulate"));
+        assert!(blas::TC_GEMM_SUBGROUP_MATRIX_8X8.contains("tc_gemm_f16_8x8"));
         assert!(blas::TC_GEMM_I8_SUBGROUP_MATRIX.contains("enable chromium_experimental_subgroup_matrix;"));
         assert!(blas::TC_GEMM_I8_SUBGROUP_MATRIX.contains("tc_gemm_i8_16x16x32"));
         assert!(blas::TC_GEMM_COOP_WGPU.contains("enable wgpu_cooperative_matrix;"));

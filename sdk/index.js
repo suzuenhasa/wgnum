@@ -2831,8 +2831,9 @@ export function createWgNum(device, options = {}) {
         if (!Number.isInteger(M) || !Number.isInteger(N) || !Number.isInteger(K) || M <= 0 || N <= 0 || K <= 0) {
           throw new RangeError(`encodeTcGemmF16: invalid dimensions (${M}x${N}x${K})`);
         }
+        const modName = tileSize === 8 ? "tc_gemm_subgroup_matrix_8x8" : "tc_gemm_subgroup_matrix";
         const ep = tileSize === 8 ? "tc_gemm_f16_8x8" : "tc_gemm_f16_16x16";
-        const pipe = await getPipeline("blas", "tc_gemm_subgroup_matrix", ep);
+        const pipe = await getPipeline("blas", modName, ep);
         const ab = new ArrayBuffer(48), dv = new DataView(ab);
         dv.setUint32(0, M, true); dv.setUint32(4, N, true); dv.setUint32(8, K, true);
         dv.setUint32(12, ldA, true); dv.setUint32(16, ldB, true); dv.setUint32(20, ldC, true);
@@ -3140,7 +3141,11 @@ export function createWgNum(device, options = {}) {
           const pSlA   = await getPipeline("core", "soft_f64_ops", "ozaki_slice_a");
           const pSlB   = await getPipeline("core", "soft_f64_ops", "ozaki_slice_b");
           const pGemm  = useTcF16
-            ? await getPipeline("blas", "tc_gemm_subgroup_matrix", subgroupMatrixF16Tile === 8 ? "tc_gemm_f16_8x8" : "tc_gemm_f16_16x16")
+            ? await getPipeline(
+                "blas",
+                subgroupMatrixF16Tile === 8 ? "tc_gemm_subgroup_matrix_8x8" : "tc_gemm_subgroup_matrix",
+                subgroupMatrixF16Tile === 8 ? "tc_gemm_f16_8x8" : "tc_gemm_f16_16x16"
+              )
             : await getPipeline("blas", "sgemm_nn");
           const pAccum = await getPipeline("core", "soft_f64_ops", "ozaki_accum_plane");
           const tileDim = useTcF16 ? (subgroupMatrixF16Tile === 8 ? 64 : 128) : 128;
