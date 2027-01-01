@@ -238,7 +238,7 @@ let gpuErrorCount = 0;
 
 async function ensureGpu() {
   if (device) return;
-  const res = await requestOptimalDevice({ powerPreference: "high-performance" });
+  const res = await requestOptimalDevice();
   adapter = res.adapter;
   device = res.device;
   device.addEventListener("uncapturederror", (e) => {

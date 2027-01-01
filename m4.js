@@ -286,10 +286,10 @@ export async function runAnisotropicRace(ctx, anisoRatio, canvas) {
   const wgSpmv = Math.ceil(N / 256);
 
   const [sellSrc, pcgSrc, spsvSrc, ic0Src] = await Promise.all([
-    loadText("/shaders/sparse/spmv_sell.wgsl"),
-    loadText("/shaders/sparse/pcg_ops.wgsl"),
-    loadText("/shaders/sparse/spsv_levelset.wgsl"),
-    loadText("/shaders/sparse/ic0_levelset.wgsl"),
+    loadText("/wgnum/shaders/sparse/spmv_sell.wgsl"),
+    loadText("/wgnum/shaders/sparse/pcg_ops.wgsl"),
+    loadText("/wgnum/shaders/sparse/spsv_levelset.wgsl"),
+    loadText("/wgnum/shaders/sparse/ic0_levelset.wgsl"),
   ]);
 
   const pipeSell = await createValidatedPipeline("spmv_sell_race", sellSrc);
@@ -665,11 +665,11 @@ export async function runMilestone4Suite(ctx, onProgress) {
   const N = mat.N;
 
   const [spsvSrc, ic0Src, colorSrc, bsrSrc, sddmmSrc] = await Promise.all([
-    loadText("/shaders/sparse/spsv_levelset.wgsl"),
-    loadText("/shaders/sparse/ic0_levelset.wgsl"),
-    loadText("/shaders/sparse/csrcolor_jp.wgsl"),
-    loadText("/shaders/sparse/spmv_bsr3x3.wgsl"),
-    loadText("/shaders/sparse/sddmm_csr.wgsl"),
+    loadText("/wgnum/shaders/sparse/spsv_levelset.wgsl"),
+    loadText("/wgnum/shaders/sparse/ic0_levelset.wgsl"),
+    loadText("/wgnum/shaders/sparse/csrcolor_jp.wgsl"),
+    loadText("/wgnum/shaders/sparse/spmv_bsr3x3.wgsl"),
+    loadText("/wgnum/shaders/sparse/sddmm_csr.wgsl"),
   ]);
 
   const S = GPUBufferUsage.STORAGE, CD = GPUBufferUsage.COPY_DST, CS = GPUBufferUsage.COPY_SRC;

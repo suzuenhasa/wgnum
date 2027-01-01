@@ -151,8 +151,8 @@ export class OrbitalFitDemo {
     if (this.pipeline) return;
     const { device, loadText, createValidatedPipeline } = this.ctx;
     const [df64Src, demoSrc] = await Promise.all([
-      loadText("/shaders/core/df64.wgsl"),
-      loadText("/shaders/demos/orbital_fit_showcase.wgsl"),
+      loadText("/wgnum/shaders/core/df64.wgsl"),
+      loadText("/wgnum/shaders/demos/orbital_fit_showcase.wgsl"),
     ]);
     this.pipeline = await createValidatedPipeline("orbital_fit_showcase", df64Src + "\n" + demoSrc);
 
@@ -402,8 +402,8 @@ export async function runMilestone1Suite(ctx, onProgress) {
   onProgress("2/7 Running SGEMM Ladder: Naive v0 vs. Bare-Metal Tiled v2 (1024 & 2048)...");
   {
     const [srcV0, srcV2] = await Promise.all([
-      loadText("/shaders/blas/sgemm_v0_naive.wgsl"),
-      loadText("/shaders/blas/sgemm_v2_tiled.wgsl"),
+      loadText("/wgnum/shaders/blas/sgemm_v0_naive.wgsl"),
+      loadText("/wgnum/shaders/blas/sgemm_v2_tiled.wgsl"),
     ]);
     const pipeV0 = await createValidatedPipeline("sgemm_v0_naive", srcV0);
     const pipeV2 = await createValidatedPipeline("sgemm_v2_tiled", srcV2);
@@ -546,7 +546,7 @@ export async function runMilestone1Suite(ctx, onProgress) {
   // --------------------------------------------------------------------------
   onProgress("3/7 Running Hardware-FMA DF64-GEMM (1024x1024) vs. Native cuBLAS DGEMM...");
   {
-    const src = await loadText("/shaders/blas/df64_gemm.wgsl");
+    const src = await loadText("/wgnum/shaders/blas/df64_gemm.wgsl");
     const pipe = await createValidatedPipeline("df64_gemm", src);
 
     const N = 1024;
@@ -646,7 +646,7 @@ export async function runMilestone1Suite(ctx, onProgress) {
   // --------------------------------------------------------------------------
   onProgress("4/7 Running SSYRK Lower (2048x2048) — engine of blocked Cholesky...");
   {
-    const src = await loadText("/shaders/blas/ssyrk_lower.wgsl");
+    const src = await loadText("/wgnum/shaders/blas/ssyrk_lower.wgsl");
     const pipe = await createValidatedPipeline("ssyrk_lower", src);
 
     const N = 2048;
@@ -730,8 +730,8 @@ export async function runMilestone1Suite(ctx, onProgress) {
   onProgress("5/7 Running Blocked STRSM (2048x2048) — engine of blocked Cholesky/LU...");
   {
     const [srcDiag, srcNt] = await Promise.all([
-      loadText("/shaders/blas/strsm_rlt_diag.wgsl"),
-      loadText("/shaders/blas/sgemm_nt_tiled.wgsl"),
+      loadText("/wgnum/shaders/blas/strsm_rlt_diag.wgsl"),
+      loadText("/wgnum/shaders/blas/sgemm_nt_tiled.wgsl"),
     ]);
     const pipeDiag = await createValidatedPipeline("strsm_rlt_diag", srcDiag);
     const pipeNt = await createValidatedPipeline("sgemm_nt_tiled", srcNt);
@@ -917,7 +917,7 @@ export async function runMilestone1Suite(ctx, onProgress) {
   // --------------------------------------------------------------------------
   onProgress("6/7 Running Level-1 AXPY (16M) & Exact df64 DOT (16M)...");
   {
-    const src = await loadText("/shaders/blas/level1_vec.wgsl");
+    const src = await loadText("/wgnum/shaders/blas/level1_vec.wgsl");
     device.pushErrorScope("validation");
     const mod = device.createShaderModule({ label: "level1_vec", code: src });
     const pipeAxpy = device.createComputePipeline({ label: "axpy", layout: "auto", compute: { module: mod, entryPoint: "axpy_main" } });
@@ -1023,7 +1023,7 @@ export async function runMilestone1Suite(ctx, onProgress) {
   // --------------------------------------------------------------------------
   onProgress("7/7 Running Deadlock-Free 3-Pass Exclusive Scan (16M u32)...");
   {
-    const src = await loadText("/shaders/core/exclusive_scan_u32.wgsl");
+    const src = await loadText("/wgnum/shaders/core/exclusive_scan_u32.wgsl");
     device.pushErrorScope("validation");
     const mod = device.createShaderModule({ label: "exclusive_scan_u32", code: src });
     const pipeLocal = device.createComputePipeline({ label: "scan_local", layout: "auto", compute: { module: mod, entryPoint: "scan_local" } });
