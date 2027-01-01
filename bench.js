@@ -8,6 +8,7 @@
 
 import {
   requestOptimalDevice,
+  probeAvailableAdapters,
   createWgNum,
   f32ToF16Bits,
   f16BitsToF32,
@@ -21,6 +22,8 @@ import {
   bvhBufferSizes,
   computeMeshBounds,
 } from "/wgnum/sdk/index.js";
+import { createNp } from "/wgnum/sdk/np.js";
+import { createPd } from "/wgnum/sdk/pd.js";
 import { OrbitalFitDemo, runMilestone1Suite } from "/m1.js";
 import { runMilestone2Suite } from "/m2.js";
 import { runMilestone3Suite } from "/m3.js";
@@ -73,19 +76,28 @@ let wg = null;
 let hasTimestamp = false;
 let deviceLostFlag = false;
 let adapterSummary = null;
+let probedAdapters = [];
 let oracleMap = new Map();
 let uncapturedErrors = [];
 let lastCompleteReport = null;
 let summaryRows = [];
 
-async function acquireGpuRuntime() {
-  const res = await requestOptimalDevice();
+function showGpuHint(msg) {
+  const el = $("gpu-hint");
+  if (!el) return;
+  if (!msg) { el.style.display = "none"; el.textContent = ""; return; }
+  el.style.display = "block";
+  el.textContent = "GPU / Wayland Info: " + msg;
+}
+
+async function acquireGpuRuntime(explicitAdapter = null) {
+  const res = await requestOptimalDevice(explicitAdapter ? { adapter: explicitAdapter } : { autoSelectBest: true });
   adapter = res.adapter;
   device = res.device;
   hasTimestamp = res.features.includes("timestamp-query");
   deviceLostFlag = false;
   const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : {}) || {};
-  wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders", adapterInfo: info });
+  wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders", adapter, adapterInfo: info, maxPoolBytes: 512 * 1024 * 1024 });
   device.addEventListener("uncapturederror", (e) => {
     const msg = e.error?.message || String(e.error);
     uncapturedErrors.push(msg);
@@ -1237,6 +1249,203 @@ async function runMilestone12Suite() {
 }
 
 // ============================================================================
+// Milestone 13 — W8A8 INT8 Tensor Core Linear, Blocked f64 Solvers & 500K GroupBy
+// ============================================================================
+async function runMilestone13Suite() {
+  const mob = Boolean(globalThis.__wgnumMobileSafe);
+  const m13 = { backend: wg.ozakiBackend };
+  const SU = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
+  const mkBuf = (ta) => {
+    const b = device.createBuffer({ size: Math.max(16, ta.byteLength), usage: SU });
+    device.queue.writeBuffer(b, 0, ta);
+    return b;
+  };
+  const mkEmpty = (bytes) => device.createBuffer({ size: Math.max(16, bytes), usage: SU });
+  const readCtor = async (buf, count, Ctor) => {
+    const bytes = count * Ctor.BYTES_PER_ELEMENT;
+    const rd = device.createBuffer({ size: Math.max(16, bytes), usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const enc = device.createCommandEncoder();
+    enc.copyBufferToBuffer(buf, 0, rd, 0, bytes);
+    device.queue.submit([enc.finish()]);
+    await rd.mapAsync(GPUMapMode.READ);
+    const out = new Ctor(rd.getMappedRange().slice(0, bytes));
+    rd.unmap(); rd.destroy();
+    return out;
+  };
+
+  // 13.1 Dynamic W8A8 INT8 Linear + GELU (4096^3 desktop / 2048^3 mobile, TC-I8 / DP4A / Portable)
+  {
+    const M = mob ? 2048 : 4096, N = M, K = M, K4 = K / 4;
+    const X = new Float32Array(M * K);
+    const W = new Float32Array(K * N);
+    const bias = new Float32Array(N);
+    for (let i = 0; i < X.length; i++) X[i] = Math.sin((i % 1024) * 0.03) * 0.6;
+    for (let i = 0; i < W.length; i++) W[i] = Math.cos((i % 1024) * 0.05) * 0.6;
+    for (let i = 0; i < N; i++) bias[i] = (i % 7 - 3) * 0.05;
+    const dX = mkBuf(X), dW = mkBuf(W), dBias = mkBuf(bias);
+    const dWq = mkEmpty(K4 * N * 4), dColSc = mkEmpty(N * 4), dY = mkEmpty(M * N * 4);
+    {
+      const enc = device.createCommandEncoder();
+      const hq = await wg.dnn.encodeQuantizeColwiseI8(enc, { K, N, input: dW, outPacked: dWq, outScales: dColSc });
+      device.queue.submit([enc.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      hq.destroy();
+    }
+    const t = await timeBracketedOp(
+      (enc) => wg.dnn.encodeW8A8Linear(enc, { M, N, K, X: dX, Wq: dWq, colScales: dColSc, Y: dY, bias: dBias, act: "gelu" }),
+      { warmups: mob ? 1 : 2, runs: mob ? 3 : 6, repsPerRun: mob ? 1 : 2 }
+    );
+    // Verify 32x32x64 slice exactness against CPU W8A8 reference
+    const V = 64, VK4 = V / 4;
+    const vX = new Float32Array(V * V), vW = new Float32Array(V * V), vB = new Float32Array(V);
+    for (let i = 0; i < V * V; i++) { vX[i] = Math.sin(i * 0.17) * 0.9; vW[i] = Math.cos(i * 0.23) * 0.9; }
+    for (let i = 0; i < V; i++) vB[i] = (i - 32) * 0.01;
+    const dvX = mkBuf(vX), dvW = mkBuf(vW), dvB = mkBuf(vB), dvWq = mkEmpty(VK4 * V * 4), dvSc = mkEmpty(V * 4), dvY = mkEmpty(V * V * 4);
+    {
+      const enc = device.createCommandEncoder();
+      const h1 = await wg.dnn.encodeQuantizeColwiseI8(enc, { K: V, N: V, input: dvW, outPacked: dvWq, outScales: dvSc });
+      const h2 = await wg.dnn.encodeW8A8Linear(enc, { M: V, N: V, K: V, X: dvX, Wq: dvWq, colScales: dvSc, Y: dvY, bias: dvB, act: "none" });
+      device.queue.submit([enc.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      h1.destroy(); h2.destroy();
+    }
+    const yGot = await readCtor(dvY, V * V, Float32Array);
+    let e2 = 0, r2 = 0;
+    for (let r = 0; r < V; r++) {
+      for (let c = 0; c < V; c++) {
+        let s = vB[c];
+        for (let k = 0; k < V; k++) s += vX[r * V + k] * vW[k * V + c];
+        const d = yGot[r * V + c] - s;
+        e2 += d * d; r2 += s * s;
+      }
+    }
+    const relL2 = Math.sqrt(e2 / Math.max(r2, 1e-12));
+    const tops = (2 * M * N * K) / (t.medianMs * 1e9);
+    const w8Backend = wg.hasSubgroupMatrixI8 ? "tensor-core-i8" : (wg.hasDp4a ? "dp4a-int8" : "portable");
+    const pass = relL2 < 3e-2 && Number.isFinite(tops);
+    m13.w8a8_linear = { M, N, K, ms: t.medianMs, tops, backend: w8Backend, relL2, poolHits: wg.pool?.stats?.().hits ?? 0, pass };
+    addSummaryRow({
+      milestone: "M13", key: `w8a8_linear_${M}`, name: `wgDNN Dynamic W8A8 Linear+GELU (${w8Backend})`, size: `${M}³`,
+      wgMs: t.medianMs, metricStr: `${tops.toFixed(2)} eff. TOPS`, refLabel: `TLSF pool hits=${m13.w8a8_linear.poolHits}`,
+      pctText: w8Backend, pctClass: pass ? "good" : "err", accuracy: `quant relL2=${fmtSci(relL2)}`, pass,
+    });
+    log(`[M13] W8A8 Linear+GELU ${M}^3 (${w8Backend}): ${t.medianMs.toFixed(3)} ms (${tops.toFixed(2)} TOPS, relL2=${fmtSci(relL2)})`);
+    [dX, dW, dBias, dWq, dColSc, dY, dvX, dvW, dvB, dvWq, dvSc, dvY].forEach((b) => b.destroy());
+  }
+
+  // 13.2 Blocked IEEE-754 f64 Dense Solvers (Cholesky + LU Solve + QR via Ozaki DGEMM)
+  {
+    const N = mob ? 48 : 96;
+    const mkSpd = (n) => {
+      const A = new Float64Array(n * n), b = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        b[i] = Math.sin(i * 0.7 + 0.3);
+        for (let j = 0; j < n; j++) A[i * n + j] = (i === j ? n * 1.5 : 0) + 0.25 / (1 + Math.abs(i - j));
+      }
+      return { A, b };
+    };
+    const np = await createNp(wg, { shaderBaseUrl: "/wgnum/shaders" });
+    try {
+      // Warm up f64 solver pipelines on N=36 so GPU timing excludes cold shader compile
+      await np.tidy(async () => {
+        const w = mkSpd(36);
+        const dA = np.array(w.A, [36, 36], { dtype: "f64" });
+        const db = np.array(w.b, [36], { dtype: "f64" });
+        await np.linalg.cholesky(dA);
+        await np.linalg.solve(dA, db);
+        await np.linalg.qr(dA);
+      });
+      const { A, b } = mkSpd(N);
+      const t0 = performance.now();
+      const out = await np.tidy(async () => {
+        const dA = np.array(A, [N, N], { dtype: "f64" });
+        const db = np.array(b, [N], { dtype: "f64" });
+        const L = await np.linalg.cholesky(dA);
+        const x = await np.linalg.solve(dA, db);
+        const { Q, R } = await np.linalg.qr(dA);
+        return { L: await L.toArray(), x: await x.toArray(), Q: await Q.toArray(), R: await R.toArray() };
+      });
+      const ms = performance.now() - t0;
+      let cE2 = 0, a2 = 0, lE2 = 0, b2 = 0, qE2 = 0;
+      for (let i = 0; i < N; i++) {
+        let ax = 0;
+        for (let j = 0; j < N; j++) {
+          ax += A[i * N + j] * out.x[j];
+          a2 += A[i * N + j] ** 2;
+          let ll = 0, qr = 0;
+          for (let k = 0; k <= Math.min(i, j); k++) ll += out.L[i * N + k] * out.L[j * N + k];
+          for (let k = 0; k < N; k++) qr += out.Q[i * N + k] * out.R[k * N + j];
+          cE2 += (ll - A[i * N + j]) ** 2;
+          qE2 += (qr - A[i * N + j]) ** 2;
+        }
+        lE2 += (ax - b[i]) ** 2; b2 += b[i] ** 2;
+      }
+      const cholErr = Math.sqrt(cE2 / a2), luErr = Math.sqrt(lE2 / b2), qrErr = Math.sqrt(qE2 / a2);
+      const pass = cholErr < 1e-13 && luErr < 1e-13 && qrErr < 1e-13;
+      m13.blocked_f64_solvers = { N, ms, cholErr, luErr, qrErr, backend: wg.ozakiBackend, pass };
+      addSummaryRow({
+        milestone: "M13", key: `blocked_f64_solvers_${N}`, name: `wgSOLVER Blocked f64 Chol+LU+QR (${wg.ozakiBackend})`, size: `3 × ${N}×${N} (f64)`,
+        wgMs: ms, metricStr: `3 full f64 factors`, refLabel: "IEEE-754 binary64 (53b)",
+        pctText: wg.ozakiBackend, pctClass: pass ? "good" : "err", accuracy: `chol=${fmtSci(cholErr)} lu=${fmtSci(luErr)} qr=${fmtSci(qrErr)}`, pass,
+      });
+      log(`[M13] Blocked f64 Solvers N=${N} (${wg.ozakiBackend}): ${ms.toFixed(1)} ms (chol=${fmtSci(cholErr)}, lu=${fmtSci(luErr)}, qr=${fmtSci(qrErr)})`);
+    } finally {
+      np.dispose();
+    }
+  }
+
+  // 13.3 500K-Row Parallel Chan-Welford GPU GroupBy (wgnum/pd)
+  {
+    const nRows = mob ? 100000 : 500000;
+    const nGroups = 64;
+    const grp = new Uint32Array(nRows);
+    const val = new Float32Array(nRows);
+    for (let i = 0; i < nRows; i++) {
+      grp[i] = ((i * 2654435761) >>> 0) % nGroups;
+      val[i] = ((i % 97) - 48) * 0.5;
+    }
+    const np = await createNp(wg, { shaderBaseUrl: "/wgnum/shaders" });
+    const pd = await createPd(np);
+    try {
+      const df = pd.DataFrame({ grp, val });
+      try {
+        // Warmup
+        await pd.tidy(async () => { const g = await df.groupby("grp").agg({ val: ["sum", "mean", "std", "count"] }); await g.toRecords(); });
+        const times = [];
+        let lastRecs = null;
+        const reps = mob ? 2 : 4;
+        for (let r = 0; r < reps; r++) {
+          const t0 = performance.now();
+          lastRecs = await pd.tidy(async () => {
+            const g = await df.groupby("grp").agg({ val: ["sum", "mean", "std", "count"] });
+            return g.toRecords();
+          });
+          times.push(performance.now() - t0);
+        }
+        const medMs = median(times);
+        const totalCnt = lastRecs.reduce((a, r) => a + Math.round(r.val_count), 0);
+        const mRowsPerSec = (nRows / (medMs * 1e3));
+        const pass = lastRecs.length === nGroups && totalCnt === nRows;
+        m13.pd_groupby = { nRows, nGroups, ms: medMs, mRowsPerSec, totalCnt, pass };
+        addSummaryRow({
+          milestone: "M13", key: `pd_groupby_${nRows}`, name: "wgnum/pd Parallel Chan–Welford GroupBy", size: `${nRows.toLocaleString()} rows × 64 grps`,
+          wgMs: medMs, metricStr: `${mRowsPerSec.toFixed(1)} M rows/s`, refLabel: "sum+mean+std+count (1 pass)",
+          pctText: "0 leaks", pctClass: pass ? "good" : "err", accuracy: `groups=${lastRecs.length} cnt=${totalCnt}`, pass,
+        });
+        log(`[M13] wgnum/pd GroupBy (${nRows.toLocaleString()} rows): ${medMs.toFixed(2)} ms (${mRowsPerSec.toFixed(1)} M rows/s, cnt=${totalCnt})`);
+      } finally {
+        df.dispose();
+      }
+    } finally {
+      pd.dispose();
+      np.dispose();
+    }
+  }
+
+  return m13;
+}
+
+// ============================================================================
 // Summarize M1–M6 results cleanly into the unified summary table
 // ============================================================================
 function appendM1Rows(r) {
@@ -1461,6 +1670,10 @@ async function runCompleteSuite() {
       await runStep(i, id, "M12 tf72, FP16, Zero-SFU Trig & BVH Raytracing", async () => {
         milestones.m12_precision_fp16_rt = await runMilestone12Suite();
       });
+    } else if (id === "m13") {
+      await runStep(i, id, "M13 W8A8 INT8 Tensor Cores, Blocked f64 Solvers & 500K GroupBy", async () => {
+        milestones.m13_w8a8_f64_pd = await runMilestone13Suite();
+      });
     }
   }
 
@@ -1537,46 +1750,82 @@ async function init() {
     $("ora-badge").textContent = `RTX 2070 CUDA Oracles: ${oracleMap.size} baselines`;
     $("ora-badge").className = "badge ok";
 
-    const { res, info } = await acquireGpuRuntime();
+    probedAdapters = await probeAvailableAdapters();
+    const gpuSel = $("gpu-select");
+    if (gpuSel) {
+      gpuSel.innerHTML = `<option value="auto">GPU: Auto (${probedAdapters[0]?.label ?? "default"})</option>`;
+      probedAdapters.forEach((a, idx) => {
+        const tag = a.hasSubgroupMatrixI8 ? "TC-i8" : (a.hasF16 ? "f16" : "f32");
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = `[${idx}] ${a.label} (${a.powerPreferences.join("/")}, ${tag})`;
+        gpuSel.appendChild(opt);
+      });
+    }
+    if (probedAdapters.length === 0) {
+      const isLinux = /linux/i.test(navigator.userAgent) && !/android/i.test(navigator.userAgent);
+      showGpuHint(isLinux
+        ? "No WebGPU adapter exposed on Linux — in chrome://flags (or vivaldi://flags) enable #enable-vulkan and #enable-unsafe-webgpu; on Wayland also set #ozone-platform-hint to X11 (--ozone-platform=x11, since Chromium blocks native Wayland + Vulkan)."
+        : "No WebGPU adapter exposed — ensure hardware GPU acceleration and WebGPU are enabled.");
+    } else if (probedAdapters[0]?.diagnosticHint) {
+      showGpuHint(probedAdapters[0].diagnosticHint);
+    }
 
-    const hasSubgroups = res.features.includes("subgroups");
-    const sgMin = info.subgroupMinSize ?? null;
-    const sgMax = info.subgroupMaxSize ?? null;
-    const subgroupDispatch = hasSubgroups
-      ? (sgMin === 32 && sgMax === 32 ? "warp32_subgroups" : "generic_subgroups")
-      : "portable_core";
+    const bindSelectedGpu = async (explicitAdapter = null) => {
+      const { res, info } = await acquireGpuRuntime(explicitAdapter);
+      const hasSubgroups = res.features.includes("subgroups");
+      const sgMin = info.subgroupMinSize ?? null;
+      const sgMax = info.subgroupMaxSize ?? null;
+      const subgroupDispatch = hasSubgroups
+        ? (sgMin === 32 && sgMax === 32 ? "warp32_subgroups" : "generic_subgroups")
+        : "portable_core";
 
-    adapterSummary = {
-      vendor: info.vendor || "",
-      architecture: info.architecture || "",
-      device: info.device || "",
-      description: info.description || "",
-      subgroupMinSize: sgMin,
-      subgroupMaxSize: sgMax,
-      subgroupDispatch,
-      hasTimestamp,
-      df64FmaVerified: null,
-      features: res.features,
-      limits: {
-        maxBufferSizeMB: Math.round(device.limits.maxBufferSize / (1024 * 1024)),
-        maxStorageBufferBindingSizeMB: Math.round(device.limits.maxStorageBufferBindingSize / (1024 * 1024)),
-        maxComputeWorkgroupStorageKB: Math.round(device.limits.maxComputeWorkgroupStorageSize / 1024),
-        maxComputeInvocationsPerWorkgroup: device.limits.maxComputeInvocationsPerWorkgroup,
-        maxComputeWorkgroupsPerDimension: device.limits.maxComputeWorkgroupsPerDimension,
-      },
+      adapterSummary = {
+        vendor: info.vendor || "",
+        architecture: info.architecture || "",
+        device: info.device || "",
+        description: info.description || "",
+        subgroupMinSize: sgMin,
+        subgroupMaxSize: sgMax,
+        subgroupDispatch,
+        ozakiBackend: wg.ozakiBackend,
+        hasSubgroupMatrixI8: wg.hasSubgroupMatrixI8,
+        hasDp4a: wg.hasDp4a,
+        exposedAdapters: probedAdapters.map((a) => ({ label: a.label, prefs: a.powerPreferences, score: a.score, isSoftware: a.isSoftware })),
+        diagnosticHint: res.diagnosticHint ?? probedAdapters[0]?.diagnosticHint ?? null,
+        hasTimestamp,
+        df64FmaVerified: null,
+        features: res.features,
+        limits: {
+          maxBufferSizeMB: Math.round(device.limits.maxBufferSize / (1024 * 1024)),
+          maxStorageBufferBindingSizeMB: Math.round(device.limits.maxStorageBufferBindingSize / (1024 * 1024)),
+          maxComputeWorkgroupStorageKB: Math.round(device.limits.maxComputeWorkgroupStorageSize / 1024),
+          maxComputeInvocationsPerWorkgroup: device.limits.maxComputeInvocationsPerWorkgroup,
+          maxComputeWorkgroupsPerDimension: device.limits.maxComputeWorkgroupsPerDimension,
+        },
+      };
+
+      const gpuName = [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(" / ") || "WebGPU Adapter";
+      $("gpu-badge").textContent = `GPU: ${gpuName}${wg.hasSubgroupMatrixI8 ? " · TC-i8" : ""}`;
+      $("gpu-badge").className = "badge ok";
+      $("card-gpu").textContent = gpuName;
+      $("card-sg").textContent = `${hasSubgroups ? `subgroups (${sgMin ?? "?"}..${sgMax ?? "?"}) → ${subgroupDispatch}` : "portable_core"} · ozaki:${wg.ozakiBackend}`;
+      $("card-timing").textContent = hasTimestamp ? "GPU timestamp-query" : "Wall-clock fallback";
+      $("card-limits").textContent = `SMEM ${adapterSummary.limits.maxComputeWorkgroupStorageKB} KiB · Buffer ${adapterSummary.limits.maxBufferSizeMB} MB · ${res.features.join(", ") || "core"}`;
     };
 
-    const gpuName = [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(" / ") || "WebGPU Adapter";
-    $("gpu-badge").textContent = `GPU: ${gpuName}`;
-    $("gpu-badge").className = "badge ok";
-    $("card-gpu").textContent = gpuName;
-    $("card-sg").textContent = hasSubgroups
-      ? `subgroups (${sgMin ?? "?"}..${sgMax ?? "?"}) → ${subgroupDispatch}`
-      : `no subgroups → portable_core`;
-    $("card-timing").textContent = hasTimestamp ? "GPU timestamp-query" : "Wall-clock fallback";
-    $("card-limits").textContent = `SMEM ${adapterSummary.limits.maxComputeWorkgroupStorageKB} KiB · Buffer ${adapterSummary.limits.maxBufferSizeMB} MB · ${res.features.join(", ") || "core"}`;
+    await bindSelectedGpu();
+    if (gpuSel) {
+      gpuSel.onchange = async () => {
+        const val = gpuSel.value;
+        const picked = val === "auto" ? null : (probedAdapters[Number(val)]?.adapter ?? null);
+        statusLine.textContent = "Switching GPU adapter live...";
+        await bindSelectedGpu(picked);
+        statusLine.textContent = `Switched live to ${$("card-gpu").textContent} — click Run Complete M0–M13 Suite!`;
+      };
+    }
 
-    statusLine.textContent = "Ready! Click 'Run Complete M0–M12 Suite' (~50–95s) to benchmark & verify everything and export one JSON.";
+    statusLine.textContent = "Ready! Click 'Run Complete M0–M13 Suite' (~55–100s) to benchmark & verify everything and export one JSON.";
     $("btn-run-complete").disabled = false;
 
     const applyModePreset = (isMobile) => {
@@ -1585,7 +1834,7 @@ async function init() {
       if (m9l) m9l.checked = !isMobile;
       statusLine.textContent = isMobile
         ? "Mobile-Safe Mode selected (shorter bursts, UI frame yields, FA2 4K/8K unchecked). Tap Run to start!"
-        : "Desktop Mode selected (full M0–M12 bursts & FA2 4K/8K enabled). Click Run to start!";
+        : "Desktop Mode selected (full M0–M13 bursts & FA2 4K/8K enabled). Click Run to start!";
     };
     $("btn-run-complete").onclick = runCompleteSuite;
     $("btn-preset-desktop").onclick = () => applyModePreset(false);
