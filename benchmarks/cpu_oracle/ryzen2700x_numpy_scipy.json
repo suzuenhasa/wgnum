@@ -1,0 +1,90 @@
+{
+  "cpu": "x86_64",
+  "cpuCount": 8,
+  "numpyVersion": "2.2.6",
+  "scipyVersion": "1.15.3",
+  "benchmarks": {
+    "matmul_f32_32": {
+      "name": "np.matmul (32\u00d732 f32 \u2014 tiny latency check)",
+      "ms": 0.007
+    },
+    "matmul_f32_2048": {
+      "name": "np.matmul (2048\u00d72048 f32, OpenBLAS)",
+      "ms": 137.671
+    },
+    "matmul_f64_1024": {
+      "name": "np.matmul (1024\u00d71024 f64, OpenBLAS)",
+      "ms": 24.198
+    },
+    "trig_var_4m": {
+      "name": "np.var(sin\u00b2(x) + cos\u00b2(x)) (4.19M f32)",
+      "ms": 45.404
+    },
+    "random_normal_16m": {
+      "name": "np.random.normal (16.8M f32 / 64 MB)",
+      "ms": 172.646
+    },
+    "rfft_1024x4096": {
+      "name": "scipy.fft.rfft (1024\u00d74096 f32, all cores)",
+      "ms": 3.763
+    },
+    "fftconvolve_2d_1024": {
+      "name": "scipy.signal.fftconvolve (1024\u00b2 * 31\u00b2)",
+      "ms": 20.962
+    },
+    "kdtree_32k_k8": {
+      "name": "scipy.spatial.KDTree build + k=8 query (32K 3D, all cores)",
+      "ms": 23.913
+    },
+    "polar_3x3_100k": {
+      "name": "Batched 3\u00d73 Polar F=RS (100K mats, np.linalg.svd)",
+      "ms": 309.573
+    },
+    "norm_cdf_4m": {
+      "name": "scipy.stats.norm.cdf (4.19M f32)",
+      "ms": 137.025
+    }
+  },
+  "heavyBenchmarks": {
+    "matmul_f32_4096": {
+      "name": "np.matmul (4096\u00d74096 f32 \u2014 137.4 GFLOP)",
+      "ms": 649.256
+    },
+    "matmul_f16_4096": {
+      "name": "np.matmul (4096\u00d74096 f16 HGEMM vs CPU f32 BLAS)",
+      "ms": 649.256
+    },
+    "matmul_f64_2048": {
+      "name": "np.matmul (2048\u00d72048 f64 \u2014 17.2 GFLOP Ozaki vs OpenBLAS!)",
+      "ms": 186.729
+    },
+    "trig_var_16m": {
+      "name": "np.var(sin\u00b2(x) + cos\u00b2(x)) (16.8M f32 / 64 MB)",
+      "ms": 146.75
+    },
+    "random_normal_32m": {
+      "name": "np.random.normal (33.5M f32 / 128 MB)",
+      "ms": 341.569
+    },
+    "rfft_4096x4096": {
+      "name": "np.fft.rfft (4096\u00d74096 f32 = 16.8M, all cores)",
+      "ms": 17.809
+    },
+    "fftconvolve_2d_4k": {
+      "name": "sp.signal.fftconvolve (1984\u00d73968 * 65\u00b2 \u2014 7.9MP 2D)",
+      "ms": 193.863
+    },
+    "kdtree_262k_k16": {
+      "name": "sp.spatial.KDTree build + k=16 (262,144 3D pts)",
+      "ms": 426.477
+    },
+    "polar_3x3_500k": {
+      "name": "sp.linalg.polar (500K \u00d7 3\u00d73 F=RS)",
+      "ms": 1583.558
+    },
+    "norm_cdf_16m": {
+      "name": "sp.stats.norm.cdf (16.8M f32 / 64 MB)",
+      "ms": 593.819
+    }
+  }
+}

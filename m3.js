@@ -209,8 +209,8 @@ export class FluidSparseDemo {
   async init() {
     const { device, loadText } = this.ctx;
     const [simSrc, renSrc] = await Promise.all([
-      loadText("/wgnum/shaders/demos/fluid_sparse.wgsl"),
-      loadText("/wgnum/shaders/demos/fluid_render.wgsl"),
+      loadText("/shaders/demos/fluid_sparse.wgsl"),
+      loadText("/shaders/demos/fluid_render.wgsl"),
     ]);
 
     const format = navigator.gpu.getPreferredCanvasFormat();
@@ -549,8 +549,8 @@ export async function runMilestone3Suite(ctx, onProgress) {
   onProgress("2/6 Running wgSPARSE CSR SpMV & SELL-32 SpMV (262k & 1M rows)...");
   {
     const [csrSrc, sellSrc] = await Promise.all([
-      loadText("/wgnum/shaders/sparse/spmv_csr.wgsl"),
-      loadText("/wgnum/shaders/sparse/spmv_sell.wgsl"),
+      loadText("/shaders/sparse/spmv_csr.wgsl"),
+      loadText("/shaders/sparse/spmv_sell.wgsl"),
     ]);
     const pipeCsr = await createValidatedPipeline("spmv_csr_scalar", csrSrc, "spmv_csr_scalar");
     const pipeSell = await createValidatedPipeline("spmv_sell", sellSrc);
@@ -678,7 +678,7 @@ export async function runMilestone3Suite(ctx, onProgress) {
   // --------------------------------------------------------------------------
   onProgress("3/6 Running wgSPARSE CSR SpMM (262k rows x 32 cols — GNN Engine)...");
   {
-    const src = await loadText("/wgnum/shaders/sparse/spmm_csr.wgsl");
+    const src = await loadText("/shaders/sparse/spmm_csr.wgsl");
     const pipe = await createValidatedPipeline("spmm_csr", src);
 
     const Ncols = 32;
@@ -751,7 +751,7 @@ export async function runMilestone3Suite(ctx, onProgress) {
   // --------------------------------------------------------------------------
   onProgress("4/6 Running wgSPARSE Batched Tridiagonal gtsv2 (100,000 x 64 SoA SMEM)...");
   {
-    const src = await loadText("/wgnum/shaders/sparse/gtsv_batched_64.wgsl");
+    const src = await loadText("/shaders/sparse/gtsv_batched_64.wgsl");
     const pipe = await createValidatedPipeline("gtsv_batched_64", src);
 
     const m = 64, batch = 100_000, tot = m * batch;
@@ -836,8 +836,8 @@ export async function runMilestone3Suite(ctx, onProgress) {
   onProgress("5/6 Solving 262,144-unknown 3D Poisson PDE via wgSPARSE Jacobi-PCG (df64 dots)...");
   {
     const [sellSrc, pcgSrc] = await Promise.all([
-      loadText("/wgnum/shaders/sparse/spmv_sell.wgsl"),
-      loadText("/wgnum/shaders/sparse/pcg_ops.wgsl"),
+      loadText("/shaders/sparse/spmv_sell.wgsl"),
+      loadText("/shaders/sparse/pcg_ops.wgsl"),
     ]);
     const pipeSell = await createValidatedPipeline("spmv_sell_pcg", sellSrc);
     device.pushErrorScope("validation");

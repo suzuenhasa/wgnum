@@ -102,7 +102,7 @@
   </div>
 
   <script type="module">
-    import { requestOptimalDevice, createWgNum } from "/wgnum/sdk/index.js";
+    import { requestOptimalDevice, createWgNum } from "/sdk/index.js";
 
     const canvas = document.getElementById("view");
     const statsEl = document.getElementById("stats");
@@ -1912,7 +1912,7 @@
       console.error("[wgnum-sandcastle GPU error]", e.error?.message || e.error);
       statsEl.innerHTML = `<span style="color:#f87171">GPU Error: ${e.error?.message || e.error}</span>`;
     });
-    const wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders" });
+    const wg = createWgNum(device, { shaderBaseUrl: "/shaders" });
     const isSoftware = /swiftshader|llvmpipe|software/i.test(
       `${adapter.info?.vendor || ""} ${adapter.info?.architecture || ""} ${adapter.info?.description || ""}`
     );

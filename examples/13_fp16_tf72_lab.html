@@ -41,7 +41,7 @@
 <body>
 <main>
   <a href="./index.html">&larr; All wgnum Examples</a> &nbsp;&bull;&nbsp;
-  <a href="/wgnum/fuzz.html?only=core_tf72_precision,fp16_mixed_precision,core_soft_f64_ozaki">🧪 Run Property Fuzzer (tf72 + FP16 + Emulated FP64)</a>
+  <a href="/fuzz.html?only=core_tf72_precision,fp16_mixed_precision,core_soft_f64_ozaki">🧪 Run Property Fuzzer (tf72 + FP16 + Emulated FP64)</a>
   <h1>13 &bull; Precision &amp; Speed Ladder: FP16 &bull; Emulated FP64 (Ozaki &amp; 0-ULP) &bull; 72-Bit <code>tf72</code></h1>
   <p class="lead">
     Live GPU verification across every precision tier: <strong>72-bit <code>tf72</code> (~21.67 digits)</strong> beating CPU <code>float64</code> on Hilbert <code>H₁₄–H₁₅</code>, <strong>bit-exact 0-ULP IEEE-754 <code>soft_f64</code> + CUDA-style Ozaki <code>DGEMM</code></strong> on raw zero-copy <code>Float64Array</code>s across <code>10&plusmn;301</code>, and hardware-timed <strong>FP16 (<code>shader-f16</code>)</strong>!
@@ -120,7 +120,7 @@ import {
   tf72ToDecimal,
   packTf72Array,
   unpackTf72Array,
-} from "/wgnum/sdk/index.js";
+} from "/sdk/index.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -249,7 +249,7 @@ async function ensureGpu() {
   });
   hasTs = device.features.has("timestamp-query");
   const info = adapter.info ?? {};
-  wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders", adapterInfo: info });
+  wg = createWgNum(device, { shaderBaseUrl: "/shaders", adapterInfo: info });
   caps = await wg.detectDf64Capabilities();
   $("hwAdapter").textContent = `${info.vendor || "WebGPU"} (${info.architecture || "unknown"})`;
   $("hwF16").textContent = `${wg.hasF16 ? "shader-f16 ✓" : "no shader-f16"} · ${hasTs ? "GPU TS ✓" : "Wall ms"}`;

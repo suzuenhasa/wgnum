@@ -12,7 +12,7 @@ import {
   buildSobol32DirectionTable,
   parseEinsumPlan,
   csrToSell32,
-} from "/wgnum/sdk/index.js";
+} from "/sdk/index.js";
 
 const $ = (id) => document.getElementById(id);
 const logEl = $("log");
@@ -1456,7 +1456,7 @@ async function init() {
     const res = await requestOptimalDevice();
     device = res.device;
     hasTimestamp = res.features.includes("timestamp-query");
-    wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders" });
+    wg = createWgNum(device, { shaderBaseUrl: "/shaders" });
     device.addEventListener("uncapturederror", (e) => {
       log(`[GPU ERROR] ${e.error?.message || e.error}`);
     });
@@ -1467,7 +1467,7 @@ async function init() {
     report.adapter = { vendor: info.vendor || "", architecture: info.architecture || "", features: res.features };
 
     try {
-      const ora = await (await fetch("/wgnum/oracle_m7_m10.json")).json();
+      const ora = await (await fetch("/oracle_m7_m10.json")).json();
       for (const b of ora.benchmarks) oracleMap.set(b.key, b);
       $("ora-badge").textContent = `RTX 2070 CUDA + cuDNN 9 Oracle: ${ora.benchmarks.length} entries`;
       $("ora-badge").className = "badge ok";

@@ -264,14 +264,16 @@ export class WgArray {
   sum(axis = null, opts) { return this._ctx.sum(this, axis, opts); }
   mean(axis = null, opts) { return this._ctx.mean(this, axis, opts); }
 
-  /** Flush pending GPU ops and read back host TypedArray (auto-unpacking `f16`/`df64`/`tf72` to floats!). */
+  /** Flush pending GPU ops and read back host TypedArray in ONE GPU fence (auto-unpacking `f16`/`df64`/`tf72`!). */
   async toArray({ raw = false } = {}) {
     if (this.disposed) throw new Error("Cannot read a disposed WgArray");
-    await this._ctx.flush();
     const info = DTYPE_INFO[this.dtype];
     const bytes = this.size * info.bytes;
-    if (bytes === 0) return new info.Ctor(0);
-    const ab = await this._ctx._readBufferBytes(this._bufRef.buffer, bytes);
+    if (bytes === 0) {
+      await this._ctx.flush();
+      return new info.Ctor(0);
+    }
+    const ab = await this._ctx._flushAndRead(this._bufRef.buffer, bytes);
     if (raw) return new info.Ctor(ab);
     if (this.dtype === "f16") return unpackF16Array(new Uint16Array(ab));
     if (this.dtype === "df64") return unpackDf64Array(new Float32Array(ab));
@@ -356,14 +358,56 @@ export async function createNp(deviceOrWg = null, opts = {}) {
   const liveArrays = new Set();
   const deferredDestroyBufs = new Set();
   const pendingOps = [];
+  const inFlightPromises = new Set();
+  let inFlightSubmits = 0;
   const df64TwiddleCache = new Map();
+  const bufferPool = new Map(); // bucketBytes -> Array<{ buffer: GPUBuffer, bucket: number }>
+  const poolLru = new Set();    // insertion-ordered LRU of pooled entries
+  const maxPoolBytes = opts.maxPoolBytes ?? (512 * 1024 * 1024);
+  let pooledBytes = 0;
+  let pooledCount = 0;
   let rngSeed = BigInt(opts.seed ?? 20270101);
   let rngOffset = 0;
 
+  // TLSF 4-bit bucket sizing: exact powers of 2 up to 1 KiB, then <= 12.5% padding
+  // (prevents rfft [H, W/2+1] 64.03 MiB buffers from doubling to 128 MiB!).
+  function poolBucket(bytes) {
+    const minB = Math.max(256, (bytes + 3) & ~3);
+    if (minB <= 1024) {
+      let b = 256;
+      while (b < minB) b *= 2;
+      return b;
+    }
+    if (minB > 0x70000000) return minB;
+    const lz = Math.clz32(minB - 1);
+    const shift = Math.max(0, 28 - lz);
+    const mask = (1 << shift) - 1;
+    return ((minB + mask) & ~mask) >>> 0;
+  }
+
   function makeBufRef(bytes, label = undefined) {
-    const size = Math.max(16, (bytes + 3) & ~3);
-    const buffer = device.createBuffer({ size, usage: storageUsage(), ...(label ? { label } : {}) });
-    return { buffer, bytes: size, refCount: 0, destroyed: false };
+    const minSize = Math.max(16, (bytes + 3) & ~3);
+    const bucket = maxPoolBytes > 0 ? poolBucket(minSize) : minSize;
+    if (maxPoolBytes > 0) {
+      const list = bufferPool.get(bucket);
+      if (list && list.length > 0) {
+        const entry = list.pop();
+        poolLru.delete(entry);
+        pooledBytes -= bucket;
+        pooledCount--;
+        return { buffer: entry.buffer, bytes: bucket, refCount: 0, destroyed: false, poolable: true };
+      }
+    }
+    const buffer = device.createBuffer({ size: bucket, usage: storageUsage(), ...(label ? { label } : {}) });
+    return { buffer, bytes: bucket, refCount: 0, destroyed: false, poolable: maxPoolBytes > 0 };
+  }
+
+  function clearPool() {
+    for (const entry of poolLru) entry.buffer.destroy();
+    poolLru.clear();
+    bufferPool.clear();
+    pooledBytes = 0;
+    pooledCount = 0;
   }
 
   function writeAligned(buffer, typedArr) {
@@ -391,9 +435,35 @@ export async function createNp(deviceOrWg = null, opts = {}) {
     return slice;
   }
 
-  function destroyBufRefNow(ref) {
+  function destroyBufRefNow(ref, forceDestroy = false) {
     if (ref.destroyed) return;
     ref.destroyed = true;
+    if (!forceDestroy && ref.poolable && ref.bytes <= maxPoolBytes) {
+      // Evict oldest LRU pooled buffers so workload switches never starve new bucket sizes!
+      while (pooledBytes + ref.bytes > maxPoolBytes && poolLru.size > 0) {
+        const oldest = poolLru.values().next().value;
+        poolLru.delete(oldest);
+        const oldList = bufferPool.get(oldest.bucket);
+        if (oldList) {
+          const idx = oldList.indexOf(oldest);
+          if (idx >= 0) oldList.splice(idx, 1);
+          if (oldList.length === 0) bufferPool.delete(oldest.bucket);
+        }
+        oldest.buffer.destroy();
+        pooledBytes -= oldest.bucket;
+        pooledCount--;
+      }
+      if (pooledBytes + ref.bytes <= maxPoolBytes) {
+        const entry = { buffer: ref.buffer, bucket: ref.bytes };
+        let list = bufferPool.get(ref.bytes);
+        if (!list) { list = []; bufferPool.set(ref.bytes, list); }
+        list.push(entry);
+        poolLru.add(entry);
+        pooledBytes += ref.bytes;
+        pooledCount++;
+        return;
+      }
+    }
     ref.buffer.destroy();
   }
 
@@ -410,7 +480,7 @@ export async function createNp(deviceOrWg = null, opts = {}) {
       for (let i = scopeStack.length - 1; i >= 0; i--) scopeStack[i].delete(arr);
       arr._bufRef.refCount--;
       if (arr._bufRef.refCount <= 0) {
-        if (pendingOps.length > 0) {
+        if (pendingOps.length > 0 || inFlightSubmits > 0) {
           deferredDestroyBufs.add(arr._bufRef);
         } else {
           destroyBufRefNow(arr._bufRef);
@@ -425,7 +495,7 @@ export async function createNp(deviceOrWg = null, opts = {}) {
     },
     _fromBuf(buffer, shape, dtype = "f32", bytes = null) {
       const n = shapeSize(shape);
-      const ref = { buffer, bytes: bytes ?? Math.max(16, n * DTYPE_INFO[dtype].bytes), refCount: 0, destroyed: false };
+      const ref = { buffer, bytes: bytes ?? Math.max(16, n * DTYPE_INFO[dtype].bytes), refCount: 0, destroyed: false, poolable: false };
       return new WgArray(ctx, ref, shape, dtype);
     },
     _enqueue(fn, deps = []) {
@@ -441,16 +511,38 @@ export async function createNp(deviceOrWg = null, opts = {}) {
       pendingOps.push({ fn, pinned });
     },
     _readBufferBytes: readBufferBytes,
+    _flushAndRead: flushAndRead,
     _writeAligned: writeAligned,
     _makeBufRef: makeBufRef,
+    submit,
     flush,
   };
 
-  /** Submit all queued GPU operations in ONE command encoder and free deferred temporaries cleanly. */
-  async function flush() {
-    if (pendingOps.length === 0) {
+  function releaseBatch(batch, handles) {
+    for (const h of handles) h?.destroy?.();
+    for (const op of batch) {
+      for (const ref of op.pinned) {
+        ref.refCount--;
+        if (ref.refCount <= 0) deferredDestroyBufs.add(ref);
+      }
+    }
+    if (pendingOps.length === 0 && inFlightSubmits === 0) {
       for (const ref of deferredDestroyBufs) destroyBufRefNow(ref);
       deferredDestroyBufs.clear();
+    }
+  }
+
+  /**
+   * Non-blocking GPU submit: encodes & dispatches all queued operations in ONE command encoder
+   * WITHOUT stalling JS on `onSubmittedWorkDone()`! Pooled temporaries recycle asynchronously
+   * as soon as the GPU finishes — ideal for zero-stall real-time animation & simulation loops.
+   */
+  async function submit() {
+    if (pendingOps.length === 0) {
+      if (inFlightSubmits === 0) {
+        for (const ref of deferredDestroyBufs) destroyBufRefNow(ref);
+        deferredDestroyBufs.clear();
+      }
       return;
     }
     const batch = pendingOps.splice(0, pendingOps.length);
@@ -464,22 +556,63 @@ export async function createNp(deviceOrWg = null, opts = {}) {
       }
       ctx._inFlush = false;
       device.queue.submit([enc.finish()]);
-      if (typeof device.queue.onSubmittedWorkDone === "function") {
-        await device.queue.onSubmittedWorkDone();
+    } catch (err) {
+      ctx._inFlush = false;
+      releaseBatch(batch, handles);
+      throw err;
+    }
+    if (typeof device.queue.onSubmittedWorkDone === "function") {
+      inFlightSubmits++;
+      let done;
+      done = Promise.resolve(device.queue.onSubmittedWorkDone()).finally(() => {
+        inFlightSubmits--;
+        inFlightPromises.delete(done);
+        releaseBatch(batch, handles);
+      });
+      inFlightPromises.add(done);
+    } else {
+      releaseBatch(batch, handles);
+    }
+  }
+
+  /** Submit all queued GPU operations in ONE command encoder and await completion. */
+  async function flush() {
+    await submit();
+    if (inFlightPromises.size > 0) {
+      await Promise.all([...inFlightPromises]);
+    }
+    if (pendingOps.length === 0 && inFlightSubmits === 0) {
+      for (const ref of deferredDestroyBufs) destroyBufRefNow(ref);
+      deferredDestroyBufs.clear();
+    }
+  }
+
+  /** Single-fence flush + readback: appends staging copy onto the SAME CommandEncoder! */
+  async function flushAndRead(buffer, bytes) {
+    const copyBytes = Math.max(4, (bytes + 3) & ~3);
+    const batch = pendingOps.splice(0, pendingOps.length);
+    const handles = [];
+    const staging = device.createBuffer({ size: Math.max(16, copyBytes), usage: mapReadUsage() });
+    const enc = device.createCommandEncoder();
+    inFlightSubmits++;
+    ctx._inFlush = true;
+    try {
+      for (const op of batch) {
+        const h = await op.fn(enc);
+        if (h) handles.push(h);
       }
+      ctx._inFlush = false;
+      enc.copyBufferToBuffer(buffer, 0, staging, 0, copyBytes);
+      device.queue.submit([enc.finish()]);
+      await staging.mapAsync(typeof GPUMapMode !== "undefined" ? GPUMapMode.READ : 1);
+      const slice = staging.getMappedRange().slice(0, bytes);
+      staging.unmap();
+      return slice;
     } finally {
       ctx._inFlush = false;
-      for (const h of handles) h?.destroy?.();
-      for (const op of batch) {
-        for (const ref of op.pinned) {
-          ref.refCount--;
-          if (ref.refCount <= 0) deferredDestroyBufs.add(ref);
-        }
-      }
-      if (pendingOps.length === 0) {
-        for (const ref of deferredDestroyBufs) destroyBufRefNow(ref);
-        deferredDestroyBufs.clear();
-      }
+      staging.destroy();
+      inFlightSubmits--;
+      releaseBatch(batch, handles);
     }
   }
 
@@ -550,6 +683,8 @@ export async function createNp(deviceOrWg = null, opts = {}) {
       numArrays: liveArrays.size,
       numBuffers: seen.size,
       numBytes,
+      pooledBuffers: pooledCount,
+      pooledBytes,
       pendingOps: pendingOps.length,
     };
   }
@@ -920,6 +1055,20 @@ export async function createNp(deviceOrWg = null, opts = {}) {
   }
 
   function binaryOp(opCode, aIn, bIn) {
+    // Fast scalar-operand path for f32: uses flat 1D mulAddScalar/powScalar with zero
+    // scalar GPUBuffer allocation, zero queue.writeBuffer, and zero N-D broadcast div/mod!
+    if (aIn instanceof WgArray && aIn.dtype === "f32" && typeof bIn === "number") {
+      if (opCode === BINARY_OP.add) return unaryOp(UNARY_OP.mulAddScalar, aIn, 1.0, bIn);
+      if (opCode === BINARY_OP.sub) return unaryOp(UNARY_OP.mulAddScalar, aIn, 1.0, -bIn);
+      if (opCode === BINARY_OP.mul) return unaryOp(UNARY_OP.mulAddScalar, aIn, bIn, 0.0);
+      if (opCode === BINARY_OP.div && bIn !== 0) return unaryOp(UNARY_OP.mulAddScalar, aIn, 1.0 / bIn, 0.0);
+      if (opCode === BINARY_OP.pow) return unaryOp(UNARY_OP.powScalar, aIn, bIn, 0.0);
+    } else if (typeof aIn === "number" && bIn instanceof WgArray && bIn.dtype === "f32") {
+      if (opCode === BINARY_OP.add) return unaryOp(UNARY_OP.mulAddScalar, bIn, 1.0, aIn);
+      if (opCode === BINARY_OP.sub) return unaryOp(UNARY_OP.mulAddScalar, bIn, -1.0, aIn);
+      if (opCode === BINARY_OP.mul) return unaryOp(UNARY_OP.mulAddScalar, bIn, aIn, 0.0);
+    }
+
     const dtype = (aIn instanceof WgArray) ? aIn.dtype : ((bIn instanceof WgArray) ? bIn.dtype : "f32");
     const a = asScalar(aIn, dtype);
     const b = asScalar(bIn, dtype);
@@ -985,26 +1134,40 @@ export async function createNp(deviceOrWg = null, opts = {}) {
   }
 
   // Zero-SFU Exact Trig (<= 1.29 ULP across [-102k, +102k], or 48-bit df64!)
-  function sincos(xIn) {
+  function sincosPart(xIn, part) {
     const x = asScalar(xIn);
-    const n = x.size;
-    if (x.dtype === "df64") {
-      const packed = ctx._alloc([n * 2], "df64");
-      ctx._enqueue((enc) => wg.core.encodeDf64Sincos(enc, { n, input: x.buffer, output: packed.buffer }), [x, packed]);
-      return packed;
+    const ownsX = !(xIn instanceof WgArray);
+    try {
+      const n = x.size;
+      if (x.dtype === "df64") {
+        const packed = ctx._alloc([n * 2], "df64");
+        ctx._enqueue((enc) => wg.core.encodeDf64Sincos(enc, { n, input: x.buffer, output: packed.buffer }), [x, packed]);
+        return packed;
+      }
+      const packed = ctx._alloc([n, 2], "f32");
+      ctx._enqueue((enc) => wg.core.encodeSincosExact(enc, { n, input: x.buffer, output: packed.buffer }), [x, packed]);
+      if (part === 0 || part === 1) {
+        const out = ctx._alloc(x.shape, "f32");
+        ctx._enqueue((enc) => wg.core.encodeSliceCopyNdF32(enc, {
+          shape: [n], strIn: [2], strOut: [1], inOffset: part, outOffset: 0, input: packed.buffer, output: out.buffer,
+        }), [packed, out]);
+        packed.dispose();
+        return out;
+      }
+      const s = ctx._alloc(x.shape, "f32");
+      const c = ctx._alloc(x.shape, "f32");
+      ctx._enqueue((enc) => wg.core.encodeSliceCopyNdF32(enc, { shape: [n], strIn: [2], strOut: [1], inOffset: 0, outOffset: 0, input: packed.buffer, output: s.buffer }), [packed, s]);
+      ctx._enqueue((enc) => wg.core.encodeSliceCopyNdF32(enc, { shape: [n], strIn: [2], strOut: [1], inOffset: 1, outOffset: 0, input: packed.buffer, output: c.buffer }), [packed, c]);
+      packed.dispose();
+      return { sin: s, cos: c };
+    } finally {
+      if (ownsX) x.dispose();
     }
-    const packed = ctx._alloc([n, 2], "f32");
-    const s = ctx._alloc(x.shape, "f32");
-    const c = ctx._alloc(x.shape, "f32");
-    ctx._enqueue((enc) => wg.core.encodeSincosExact(enc, { n, input: x.buffer, output: packed.buffer }), [x, packed]);
-    ctx._enqueue((enc) => wg.core.encodeSliceCopyNdF32(enc, { shape: [n], strIn: [2], strOut: [1], inOffset: 0, outOffset: 0, input: packed.buffer, output: s.buffer }), [packed, s]);
-    ctx._enqueue((enc) => wg.core.encodeSliceCopyNdF32(enc, { shape: [n], strIn: [2], strOut: [1], inOffset: 1, outOffset: 0, input: packed.buffer, output: c.buffer }), [packed, c]);
-    packed.dispose();
-    return { sin: s, cos: c };
   }
 
-  function sin(x) { const r = sincos(x); r.cos.dispose(); return r.sin; }
-  function cos(x) { const r = sincos(x); r.sin.dispose(); return r.cos; }
+  function sincos(xIn) { return sincosPart(xIn, 2); }
+  function sin(x) { return sincosPart(x, 0); }
+  function cos(x) { return sincosPart(x, 1); }
   function tan(x) { const r = sincos(x); const t = binaryOp(BINARY_OP.div, r.sin, r.cos); r.sin.dispose(); r.cos.dispose(); return t; }
 
   function atan2(yIn, xIn) {
@@ -1077,6 +1240,33 @@ export async function createNp(deviceOrWg = null, opts = {}) {
     if (a.dtype !== "f32") throw new TypeError(`Reduction currently expects f32 (got ${a.dtype})`);
     if (axis === null || axis === undefined) {
       const outShape = keepdims ? a.shape.map(() => 1) : [1];
+      // Multi-SM 256-workgroup pass-1 reduction for large arrays (> 4096 elems): 300x faster than 1-WG reduce_contig!
+      if (a.size > 4096) {
+        if (op === 4) {
+          const ssq = reduceOp(a, 5, null, { keepdims });
+          const out = unaryOp(UNARY_OP.sqrt, ssq);
+          ssq.dispose();
+          return out;
+        }
+        const wgs = Math.min(256, Math.ceil(a.size / 256));
+        const p1Op = op === 0 || op === 1 ? "sum" : (op === 2 ? "max" : (op === 3 ? "min" : "sumSq"));
+        const partials = ctx._alloc([wgs * 2], "f32"); // wgs * vec2<f32> df64 partials
+        const out = ctx._alloc(outShape, "f32");
+        const dfTmp = ctx._alloc([1], "df64");
+        ctx._enqueue((enc) => wg.core.encodeReducePass1(enc, { n: a.size, input: a.buffer, partials: partials.buffer, op: p1Op, numWorkgroups: wgs }), [a, partials]);
+        if (op === 2 || op === 3) {
+          const vals = ctx._alloc([wgs], "f32");
+          ctx._enqueue((enc) => wg.core.encodeSliceCopyNdF32(enc, { shape: [wgs], strIn: [2], strOut: [1], inOffset: 0, outOffset: 0, input: partials.buffer, output: vals.buffer }), [partials, vals]);
+          ctx._enqueue((enc) => wg.tensor.encodeReduceContig(enc, { mOut: 1, kRed: wgs, src: vals.buffer, dst: out.buffer, dstDf64: dfTmp.buffer, op }), [vals, out, dfTmp]);
+          vals.dispose();
+        } else {
+          const alpha = op === 1 ? (1.0 / a.size) : 1.0;
+          ctx._enqueue((enc) => wg.tensor.encodeReduceContig(enc, { mOut: 1, kRed: wgs * 2, src: partials.buffer, dst: out.buffer, dstDf64: dfTmp.buffer, op: 0, alpha }), [partials, out, dfTmp]);
+        }
+        partials.dispose();
+        dfTmp.dispose();
+        return out;
+      }
       const out = ctx._alloc(outShape, "f32");
       const dfTmp = ctx._alloc([1], "df64");
       ctx._enqueue((enc) => wg.tensor.encodeReduceContig(enc, {
@@ -1328,7 +1518,40 @@ export async function createNp(deviceOrWg = null, opts = {}) {
       } else if (dt === "df64") {
         ctx._enqueue((enc) => wg.blas.encodeDf64Gemm(enc, { M, N, K, A: A.buffer, B: B.buffer, C: out.buffer }), [A, B, out]);
       } else if (dt === "f64") {
-        ctx._enqueue((enc) => wg.blas.encodeDgemm(enc, { M, N, K, A: A.buffer, B: B.buffer, C: out.buffer, mode: opts.mode }), [A, B, out]);
+        const useOzaki = opts.mode ? (opts.mode === "ozaki") : (M * N * K > 65536);
+        if (useOzaki) {
+          // Allocate Ozaki scratch from our LRU pool matching the active backend (`tensor-core` | `dp4a-int8` | `f32`)!
+          const S = 7;
+          const backend = opts.backend ?? wg.ozakiBackend ?? "f32";
+          const isInt8 = backend === "dp4a-int8" || backend === "tensor-core-i8";
+          const kBlkMax = isInt8
+            ? Math.min(K, Math.max(4, Math.min(16384, opts.kBlock ?? 16384)))
+            : Math.min(K, Math.max(4, Math.min(512, opts.kBlock ?? 512)));
+          const kColUnits = isInt8 ? Math.ceil(kBlkMax / 4) : (Math.ceil(kBlkMax / 4) * 4);
+          const nPad = Math.ceil(N / 4) * 4;
+          const maxStorageBind = device.limits?.maxStorageBufferBindingSize ?? 134217728;
+          const planeSizeC = M * nPad;
+          const planeBytes = Math.max(16, planeSizeC * 4);
+          const maxSlots = Math.min(S, Math.max(1, Math.floor(maxStorageBind / planeBytes)));
+          const dExpA = ctx._alloc([Math.max(4, M)], "i32");
+          const dExpB = ctx._alloc([Math.max(4, N)], "i32");
+          const dAs   = ctx._alloc([Math.max(4, S * M * kColUnits)], isInt8 ? "u32" : "f32");
+          const dBs   = ctx._alloc([Math.max(4, S * kColUnits * nPad)], isInt8 ? "u32" : "f32");
+          const dP    = ctx._alloc([Math.max(4, maxSlots * planeSizeC)], isInt8 ? "i32" : "f32");
+          const scratch = {
+            dExpA: dExpA.buffer, dExpB: dExpB.buffer, dAs: dAs.buffer, dBs: dBs.buffer, dP: dP.buffer,
+          };
+          ctx._enqueue(
+            (enc) => wg.blas.encodeDgemm(enc, {
+              M, N, K, A: A.buffer, B: B.buffer, C: out.buffer,
+              mode: "ozaki", backend, kBlock: opts.kBlock ?? (isInt8 ? 16384 : 512), scratch,
+            }),
+            [A, B, out, dExpA, dExpB, dAs, dBs, dP],
+          );
+          dExpA.dispose(); dExpB.dispose(); dAs.dispose(); dBs.dispose(); dP.dispose();
+        } else {
+          ctx._enqueue((enc) => wg.blas.encodeDgemm(enc, { M, N, K, A: A.buffer, B: B.buffer, C: out.buffer, mode: "exact" }), [A, B, out]);
+        }
       } else if (dt === "tf72") {
         ctx._enqueue((enc) => wg.core.encodeTf72Gemm(enc, { M, N, K, A: A.buffer, B: B.buffer, C: out.buffer }), [A, B, out]);
       } else if (dt === "c64") {
@@ -2023,20 +2246,28 @@ export async function createNp(deviceOrWg = null, opts = {}) {
     return { seed, offset };
   }
 
+  function allocPhilox(sh, dtype, nVec4) {
+    const ref = makeBufRef(Math.max(16, nVec4 * 16));
+    return new WgArray(ctx, ref, sh, dtype);
+  }
+
   const random = {
     seed(s) { rngSeed = BigInt(s); rngOffset = 0; },
 
     uniform(low = 0.0, high = 1.0, shape = [1], { seed = null, dtype = "f32" } = {}) {
       const sh = Array.isArray(shape) ? shape : [shape];
       const n = shapeSize(sh);
-      const { seed: sd, offset } = nextRng(n, seed);
       if (dtype === "df64") {
-        const out = ctx._alloc(sh, "df64");
-        ctx._enqueue((enc) => wg.rand.encodePhiloxUniformDf64(enc, { n, output: out.buffer, seed: sd, offset }), [out]);
+        const nVec4 = Math.ceil(n / 2);
+        const { seed: sd, offset } = nextRng(nVec4 * 4, seed);
+        const out = allocPhilox(sh, "df64", nVec4);
+        ctx._enqueue((enc) => wg.rand.encodePhiloxUniformDf64(enc, { nVec4, output: out.buffer, seed: sd, offset }), [out]);
         return out;
       }
-      const raw = ctx._alloc(sh, "f32");
-      ctx._enqueue((enc) => wg.rand.encodePhiloxUniform(enc, { n, output: raw.buffer, seed: sd, offset }), [raw]);
+      const nVec4 = Math.ceil(n / 4);
+      const { seed: sd, offset } = nextRng(n, seed);
+      const raw = allocPhilox(sh, "f32", nVec4);
+      ctx._enqueue((enc) => wg.rand.encodePhiloxUniform(enc, { nVec4, output: raw.buffer, seed: sd, offset }), [raw]);
       if (low === 0.0 && high === 1.0) return raw;
       const out = unaryOp(UNARY_OP.mulAddScalar, raw, high - low, low);
       raw.dispose();
@@ -2048,9 +2279,10 @@ export async function createNp(deviceOrWg = null, opts = {}) {
     normal(loc = 0.0, scale = 1.0, shape = [1], { seed = null } = {}) {
       const sh = Array.isArray(shape) ? shape : [shape];
       const n = shapeSize(sh);
+      const nVec4 = Math.ceil(n / 4);
       const { seed: sd, offset } = nextRng(n, seed);
-      const out = ctx._alloc(sh, "f32");
-      ctx._enqueue((enc) => wg.rand.encodePhiloxNormal(enc, { n, output: out.buffer, mean: loc, stddev: scale, seed: sd, offset }), [out]);
+      const out = allocPhilox(sh, "f32", nVec4);
+      ctx._enqueue((enc) => wg.rand.encodePhiloxNormal(enc, { nVec4, output: out.buffer, mean: loc, stddev: scale, seed: sd, offset }), [out]);
       return out;
     },
 
@@ -2059,36 +2291,40 @@ export async function createNp(deviceOrWg = null, opts = {}) {
     poisson(lam = 1.0, shape = [1], { seed = null } = {}) {
       const sh = Array.isArray(shape) ? shape : [shape];
       const n = shapeSize(sh);
+      const nVec4 = Math.ceil(n / 4);
       const { seed: sd, offset } = nextRng(n, seed);
-      const out = ctx._alloc(sh, "u32");
-      ctx._enqueue((enc) => wg.rand.encodePhiloxPoisson(enc, { n, output: out.buffer, lambda: lam, seed: sd, offset }), [out]);
+      const out = allocPhilox(sh, "u32", nVec4);
+      ctx._enqueue((enc) => wg.rand.encodePhiloxPoisson(enc, { nVec4, output: out.buffer, lambda: lam, seed: sd, offset }), [out]);
       return out;
     },
 
     exponential(scale = 1.0, shape = [1], { seed = null } = {}) {
       const sh = Array.isArray(shape) ? shape : [shape];
       const n = shapeSize(sh);
+      const nVec4 = Math.ceil(n / 4);
       const { seed: sd, offset } = nextRng(n, seed);
-      const out = ctx._alloc(sh, "f32");
-      ctx._enqueue((enc) => wg.rand.encodePhiloxExp(enc, { n, output: out.buffer, rate: 1.0 / scale, seed: sd, offset }), [out]);
+      const out = allocPhilox(sh, "f32", nVec4);
+      ctx._enqueue((enc) => wg.rand.encodePhiloxExp(enc, { nVec4, output: out.buffer, rate: 1.0 / scale, seed: sd, offset }), [out]);
       return out;
     },
 
     gamma(shapeParam, scale = 1.0, shape = [1], { seed = null } = {}) {
       const sh = Array.isArray(shape) ? shape : [shape];
       const n = shapeSize(sh);
+      const nVec4 = Math.ceil(n / 4);
       const { seed: sd, offset } = nextRng(n, seed);
-      const out = ctx._alloc(sh, "f32");
-      ctx._enqueue((enc) => wg.rand.encodePhiloxGamma(enc, { n, output: out.buffer, shape: shapeParam, scale, seed: sd, offset }), [out]);
+      const out = allocPhilox(sh, "f32", nVec4);
+      ctx._enqueue((enc) => wg.rand.encodePhiloxGamma(enc, { nVec4, output: out.buffer, shape: shapeParam, scale, seed: sd, offset }), [out]);
       return out;
     },
 
     lognormal(meanVal = 0.0, sigma = 1.0, shape = [1], { seed = null } = {}) {
       const sh = Array.isArray(shape) ? shape : [shape];
       const n = shapeSize(sh);
+      const nVec4 = Math.ceil(n / 4);
       const { seed: sd, offset } = nextRng(n, seed);
-      const out = ctx._alloc(sh, "f32");
-      ctx._enqueue((enc) => wg.rand.encodePhiloxLogNormal(enc, { n, output: out.buffer, mean: meanVal, stddev: sigma, seed: sd, offset }), [out]);
+      const out = allocPhilox(sh, "f32", nVec4);
+      ctx._enqueue((enc) => wg.rand.encodePhiloxLogNormal(enc, { nVec4, output: out.buffer, mean: meanVal, stddev: sigma, seed: sd, offset }), [out]);
       return out;
     },
 
@@ -2126,7 +2362,7 @@ export async function createNp(deviceOrWg = null, opts = {}) {
       const cdf = cumsum(pArr);
       const { seed: sd, offset } = nextRng(n, seed);
       const out = ctx._alloc(sh, "u32");
-      ctx._enqueue((enc) => wg.rand.encodePhiloxCategorical(enc, { n, k: pArr.size, cdf: cdf.buffer, output: out.buffer, seed: sd, offset }), [cdf, out]);
+      ctx._enqueue((enc) => wg.rand.encodePhiloxCategorical(enc, { n, numClasses: pArr.size, cdf: cdf.buffer, output: out.buffer, seed: sd, offset }), [cdf, out]);
       cdf.dispose();
       if (pArr !== probs) pArr.dispose();
       return out;
@@ -2143,9 +2379,10 @@ export async function createNp(deviceOrWg = null, opts = {}) {
         if (ref.refCount <= 0) deferredDestroyBufs.add(ref);
       }
     }
-    for (const ref of deferredDestroyBufs) destroyBufRefNow(ref);
+    for (const ref of deferredDestroyBufs) destroyBufRefNow(ref, true);
     deferredDestroyBufs.clear();
-    for (const ref of df64TwiddleCache.values()) destroyBufRefNow(ref);
+    clearPool();
+    for (const ref of df64TwiddleCache.values()) destroyBufRefNow(ref, true);
     df64TwiddleCache.clear();
   }
 
@@ -2174,7 +2411,7 @@ export async function createNp(deviceOrWg = null, opts = {}) {
   const np = {
     wg, device, _ctx: ctx,
     WgArray,
-    tidy, keep, flush, memory, dispose,
+    tidy, keep, submit, flush, memory, clearPool, dispose,
 
     // Creation
     array, asarray: array, zeros, ones, full,
@@ -2259,6 +2496,9 @@ export async function createNp(deviceOrWg = null, opts = {}) {
     _unaryOp: unaryOp,
     _binaryOp: binaryOp,
   };
+
+  // Wire convenience methods called by `WgArray` instances (`.T`, `.astype()`, `.add()`, etc.)
+  Object.assign(ctx, { transpose, astype, copy, slice, add, sub, mul, div, matmul, sum, mean });
 
   return np;
 }

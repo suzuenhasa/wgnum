@@ -148,8 +148,8 @@ export class HairFurDemo {
   async init() {
     const { device, loadText } = this.ctx;
     const [simCode, renCode] = await Promise.all([
-      loadText("/wgnum/shaders/demos/hair_gtsv2.wgsl"),
-      loadText("/wgnum/shaders/demos/hair_render.wgsl"),
+      loadText("/shaders/demos/hair_gtsv2.wgsl"),
+      loadText("/shaders/demos/hair_render.wgsl"),
     ]);
 
     const format = navigator.gpu.getPreferredCanvasFormat();
@@ -592,9 +592,9 @@ export async function runMilestone5Suite(ctx, onProgress) {
   onProgress("1/3 Running wgSOLVER Blocked Householder QR geqrf (1024 & 2048)...");
   {
     const [sPan, sTw, sGemm] = await Promise.all([
-      loadText("/wgnum/shaders/solver/geqrf_panel_32.wgsl"),
-      loadText("/wgnum/shaders/solver/qr_apply_tw.wgsl"),
-      loadText("/wgnum/shaders/blas/sgemm_v2_tiled.wgsl"),
+      loadText("/shaders/solver/geqrf_panel_32.wgsl"),
+      loadText("/shaders/solver/qr_apply_tw.wgsl"),
+      loadText("/shaders/blas/sgemm_v2_tiled.wgsl"),
     ]);
     const pipePan = await createValidatedPipeline("geqrf_panel_32", sPan);
     const pipeTw  = await createValidatedPipeline("qr_apply_tw", sTw);
@@ -713,8 +713,8 @@ export async function runMilestone5Suite(ctx, onProgress) {
   onProgress("2/3 Solving 262k Non-Symmetric 3D Convection-Diffusion PDE via BiCGSTAB (df64 dots)...");
   {
     const [csrSrc, bicgSrc] = await Promise.all([
-      loadText("/wgnum/shaders/sparse/spmv_csr.wgsl"),
-      loadText("/wgnum/shaders/sparse/bicgstab_ops.wgsl"),
+      loadText("/shaders/sparse/spmv_csr.wgsl"),
+      loadText("/shaders/sparse/bicgstab_ops.wgsl"),
     ]);
     const pipeSpmv = await createValidatedPipeline("spmv_bicg", csrSrc, "spmv_csr_scalar");
     const mod = device.createShaderModule({ label: "bicgstab", code: bicgSrc });
@@ -900,8 +900,8 @@ export async function runMilestone5Suite(ctx, onProgress) {
   onProgress("3/3 Running Deadlock-Free 4-Bit LSD GPU Radix Sort (4,194,304 KV pairs)...");
   {
     const [radSrc, scanSrc] = await Promise.all([
-      loadText("/wgnum/shaders/core/radix_sort_u32.wgsl"),
-      loadText("/wgnum/shaders/core/exclusive_scan_u32.wgsl"),
+      loadText("/shaders/core/radix_sort_u32.wgsl"),
+      loadText("/shaders/core/exclusive_scan_u32.wgsl"),
     ]);
     const radMod = device.createShaderModule({ label: "radix_sort", code: radSrc });
     const scanMod = device.createShaderModule({ label: "scan_radix", code: scanSrc });

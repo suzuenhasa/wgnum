@@ -20,7 +20,7 @@
   <pre id="out">Click the button above to run...</pre>
 
   <script type="module">
-    import { requestOptimalDevice, createWgNum } from "/wgnum/sdk/index.js";
+    import { requestOptimalDevice, createWgNum } from "/sdk/index.js";
 
     const out = document.getElementById("out");
     const cv = document.getElementById("spec");
@@ -28,7 +28,7 @@
     document.getElementById("run").onclick = async () => {
       out.textContent = "Synthesizing 1,024 x 4096 real chirp signals...\n";
       const { device } = await requestOptimalDevice();
-      const wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders" });
+      const wg = createWgNum(device, { shaderBaseUrl: "/shaders" });
 
       const n = 4096;
       const batch = 1024;

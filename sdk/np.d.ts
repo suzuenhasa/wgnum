@@ -8,6 +8,8 @@ export interface WgMemoryInfo {
   numArrays: number;
   numBuffers: number;
   numBytes: number;
+  pooledBuffers: number;
+  pooledBytes: number;
   pendingOps: number;
 }
 
@@ -123,8 +125,10 @@ export interface WgNpRuntime {
   WgArray: typeof WgArray;
   tidy<T>(fn: () => T): T;
   keep<T>(arr: T): T;
+  submit(): Promise<void>;
   flush(): Promise<void>;
   memory(): WgMemoryInfo;
+  clearPool(): void;
   dispose(): void;
 
   array(data: ArrayLikeInput, shape?: number[] | WgDtype | null, opts?: { dtype?: WgDtype; shape?: number[] }): WgArray;

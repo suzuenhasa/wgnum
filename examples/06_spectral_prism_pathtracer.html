@@ -91,7 +91,7 @@
   </div>
 
   <script type="module">
-    import { requestOptimalDevice, createWgNum, buildSobol32DirectionTable } from "/wgnum/sdk/index.js";
+    import { requestOptimalDevice, createWgNum, buildSobol32DirectionTable } from "/sdk/index.js";
 
     const canvas = document.getElementById("view");
     const statsEl = document.getElementById("stats");
@@ -1000,7 +1000,7 @@ fn fs_blit(in: VsOut) -> @location(0) vec4<f32> {
 
     async function main() {
       const { device } = await requestOptimalDevice();
-      const wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders" });
+      const wg = createWgNum(device, { shaderBaseUrl: "/shaders" });
       const ctx = canvas.getContext("webgpu");
       const fmt = navigator.gpu.getPreferredCanvasFormat();
       ctx.configure({ device, format: fmt, alphaMode: "opaque" });

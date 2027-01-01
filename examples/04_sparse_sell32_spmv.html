@@ -18,7 +18,7 @@
   <pre id="out">Click the button above to run...</pre>
 
   <script type="module">
-    import { requestOptimalDevice, createWgNum, csrToSell32 } from "/wgnum/sdk/index.js";
+    import { requestOptimalDevice, createWgNum, csrToSell32 } from "/sdk/index.js";
 
     const out = document.getElementById("out");
 
@@ -71,7 +71,7 @@
       const convMs = performance.now() - tConv0;
 
       const { device } = await requestOptimalDevice();
-      const wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders" });
+      const wg = createWgNum(device, { shaderBaseUrl: "/shaders" });
 
       const bOff = uploadStorage(device, sell.sliceOff);
       const bCol = uploadStorage(device, sell.sellCol);

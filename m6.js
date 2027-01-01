@@ -217,9 +217,9 @@ export class SvdVideoDenoiserDemo {
     this.gpuCtx.configure({ device, format: this.format, alphaMode: "opaque" });
 
     const [denSrc, svdSrc, renSrc] = await Promise.all([
-      loadText("/wgnum/shaders/demos/svd_video_denoiser.wgsl"),
-      loadText("/wgnum/shaders/solver/gesvdj_batched_16.wgsl"),
-      loadText("/wgnum/shaders/demos/svd_video_render.wgsl"),
+      loadText("/shaders/demos/svd_video_denoiser.wgsl"),
+      loadText("/shaders/solver/gesvdj_batched_16.wgsl"),
+      loadText("/shaders/demos/svd_video_render.wgsl"),
     ]);
 
     const modDen = device.createShaderModule({ label: "svd_video_denoiser", code: denSrc });
@@ -566,10 +566,10 @@ export class FftSpectralLabDemo {
     this.gpuCtx.configure({ device, format: this.format, alphaMode: "opaque" });
 
     const [labSrc, fftSrc, trSrc, renSrc] = await Promise.all([
-      loadText("/wgnum/shaders/demos/fft_spectral_lab.wgsl"),
-      loadText("/wgnum/shaders/fft/fft_1d_c2c.wgsl"),
-      loadText("/wgnum/shaders/fft/fft_2d_c2c.wgsl"),
-      loadText("/wgnum/shaders/demos/fft_spectral_render.wgsl"),
+      loadText("/shaders/demos/fft_spectral_lab.wgsl"),
+      loadText("/shaders/fft/fft_1d_c2c.wgsl"),
+      loadText("/shaders/fft/fft_2d_c2c.wgsl"),
+      loadText("/shaders/demos/fft_spectral_render.wgsl"),
     ]);
 
     const modLab = device.createShaderModule({ label: "fft_spectral_lab", code: labSrc });
@@ -837,11 +837,11 @@ export async function runMilestone6Suite(ctx, onProgress) {
 
   // Load all wgFFT shaders once
   const [fft1dSrc, r2cSrc, trSrc, df64Lib, fftDf64Body] = await Promise.all([
-    loadText("/wgnum/shaders/fft/fft_1d_c2c.wgsl"),
-    loadText("/wgnum/shaders/fft/fft_1d_r2c_c2r.wgsl"),
-    loadText("/wgnum/shaders/fft/fft_2d_c2c.wgsl"),
-    loadText("/wgnum/shaders/core/df64.wgsl"),
-    loadText("/wgnum/shaders/fft/fft_1d_df64.wgsl"),
+    loadText("/shaders/fft/fft_1d_c2c.wgsl"),
+    loadText("/shaders/fft/fft_1d_r2c_c2r.wgsl"),
+    loadText("/shaders/fft/fft_2d_c2c.wgsl"),
+    loadText("/shaders/core/df64.wgsl"),
+    loadText("/shaders/fft/fft_1d_df64.wgsl"),
   ]);
 
   const pipeFft1024R4 = await createValidatedPipeline("fft_1d_1024_r4", fft1dSrc, "fft_1d_1024_r4");
@@ -1246,10 +1246,10 @@ export async function runMilestone6Suite(ctx, onProgress) {
   // --------------------------------------------------------------------------
   onProgress("6/7 Running wgSOLVER Tier 2: Top-16 SymEigen `syevdx` (1024 & 2048 — SmartPCA)...");
   const [subSrc, orthSrc, syev32Src, svd32Src] = await Promise.all([
-    loadText("/wgnum/shaders/solver/subspace_ops_32.wgsl"),
-    loadText("/wgnum/shaders/solver/ts_orth_qr_32.wgsl"),
-    loadText("/wgnum/shaders/solver/syevj_32.wgsl"),
-    loadText("/wgnum/shaders/solver/gesvdj_32.wgsl"),
+    loadText("/shaders/solver/subspace_ops_32.wgsl"),
+    loadText("/shaders/solver/ts_orth_qr_32.wgsl"),
+    loadText("/shaders/solver/syevj_32.wgsl"),
+    loadText("/shaders/solver/gesvdj_32.wgsl"),
   ]);
   const pipeTsNN   = await createValidatedPipeline("ts_gemm_nn_32", subSrc, "ts_gemm_nn_32");
   const pipeTsTN   = await createValidatedPipeline("ts_gemm_tn_32", subSrc, "ts_gemm_tn_32");

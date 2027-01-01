@@ -131,7 +131,7 @@ import {
   requestOptimalDevice,
   computeMeshBounds,
   buildSobol32DirectionTable,
-} from "/wgnum/sdk/index.js";
+} from "/sdk/index.js";
 
 // ============================================================================
 // Procedural AAA Architectural Sanctuary Geometry Builder
@@ -1628,7 +1628,7 @@ async function main() {
     return;
   }
 
-  const wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders", adapterInfo: adapter.info });
+  const wg = createWgNum(device, { shaderBaseUrl: "/shaders", adapterInfo: adapter.info });
   const ctx = canvas.getContext("webgpu");
   const format = navigator.gpu.getPreferredCanvasFormat();
   ctx.configure({ device, format, alphaMode: "opaque" });

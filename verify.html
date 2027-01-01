@@ -61,10 +61,10 @@
     <button id="btnRun">▶ Run Complete Verification</button>
     <button id="btnCopy" class="sec" disabled>Copy JSON Report</button>
     <button id="btnDownload" class="sec" disabled>Download JSON</button>
-    <a href="/wgnum/" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">&larr; Home</a>
-    <a href="/wgnum/bench.html" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">⚡ Benchmarks (M0–M12)</a>
-    <a href="/wgnum/examples/" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">🎨 Demos</a>
-    <a href="/wgnum/fuzz.html" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">🧪 Fuzzer</a>
+    <a href="/" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">&larr; Home</a>
+    <a href="/bench.html" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">⚡ Benchmarks (M0–M12)</a>
+    <a href="/examples/" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">🎨 Demos</a>
+    <a href="/fuzz.html" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">🧪 Fuzzer</a>
     <span id="status" class="sub" style="margin:0;">Ready.</span>
   </div>
 
@@ -96,7 +96,7 @@ import {
   csrToSell32,
   analyzeLevelSets,
   buildSobol32DirectionTable,
-} from "/wgnum/sdk/index.js";
+} from "/sdk/index.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -159,7 +159,7 @@ async function runSuite() {
 
   const tSuite0 = performance.now();
   const { adapter, device, features } = await requestOptimalDevice();
-  const wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders" });
+  const wg = createWgNum(device, { shaderBaseUrl: "/shaders" });
   const caps = await wg.detectDf64Capabilities();
 
   const info = adapter.info ?? (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : {});
@@ -826,7 +826,7 @@ async function runSuite() {
     const adapter2 = await navigator.gpu.requestAdapter();
     const dev16k = await adapter2.requestDevice(); // default baseline limits: 16,384 B SMEM, 8 storage buffers!
     try {
-      const wg16 = createWgNum(dev16k, { shaderBaseUrl: "/wgnum/shaders" });
+      const wg16 = createWgNum(dev16k, { shaderBaseUrl: "/shaders" });
       const smem = dev16k.limits.maxComputeWorkgroupStorageSize;
       // 11a. Batched 16x16 SVD (auto-routes to 9.1 KB 16k fallback!) on 1e-14*I (check all 16 singular values + ortho!)
       const A = new Float32Array(256);

@@ -70,7 +70,7 @@
     import * as THREE from "three/webgpu";
     import { wgslFn, uniform, texture, attribute, positionWorld, cameraPosition, vec2 } from "three/tsl";
     import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-    import { requestOptimalDevice, createWgNum } from "/wgnum/sdk/index.js";
+    import { requestOptimalDevice, createWgNum } from "/sdk/index.js";
 
     const stat = document.getElementById("stat");
 
@@ -1137,7 +1137,7 @@
         console.error("[WebGPU uncapturederror]", e.error?.message || e.error);
         stat.textContent = `GPU Error: ${e.error?.message || e.error}`;
       });
-      const wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders" });
+      const wg = createWgNum(device, { shaderBaseUrl: "/shaders" });
 
       const urlParams = new URLSearchParams(window.location.search);
       const qOverride = urlParams.get("quality");

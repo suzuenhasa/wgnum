@@ -20,10 +20,10 @@ import {
   tf72ToExactRational,
   packTf72Array,
   unpackTf72Array,
-} from "/wgnum/sdk/index.js";
-import { createRng, gen, checkProperty } from "/wgnum/sdk/propcheck.js";
-import { createNp } from "/wgnum/sdk/np.js";
-import { createScipy } from "/wgnum/sdk/scipy.js";
+} from "/sdk/index.js";
+import { createRng, gen, checkProperty } from "/sdk/propcheck.js";
+import { createNp } from "/sdk/np.js";
+import { createScipy } from "/sdk/scipy.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -1865,7 +1865,7 @@ async function ensureGpu() {
   adapter = res.adapter;
   device = res.device;
   const info = adapter.info ?? (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : {});
-  wg = createWgNum(device, { shaderBaseUrl: "/wgnum/shaders", adapterInfo: info });
+  wg = createWgNum(device, { shaderBaseUrl: "/shaders", adapterInfo: info });
   caps = await wg.detectDf64Capabilities();
   adapterMeta = {
     vendor: info.vendor || "unknown",

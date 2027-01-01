@@ -175,8 +175,8 @@ export class CorotationalSoftBodyDemo {
   async init() {
     const { device, loadText } = this.ctx;
     const [simCode, renCode] = await Promise.all([
-      loadText("/wgnum/shaders/demos/softbody_corotational.wgsl"),
-      loadText("/wgnum/shaders/demos/softbody_render.wgsl"),
+      loadText("/shaders/demos/softbody_corotational.wgsl"),
+      loadText("/shaders/demos/softbody_render.wgsl"),
     ]);
 
     const format = navigator.gpu.getPreferredCanvasFormat();
@@ -535,7 +535,7 @@ export async function runMilestone2Suite(ctx, onProgress) {
   // --------------------------------------------------------------------------
   onProgress("2/6 Running wgSOLVER potrfBatched (100,000 x 16x16 SPD matrices)...");
   {
-    const src = await loadText("/wgnum/shaders/solver/potrf_batched_16.wgsl");
+    const src = await loadText("/shaders/solver/potrf_batched_16.wgsl");
     const pipe = await createValidatedPipeline("potrf_batched_16", src);
 
     const B = 100_000, n = 16;
@@ -629,7 +629,7 @@ export async function runMilestone2Suite(ctx, onProgress) {
   // --------------------------------------------------------------------------
   onProgress("3/6 Running wgSOLVER syevjBatched (10,000 x 16x16 Symmetric Eigen)...");
   {
-    const src = await loadText("/wgnum/shaders/solver/syevj_batched_16.wgsl");
+    const src = await loadText("/shaders/solver/syevj_batched_16.wgsl");
     const pipe = await createValidatedPipeline("syevj_batched_16", src);
 
     const B = 10_000, n = 16;
@@ -719,7 +719,7 @@ export async function runMilestone2Suite(ctx, onProgress) {
   // --------------------------------------------------------------------------
   onProgress("4/6 Running wgSOLVER gesvdjBatched (10,000 x 16x16 Batched SVD)...");
   {
-    const src = await loadText("/wgnum/shaders/solver/gesvdj_batched_16.wgsl");
+    const src = await loadText("/shaders/solver/gesvdj_batched_16.wgsl");
     const pipe = await createValidatedPipeline("gesvdj_batched_16", src);
 
     const B = 10_000;
@@ -810,9 +810,9 @@ export async function runMilestone2Suite(ctx, onProgress) {
   onProgress("5/6 Running wgSOLVER Blocked Dense Cholesky potrf (1024 & 2048)...");
   {
     const [sDiag, sTrsm, sSyrk] = await Promise.all([
-      loadText("/wgnum/shaders/solver/potrf_diag_64.wgsl"),
-      loadText("/wgnum/shaders/blas/strsm_rlt_diag.wgsl"),
-      loadText("/wgnum/shaders/blas/ssyrk_lower.wgsl"),
+      loadText("/shaders/solver/potrf_diag_64.wgsl"),
+      loadText("/shaders/blas/strsm_rlt_diag.wgsl"),
+      loadText("/shaders/blas/ssyrk_lower.wgsl"),
     ]);
     const pipeDiag = await createValidatedPipeline("potrf_diag_64", sDiag);
     const pipeTrsm = await createValidatedPipeline("strsm_rlt_diag", sTrsm);
@@ -959,10 +959,10 @@ export async function runMilestone2Suite(ctx, onProgress) {
   onProgress("6/6 Running wgSOLVER Blocked Dense LU getrf (1024 & 2048) with Partial Pivoting...");
   {
     const [sPanel, sLaswp, sTrsm, sGemm] = await Promise.all([
-      loadText("/wgnum/shaders/solver/getrf_panel_64.wgsl"),
-      loadText("/wgnum/shaders/solver/laswp_rows.wgsl"),
-      loadText("/wgnum/shaders/solver/strsm_lln_unit_64.wgsl"),
-      loadText("/wgnum/shaders/blas/sgemm_v2_tiled.wgsl"),
+      loadText("/shaders/solver/getrf_panel_64.wgsl"),
+      loadText("/shaders/solver/laswp_rows.wgsl"),
+      loadText("/shaders/solver/strsm_lln_unit_64.wgsl"),
+      loadText("/shaders/blas/sgemm_v2_tiled.wgsl"),
     ]);
     const pipePanel = await createValidatedPipeline("getrf_panel_64", sPanel);
     const pipeLaswp = await createValidatedPipeline("laswp_rows", sLaswp);
