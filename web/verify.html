@@ -58,15 +58,19 @@
   </p>
 
   <div class="bar">
+    <select id="gpuSelect" title="Switch GPU live without browser restart" style="background:#080d1a;color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:9px 10px;font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;max-width:320px;">
+      <option value="auto">GPU: Auto-Select Best</option>
+    </select>
     <button id="btnRun">▶ Run Complete Verification</button>
     <button id="btnCopy" class="sec" disabled>Copy JSON Report</button>
     <button id="btnDownload" class="sec" disabled>Download JSON</button>
     <a href="/" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">&larr; Home</a>
-    <a href="/bench.html" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">⚡ Benchmarks (M0–M12)</a>
+    <a href="/bench.html" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">⚡ Benchmarks (M0–M13)</a>
     <a href="/examples/" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">🎨 Demos</a>
     <a href="/fuzz.html" style="color:var(--accent);text-decoration:none;font-weight:600;margin-left:6px;">🧪 Fuzzer</a>
     <span id="status" class="sub" style="margin:0;">Ready.</span>
   </div>
+  <div id="gpuHint" style="display:none;margin-bottom:14px;padding:9px 13px;border-radius:8px;background:rgba(56,189,248,0.1);border:1px solid rgba(56,189,248,0.35);font-size:13px;color:#bae6fd;"></div>
 
   <div class="grid">
     <div class="card"><div class="k">GPU Adapter</div><div class="v" id="hwAdapter">—</div></div>
@@ -90,6 +94,7 @@
 import {
   createWgNum,
   requestOptimalDevice,
+  probeAvailableAdapters,
   packDf64Array,
   unpackDf64Array,
   buildDf64FftTwiddles,
@@ -149,6 +154,33 @@ function relL2(a, b) {
 }
 
 let lastReport = null;
+let probedAdapters = [];
+
+async function initGpuPicker() {
+  try {
+    probedAdapters = await probeAvailableAdapters();
+    const sel = $("gpuSelect");
+    sel.innerHTML = `<option value="auto">GPU: Auto (${probedAdapters[0]?.label ?? "default"})</option>`;
+    probedAdapters.forEach((a, idx) => {
+      const tag = a.hasSubgroupMatrixI8 ? "TC-i8" : (a.hasF16 ? "f16" : "f32");
+      const opt = document.createElement("option");
+      opt.value = String(idx);
+      opt.textContent = `[${idx}] ${a.label} (${a.powerPreferences.join("/")}, ${tag})`;
+      sel.appendChild(opt);
+    });
+    if (probedAdapters.length === 0) {
+      const isLinux = /linux/i.test(navigator.userAgent) && !/android/i.test(navigator.userAgent);
+      $("gpuHint").style.display = "block";
+      $("gpuHint").textContent = isLinux
+        ? "GPU / Wayland Info: No WebGPU adapter exposed on Linux — in chrome://flags (or vivaldi://flags) enable #enable-vulkan and #enable-unsafe-webgpu; on Wayland also set #ozone-platform-hint to X11 (--ozone-platform=x11)."
+        : "GPU Info: No WebGPU adapter exposed — ensure WebGPU & hardware acceleration are enabled.";
+    } else if (probedAdapters[0]?.diagnosticHint) {
+      $("gpuHint").style.display = "block";
+      $("gpuHint").textContent = "GPU / Wayland Info: " + probedAdapters[0].diagnosticHint;
+    }
+  } catch {}
+}
+initGpuPicker();
 
 async function runSuite() {
   $("btnRun").disabled = true;
@@ -158,8 +190,10 @@ async function runSuite() {
   $("status").textContent = "Initializing WebGPU...";
 
   const tSuite0 = performance.now();
-  const { adapter, device, features } = await requestOptimalDevice();
-  const wg = createWgNum(device, { shaderBaseUrl: "/shaders" });
+  const selVal = $("gpuSelect")?.value ?? "auto";
+  const pickedAdapter = selVal !== "auto" ? probedAdapters[Number(selVal)]?.adapter : undefined;
+  const { adapter, device, features } = await requestOptimalDevice(pickedAdapter ? { adapter: pickedAdapter } : { autoSelectBest: true });
+  const wg = createWgNum(device, { adapter, shaderBaseUrl: "/shaders" });
   const caps = await wg.detectDf64Capabilities();
 
   const info = adapter.info ?? (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : {});

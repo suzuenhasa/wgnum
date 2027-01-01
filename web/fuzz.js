@@ -9,6 +9,7 @@
 import {
   createWgNum,
   requestOptimalDevice,
+  probeAvailableAdapters,
   packDf64Array,
   unpackDf64Array,
   csrToSell32,
@@ -2161,12 +2162,46 @@ function buildProperties(device, wg, { injectFault = false } = {}) {
 // ---------------- UI Bootstrap & Runner ----------------
 
 let adapter = null, device = null, wg = null, caps = null, adapterMeta = null;
+let probedAdapters = [];
 let uncapturedErrors = [];
 let lastReport = null;
 
+async function initGpuPicker() {
+  try {
+    probedAdapters = await probeAvailableAdapters();
+    const sel = $("gpuSelect");
+    if (sel) {
+      sel.innerHTML = `<option value="auto">GPU: Auto (${probedAdapters[0]?.label ?? "default"})</option>`;
+      probedAdapters.forEach((a, idx) => {
+        const tag = a.hasSubgroupMatrixI8 ? "TC-i8" : (a.hasF16 ? "f16" : "f32");
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = `[${idx}] ${a.label} (${a.powerPreferences.join("/")}, ${tag})`;
+        sel.appendChild(opt);
+      });
+      sel.onchange = () => { adapter = null; device = null; wg = null; caps = null; };
+    }
+    const hintEl = $("gpuHint");
+    if (hintEl) {
+      if (probedAdapters.length === 0) {
+        const isLinux = /linux/i.test(navigator.userAgent) && !/android/i.test(navigator.userAgent);
+        hintEl.style.display = "block";
+        hintEl.textContent = isLinux
+          ? "GPU / Wayland Info: No WebGPU adapter exposed on Linux — in chrome://flags (or vivaldi://flags) enable #enable-vulkan and #enable-unsafe-webgpu; on Wayland also set #ozone-platform-hint to X11 (--ozone-platform=x11)."
+          : "GPU Info: No WebGPU adapter exposed — ensure WebGPU & hardware acceleration are enabled.";
+      } else if (probedAdapters[0]?.diagnosticHint) {
+        hintEl.style.display = "block";
+        hintEl.textContent = "GPU / Wayland Info: " + probedAdapters[0].diagnosticHint;
+      }
+    }
+  } catch {}
+}
+
 async function ensureGpu() {
   if (device) return;
-  const res = await requestOptimalDevice();
+  const selVal = $("gpuSelect")?.value ?? "auto";
+  const pickedAdapter = selVal !== "auto" ? probedAdapters[Number(selVal)]?.adapter : undefined;
+  const res = await requestOptimalDevice(pickedAdapter ? { adapter: pickedAdapter } : { autoSelectBest: true });
   adapter = res.adapter;
   device = res.device;
   const info = adapter.info ?? (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : {});
@@ -2175,6 +2210,8 @@ async function ensureGpu() {
   adapterMeta = {
     vendor: info.vendor || "unknown",
     architecture: info.architecture || "unknown",
+    ozakiBackend: wg.ozakiBackend,
+    hasSubgroupMatrixI8: wg.hasSubgroupMatrixI8,
     features: res.features,
     subgroupMinSize: adapter.info?.subgroupMinSize ?? null,
     subgroupMaxSize: adapter.info?.subgroupMaxSize ?? null,
@@ -2186,8 +2223,8 @@ async function ensureGpu() {
     $("hwResult").textContent = `${uncapturedErrors.length} GPU error(s)!`;
     $("hwResult").className = "v fail";
   });
-  $("hwAdapter").textContent = `${adapterMeta.vendor} (${adapterMeta.architecture})`;
-  $("hwCanary").textContent = `${caps.hasFusedFma ? "FMA" : "Dekker"} · sg[${adapterMeta.subgroupMinSize ?? "?"}..${adapterMeta.subgroupMaxSize ?? "?"}]`;
+  $("hwAdapter").textContent = `${adapterMeta.vendor} (${adapterMeta.architecture})${wg.hasSubgroupMatrixI8 ? " · TC-i8" : ""}`;
+  $("hwCanary").textContent = `${caps.hasFusedFma ? "FMA" : "Dekker"} · sg[${adapterMeta.subgroupMinSize ?? "?"}..${adapterMeta.subgroupMaxSize ?? "?"}] · ${wg.ozakiBackend}`;
 }
 
 function renderCheckboxes(props, onlySet) {
@@ -2317,7 +2354,8 @@ async function init() {
   if (qp.has("trials")) $("inp-trials").value = String(Math.max(1, Number(qp.get("trials")) || 12));
   const onlySet = qp.has("only") ? new Set(qp.get("only").split(",").map((s) => s.trim())) : null;
 
-  // Populate property checkboxes before GPU init
+  // Populate GPU picker & property checkboxes before GPU init
+  await initGpuPicker();
   renderCheckboxes(buildProperties(null, null), onlySet);
 
   $("btnRun").onclick = () => runFuzzer({ injectFault: false });

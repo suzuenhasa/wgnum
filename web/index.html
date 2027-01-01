@@ -140,22 +140,25 @@
       </p>
       <div class="hw-strip">
         <span id="hw-gpu" class="pill">Probing WebGPU adapter…</span>
+        <span id="hw-tc" class="pill">Tensor Cores: —</span>
         <span id="hw-f16" class="pill">shader-f16: —</span>
         <span id="hw-sg" class="pill">subgroups: —</span>
         <span id="hw-ts" class="pill">timestamp-query: —</span>
-        <span class="pill accent">95 WGSL shaders · 100% baseline 16 KiB safe</span>
+        <span class="pill accent">102 WGSL shaders · 100% baseline 16 KiB safe</span>
       </div>
+      <div id="hw-hint" style="display:none;margin-top:10px;padding:10px 14px;border-radius:10px;background:rgba(56,189,248,0.1);border:1px solid rgba(56,189,248,0.35);font-size:0.84rem;color:#bae6fd;"></div>
     </section>
 
     <section class="grid">
       <div class="card featured">
         <div>
-          <div class="tag">M0–M12 Unified Suite</div>
+          <div class="tag">M0–M13 Unified Suite</div>
           <h2>⚡ Hardware Benchmarks</h2>
           <p>
             Run every benchmark (BLAS, Solvers, Sparse, FFT, Random, Tensor, FlashAttention-2, Graph, LBVH, LLM Q4,
-            Emulated FP64 Ozaki <code>DGEMM</code>, 72-bit <code>tf72</code>, FP16 <code>shader-f16</code>, zero-SFU
-            trig &amp; BVH raytracing) with on-device accuracy verification and 1-click JSON export.
+            Emulated FP64 Ozaki <code>DGEMM</code>, Blocked <code>f64</code> Solvers, W8A8 INT8 Tensor Cores, 500K
+            GPU GroupBy, 72-bit <code>tf72</code>, FP16 <code>shader-f16</code>, zero-SFU trig &amp; BVH raytracing)
+            with live dual-GPU selection, on-device accuracy verification, and 1-click JSON export.
           </p>
         </div>
         <div class="btn-row">
@@ -246,11 +249,18 @@
   </main>
 
   <script type="module">
+    import { probeAvailableAdapters } from "/sdk/index.js";
     const setPill = (id, text, cls) => {
       const el = document.getElementById(id);
       if (!el) return;
       el.textContent = text;
       el.className = `pill ${cls}`;
+    };
+    const showHint = (msg) => {
+      const el = document.getElementById("hw-hint");
+      if (!el || !msg) return;
+      el.style.display = "block";
+      el.textContent = "GPU / Wayland Info: " + msg;
     };
     (async () => {
       if (!navigator.gpu) {
@@ -258,18 +268,26 @@
         return;
       }
       try {
-        const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" })
-          || await navigator.gpu.requestAdapter();
-        if (!adapter) {
-          setPill("hw-gpu", "No WebGPU adapter found", "warn");
+        const adapters = await probeAvailableAdapters();
+        if (adapters.length === 0) {
+          setPill("hw-gpu", "No WebGPU adapter exposed", "warn");
+          const isLinux = /linux/i.test(navigator.userAgent) && !/android/i.test(navigator.userAgent);
+          showHint(isLinux
+            ? "No WebGPU adapter exposed on Linux — in chrome://flags (or vivaldi://flags) enable #enable-vulkan and #enable-unsafe-webgpu; on Wayland also set #ozone-platform-hint to X11 (--ozone-platform=x11, since Chromium blocks native Wayland + Vulkan)."
+            : "No WebGPU adapter exposed — ensure hardware GPU acceleration and WebGPU are enabled in browser settings.");
           return;
         }
-        const info = adapter.info || {};
-        const name = [info.vendor, info.architecture, info.description].filter(Boolean).join(" / ") || "WebGPU Ready";
-        setPill("hw-gpu", `GPU: ${name}`, "ok");
-        setPill("hw-f16", `shader-f16: ${adapter.features.has("shader-f16") ? "✓" : "no"}`, adapter.features.has("shader-f16") ? "ok" : "");
-        setPill("hw-sg", `subgroups: ${adapter.features.has("subgroups") ? `✓ (${info.subgroupMinSize ?? "?"}..${info.subgroupMaxSize ?? "?"})` : "no"}`, adapter.features.has("subgroups") ? "ok" : "");
+        const best = adapters[0];
+        const adapter = best.adapter;
+        const info = best.info || {};
+        const multi = adapters.length > 1 ? ` (+${adapters.length - 1} more live)` : "";
+        setPill("hw-gpu", `GPU: ${best.label}${multi}`, best.isSoftware ? "warn" : "ok");
+        const tcTag = best.hasSubgroupMatrixI8 ? "✓ INT8 (16×16×32)" : (best.hasSubgroupMatrix ? "✓ subgroup-matrix" : "DP4A/f32");
+        setPill("hw-tc", `Tensor Cores: ${tcTag}`, best.hasSubgroupMatrix ? "ok" : "");
+        setPill("hw-f16", `shader-f16: ${best.hasF16 ? "✓" : "no"}`, best.hasF16 ? "ok" : "");
+        setPill("hw-sg", `subgroups: ${best.hasSubgroups ? `✓ (${info.subgroupMinSize ?? "?"}..${info.subgroupMaxSize ?? "?"})` : "no"}`, best.hasSubgroups ? "ok" : "");
         setPill("hw-ts", `timestamp-query: ${adapter.features.has("timestamp-query") ? "✓" : "wall-ms"}`, adapter.features.has("timestamp-query") ? "ok" : "");
+        if (best.diagnosticHint) showHint(best.diagnosticHint);
       } catch (e) {
         setPill("hw-gpu", `WebGPU probe error: ${e.message}`, "warn");
       }

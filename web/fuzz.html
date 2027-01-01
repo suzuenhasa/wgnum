@@ -87,12 +87,15 @@
 
   <div class="nav">
     <a href="/">&larr; Home</a>
-    <a href="/bench.html">⚡ Benchmarks (M0–M12)</a>
+    <a href="/bench.html">⚡ Benchmarks (M0–M13)</a>
     <a href="/examples/">🎨 Demos</a>
     <a href="/verify.html">✅ Verifier</a>
   </div>
 
   <div class="bar">
+    <select id="gpuSelect" title="Switch GPU live without browser restart" style="background:#080d1a;color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;max-width:320px;">
+      <option value="auto">GPU: Auto-Select Best</option>
+    </select>
     <button id="btnRun">▶ Run Property Fuzzer</button>
     <button id="btnFaultDemo" class="warn" title="Deliberately injects a bug into SGEMM alpha scaling to demonstrate automatic delta-shrinking on your GPU">🧪 Shrinker Fault-Injection Demo</button>
     <button id="btnNewSeed" class="sec" title="Pick a fresh random seed">🎲 Random Seed</button>
@@ -102,6 +105,8 @@
     <button id="btnCopy" class="sec" disabled>📋 Copy JSON</button>
     <button id="btnDownload" class="sec" disabled>⬇ Download JSON</button>
   </div>
+
+  <div id="gpuHint" style="display:none;margin-bottom:14px;padding:9px 13px;border-radius:8px;background:rgba(56,189,248,0.1);border:1px solid rgba(56,189,248,0.35);font-size:13px;color:#bae6fd;"></div>
 
   <div class="checks" id="propGrid"></div>
 

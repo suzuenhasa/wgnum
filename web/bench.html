@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="icon" href="data:," />
-  <title>wgnum — Complete Cross-Vendor WebGPU Benchmark Suite (M0–M12)</title>
+  <title>wgnum — Complete Cross-Vendor WebGPU Benchmark Suite (M0–M13)</title>
   <style>
     :root {
       --bg: #070b14; --panel: #0e1525; --panel2: #131d33; --border: #1f2d4a;
@@ -125,7 +125,7 @@
         <a href="/fuzz.html">🧪 Property Fuzzer</a>
         <a href="/verify.html">✅ Verifier</a>
       </div>
-      <h1><span>wgnum</span> Complete Cross-Vendor Hardware Benchmark Suite (M0–M12)</h1>
+      <h1><span>wgnum</span> Complete Cross-Vendor Hardware Benchmark Suite (M0–M13)</h1>
     </div>
     <div class="badges">
       <span id="gpu-badge" class="badge">Probing WebGPU...</span>
@@ -163,8 +163,11 @@
         <span class="mono muted" style="font-size:0.74rem;text-transform:none;">All benchmarks verify numerical accuracy on-device</span>
       </h2>
       <div class="toolbar">
+        <select id="gpu-select" title="Select GPU adapter (live switching without browser restart on dual-GPU systems)" style="background:#080e1c;color:#e6edf8;border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:0.8rem;font-family:var(--mono);max-width:340px;">
+          <option value="auto">GPU: Auto-Select Best</option>
+        </select>
         <input id="hw-label" type="text" placeholder="Optional GPU / machine label (e.g. MacBook Pro M3 Max, Intel Arc A770)" />
-        <button id="btn-run-complete" class="primary" disabled>▶ Run Complete M0–M12 Suite</button>
+        <button id="btn-run-complete" class="primary" disabled>▶ Run Complete M0–M13 Suite</button>
         <button id="btn-download" class="emerald" disabled>⬇ Download Complete JSON</button>
         <button id="btn-copy" disabled>📋 Copy Complete JSON</button>
         <button id="btn-preset-desktop" type="button" title="Desktop mode: full bursts & FA2 4K/8K enabled">🖥️ Desktop</button>
@@ -192,7 +195,10 @@
         <label class="ms-item" data-ms="m10"><input type="checkbox" value="m10" checked /><span class="tag">M10</span> wgGRAPH &amp; wgSPATIAL</label>
         <label class="ms-item" data-ms="m11"><input type="checkbox" value="m11" checked /><span class="tag">M11</span> LLM Q4 &amp; Subgroups Decode</label>
         <label class="ms-item" data-ms="m12"><input type="checkbox" value="m12" checked /><span class="tag">M12</span> tf72, FP16, Trig &amp; BVH RT</label>
+        <label class="ms-item" data-ms="m13"><input type="checkbox" value="m13" checked /><span class="tag">M13</span> W8A8 TC, Blocked f64 &amp; GroupBy</label>
       </div>
+
+      <div id="gpu-hint" style="display:none;margin-bottom:10px;padding:9px 13px;border-radius:8px;background:rgba(56,189,248,0.1);border:1px solid rgba(56,189,248,0.35);font-size:0.82rem;color:#bae6fd;"></div>
 
       <div class="progress-wrap"><div id="progress-bar" class="progress-bar"></div></div>
       <div id="status-line" class="status-line">Initializing WebGPU device and RTX 2070 CUDA reference oracles...</div>
@@ -200,7 +206,7 @@
 
     <div class="card">
       <h2>
-        <span>Complete Benchmark Results (M0–M12)</span>
+        <span>Complete Benchmark Results (M0–M13)</span>
         <span id="row-count" class="mono muted" style="font-size:0.75rem;">0 benchmarks</span>
       </h2>
       <div class="table-wrap">
@@ -227,7 +233,7 @@
       <h2>Live Execution Log &amp; Shareable JSON Report</h2>
       <div class="split-logs">
         <pre id="log"></pre>
-        <pre id="json-out">Click "Run Complete M0–M12 Suite" to generate a single cross-vendor benchmark JSON file.</pre>
+        <pre id="json-out">Click "Run Complete M0–M13 Suite" to generate a single cross-vendor benchmark JSON file.</pre>
       </div>
     </div>
   </div>
