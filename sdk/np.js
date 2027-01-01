@@ -337,7 +337,7 @@ export async function createNp(deviceOrWg = null, opts = {}) {
     const res = await requestOptimalDevice({ powerPreference: "high-performance" });
     device = res.device;
     wg = createWgNum(device, {
-      shaderBaseUrl: opts.shaderBaseUrl ?? "/shaders",
+      shaderBaseUrl: opts.shaderBaseUrl ?? "/wgnum/shaders",
       loadShaderText: opts.loadShaderText,
       adapter: res.adapter,
       adapterInfo: res.adapter?.info,
@@ -352,7 +352,7 @@ export async function createNp(deviceOrWg = null, opts = {}) {
   } else {
     device = deviceOrWg;
     wg = createWgNum(device, {
-      shaderBaseUrl: opts.shaderBaseUrl ?? "/shaders",
+      shaderBaseUrl: opts.shaderBaseUrl ?? "/wgnum/shaders",
       loadShaderText: opts.loadShaderText,
       adapter: opts.adapter,
       adapterInfo: opts.adapterInfo,
