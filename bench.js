@@ -24,12 +24,12 @@ import {
 } from "/wgnum/sdk/index.js";
 import { createNp } from "/wgnum/sdk/np.js";
 import { createPd } from "/wgnum/sdk/pd.js";
-import { OrbitalFitDemo, runMilestone1Suite } from "/m1.js";
-import { runMilestone2Suite } from "/m2.js";
-import { runMilestone3Suite } from "/m3.js";
-import { runAnisotropicRace, runMilestone4Suite } from "/m4.js";
-import { runMilestone5Suite } from "/m5.js";
-import { runMilestone6Suite } from "/m6.js";
+import { OrbitalFitDemo, runMilestone1Suite } from "/wgnum/m1.js";
+import { runMilestone2Suite } from "/wgnum/m2.js";
+import { runMilestone3Suite } from "/wgnum/m3.js";
+import { runAnisotropicRace, runMilestone4Suite } from "/wgnum/m4.js";
+import { runMilestone5Suite } from "/wgnum/m5.js";
+import { runMilestone6Suite } from "/wgnum/m6.js";
 import {
   configureM7M10Runtime,
   getM7M10Report,
@@ -38,7 +38,7 @@ import {
   runMilestone9,
   runFlashAttentionLongContext,
   runMilestone10,
-} from "/m7_m10.js";
+} from "/wgnum/m7_m10.js";
 
 const $ = (id) => document.getElementById(id);
 const logEl = $("log");
